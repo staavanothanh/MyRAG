@@ -13,7 +13,7 @@ from typing import Any
 
 import sqlite_vec
 
-from myrag.exceptions import DatabaseOperationError, NotFoundError
+from myrag.exceptions import DatabaseOperationError, InvalidInputError, NotFoundError
 from myrag.utils.chunking import ChunkSpec
 from myrag.utils.text_utils import (
     norm_unicode_for_fts,
@@ -365,7 +365,8 @@ class LocalStore:
         try:
             rows = conn.execute(
                 "SELECT id, rel_path, collection, title, file_ext, sha256, size_bytes, "
-                "mtime_ns, track, status, status_message, chunk_count, indexed_at "
+                "mtime_ns, track, status, status_message, chunk_count, indexed_at, "
+                "lifecycle_status, effective_note "
                 "FROM vault_files ORDER BY collection, rel_path"
             ).fetchall()
             return [dict(row) for row in rows]
@@ -381,7 +382,8 @@ class LocalStore:
         try:
             rows = conn.execute(
                 "SELECT id, rel_path, collection, title, file_ext, size_bytes, track, "
-                "status, status_message, chunk_count, indexed_at "
+                "status, status_message, chunk_count, indexed_at, "
+                "lifecycle_status, effective_note "
                 "FROM vault_files ORDER BY collection, rel_path"
             ).fetchall()
             collections_map: dict[str, dict[str, Any]] = {}
@@ -552,6 +554,7 @@ class LocalStore:
                 FROM chunks c
                 JOIN vault_files vf ON vf.id = c.file_id
                 WHERE c.id IN ({id_placeholders})
+                  AND vf.lifecycle_status = 'active'
             """
             params: list[Any] = list(candidate_ids)
             if scoped:
@@ -1053,21 +1056,26 @@ class LocalStore:
                 ph = ",".join("?" for _ in scoped)
                 rows = conn.execute(
                     f"""
-                    SELECT file_id, rel_path, collection, title, sheet_name, table_name,
-                           row_count, data_start_row, banner, columns_json, sample_rows_json
-                    FROM tabular_sheets
-                    WHERE collection IN ({ph})
-                    ORDER BY collection, title, sheet_name
+                    SELECT ts.file_id, ts.rel_path, ts.collection, ts.title, ts.sheet_name,
+                           ts.table_name, ts.row_count, ts.data_start_row, ts.banner,
+                           ts.columns_json, ts.sample_rows_json
+                    FROM tabular_sheets ts
+                    JOIN vault_files vf ON vf.id = ts.file_id
+                    WHERE vf.lifecycle_status = 'active' AND ts.collection IN ({ph})
+                    ORDER BY ts.collection, ts.title, ts.sheet_name
                     """,
                     tuple(scoped),
                 ).fetchall()
             else:
                 rows = conn.execute(
                     """
-                    SELECT file_id, rel_path, collection, title, sheet_name, table_name,
-                           row_count, data_start_row, banner, columns_json, sample_rows_json
-                    FROM tabular_sheets
-                    ORDER BY collection, title, sheet_name
+                    SELECT ts.file_id, ts.rel_path, ts.collection, ts.title, ts.sheet_name,
+                           ts.table_name, ts.row_count, ts.data_start_row, ts.banner,
+                           ts.columns_json, ts.sample_rows_json
+                    FROM tabular_sheets ts
+                    JOIN vault_files vf ON vf.id = ts.file_id
+                    WHERE vf.lifecycle_status = 'active'
+                    ORDER BY ts.collection, ts.title, ts.sheet_name
                     """
                 ).fetchall()
             return [self._row_to_tabular_sheet(r) for r in rows]
@@ -1234,3 +1242,490 @@ class LocalStore:
         if not rel:
             raise NotFoundError(f"Page image for file {file_id} page {page_num} not found")
         return rel
+
+    # ------------------------------------------------------------------
+    # Phase 3 extensions: Memories, Conflicts, & Google Drive Sync State
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_memory(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "memory_key": str(row["memory_key"]),
+            "content": str(row["content"]),
+            "category": str(row["category"] or "general"),
+            "source_session_id": row["source_session_id"],
+            "status": str(row["status"]),
+            "superseded_by": str(row["superseded_by"] or ""),
+            "embedding": json.loads(row["embedding_json"] or "[]"),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def _create_memory_sync(
+        self,
+        *,
+        memory_key: str,
+        content: str,
+        category: str,
+        source_session_id: str | None,
+        embedding: list[float] | None,
+    ) -> dict[str, Any]:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                mid = str(uuid.uuid4())
+                now = _utc_now_iso()
+                conn.execute(
+                    """
+                    INSERT INTO user_memories(
+                        id, memory_key, content, category, source_session_id,
+                        status, embedding_json, superseded_by, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, 'active', ?, '', ?, ?)
+                    """,
+                    (
+                        mid,
+                        memory_key,
+                        content,
+                        category,
+                        source_session_id,
+                        json.dumps(embedding or []),
+                        now,
+                        now,
+                    ),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM user_memories WHERE id = ?", (mid,)).fetchone()
+                return self._row_to_memory(row)
+            finally:
+                conn.close()
+
+    async def create_memory(
+        self,
+        *,
+        memory_key: str,
+        content: str,
+        category: str = "general",
+        source_session_id: str | None = None,
+        embedding: list[float] | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self._create_memory_sync,
+            memory_key=memory_key,
+            content=content,
+            category=category,
+            source_session_id=source_session_id,
+            embedding=embedding,
+        )
+
+    def _list_memories_sync(self, status: str | None) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM user_memories WHERE status = ? ORDER BY updated_at DESC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM user_memories ORDER BY updated_at DESC"
+                ).fetchall()
+            return [self._row_to_memory(r) for r in rows]
+        finally:
+            conn.close()
+
+    async def list_memories(self, status: str | None = "active") -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_memories_sync, status)
+
+    def _get_memory_sync(self, memory_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM user_memories WHERE id = ?", (memory_id,)).fetchone()
+            return self._row_to_memory(row) if row else None
+        finally:
+            conn.close()
+
+    async def get_memory(self, memory_id: str) -> dict[str, Any]:
+        row = await asyncio.to_thread(self._get_memory_sync, memory_id)
+        if row is None:
+            raise NotFoundError(f"Memory {memory_id} not found")
+        return row
+
+    def _update_memory_sync(
+        self,
+        memory_id: str,
+        *,
+        content: str,
+        category: str | None,
+        embedding: list[float] | None,
+    ) -> dict[str, Any] | None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                now = _utc_now_iso()
+                existing = conn.execute(
+                    "SELECT * FROM user_memories WHERE id = ?", (memory_id,)
+                ).fetchone()
+                if not existing:
+                    return None
+                next_cat = category if category is not None else str(existing["category"])
+                next_emb = (
+                    json.dumps(embedding)
+                    if embedding is not None
+                    else str(existing["embedding_json"])
+                )
+                conn.execute(
+                    "UPDATE user_memories SET content = ?, category = ?, embedding_json = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (content, next_cat, next_emb, now, memory_id),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM user_memories WHERE id = ?", (memory_id,)
+                ).fetchone()
+                return self._row_to_memory(row)
+            finally:
+                conn.close()
+
+    async def update_memory(
+        self,
+        memory_id: str,
+        *,
+        content: str,
+        category: str | None = None,
+        embedding: list[float] | None = None,
+    ) -> dict[str, Any]:
+        updated = await asyncio.to_thread(
+            self._update_memory_sync,
+            memory_id,
+            content=content,
+            category=category,
+            embedding=embedding,
+        )
+        if updated is None:
+            raise NotFoundError(f"Memory {memory_id} not found")
+        return updated
+
+    def _deactivate_memory_sync(self, memory_id: str, *, status: str, superseded_by: str) -> bool:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    "UPDATE user_memories SET status = ?, superseded_by = ?, updated_at = ? "
+                    "WHERE id = ?",
+                    (status, superseded_by, _utc_now_iso(), memory_id),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    async def deactivate_memory(
+        self, memory_id: str, *, status: str = "forgotten", superseded_by: str = ""
+    ) -> None:
+        ok = await asyncio.to_thread(
+            self._deactivate_memory_sync, memory_id, status=status, superseded_by=superseded_by
+        )
+        if not ok:
+            raise NotFoundError(f"Memory {memory_id} not found")
+
+    def _list_chunks_for_file_sync(self, file_id: str, limit: int) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT c.id AS chunk_id, c.file_id, vf.rel_path, vf.title, vf.collection,
+                       c.content, c.page_start, c.page_end, c.section_path,
+                       c.line_start, c.line_end
+                FROM chunks c
+                JOIN vault_files vf ON vf.id = c.file_id
+                WHERE c.file_id = ?
+                ORDER BY c.chunk_index ASC
+                LIMIT ?
+                """,
+                (file_id, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    async def list_chunks_for_file(self, file_id: str, limit: int = 8) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_chunks_for_file_sync, file_id, limit)
+
+    @staticmethod
+    def _row_to_conflict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": str(row["id"]),
+            "file_id_a": str(row["file_id_a"]),
+            "file_id_b": str(row["file_id_b"]),
+            "rel_path_a": str(row["rel_path_a"] or ""),
+            "rel_path_b": str(row["rel_path_b"] or ""),
+            "excerpt_a": str(row["excerpt_a"] or ""),
+            "excerpt_b": str(row["excerpt_b"] or ""),
+            "conflict_type": str(row["conflict_type"] or "semantic"),
+            "description": str(row["description"]),
+            "resolution_status": str(row["resolution_status"]),
+            "resolution_action": str(row["resolution_action"] or ""),
+            "resolution_note": str(row["resolution_note"] or ""),
+            "s1_scores": json.loads(row["s1_scores_json"] or "{}"),
+            "created_at": str(row["created_at"]),
+            "resolved_at": row["resolved_at"],
+        }
+
+    def _create_conflict_sync(
+        self,
+        *,
+        file_id_a: str,
+        file_id_b: str,
+        rel_path_a: str,
+        rel_path_b: str,
+        excerpt_a: str,
+        excerpt_b: str,
+        description: str,
+        conflict_type: str,
+        s1_scores: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                existing = conn.execute(
+                    """
+                    SELECT * FROM doc_conflicts
+                    WHERE resolution_status = 'pending'
+                      AND ((file_id_a = ? AND file_id_b = ?)
+                           OR (file_id_a = ? AND file_id_b = ?))
+                    LIMIT 1
+                    """,
+                    (file_id_a, file_id_b, file_id_b, file_id_a),
+                ).fetchone()
+                if existing:
+                    return self._row_to_conflict(existing)
+
+                cid = str(uuid.uuid4())
+                now = _utc_now_iso()
+                conn.execute(
+                    """
+                    INSERT INTO doc_conflicts(
+                        id, file_id_a, file_id_b, rel_path_a, rel_path_b,
+                        excerpt_a, excerpt_b, conflict_type, description,
+                        resolution_status, resolution_action, resolution_note,
+                        s1_scores_json, created_at, resolved_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', '', '', ?, ?, NULL)
+                    """,
+                    (
+                        cid,
+                        file_id_a,
+                        file_id_b,
+                        rel_path_a,
+                        rel_path_b,
+                        excerpt_a,
+                        excerpt_b,
+                        conflict_type,
+                        description,
+                        json.dumps(s1_scores or {}, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM doc_conflicts WHERE id = ?", (cid,)).fetchone()
+                return self._row_to_conflict(row)
+            finally:
+                conn.close()
+
+    async def create_conflict(
+        self,
+        *,
+        file_id_a: str,
+        file_id_b: str,
+        rel_path_a: str,
+        rel_path_b: str,
+        excerpt_a: str,
+        excerpt_b: str,
+        description: str,
+        conflict_type: str = "semantic",
+        s1_scores: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self._create_conflict_sync,
+            file_id_a=file_id_a,
+            file_id_b=file_id_b,
+            rel_path_a=rel_path_a,
+            rel_path_b=rel_path_b,
+            excerpt_a=excerpt_a,
+            excerpt_b=excerpt_b,
+            description=description,
+            conflict_type=conflict_type,
+            s1_scores=s1_scores,
+        )
+
+    def _list_conflicts_sync(self, status: str | None) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM doc_conflicts WHERE resolution_status = ? "
+                    "ORDER BY created_at DESC",
+                    (status,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM doc_conflicts ORDER BY created_at DESC"
+                ).fetchall()
+            return [self._row_to_conflict(r) for r in rows]
+        finally:
+            conn.close()
+
+    async def list_conflicts(self, status: str | None = None) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_conflicts_sync, status)
+
+    def _list_pending_conflict_file_ids_sync(self) -> set[str]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT file_id_a, file_id_b FROM doc_conflicts WHERE resolution_status = 'pending'"
+            ).fetchall()
+            ids: set[str] = set()
+            for row in rows:
+                ids.add(str(row["file_id_a"]))
+                ids.add(str(row["file_id_b"]))
+            return ids
+        finally:
+            conn.close()
+
+    async def list_pending_conflict_file_ids(self) -> set[str]:
+        return await asyncio.to_thread(self._list_pending_conflict_file_ids_sync)
+
+    def _resolve_conflict_sync(
+        self, conflict_id: str, *, action: str, note: str
+    ) -> dict[str, Any] | None:
+        if action not in {"keep_new_archive_old", "keep_both_parallel", "keep_old_ignore_new"}:
+            raise InvalidInputError(f"Unsupported conflict resolution action: {action}")
+
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM doc_conflicts WHERE id = ?", (conflict_id,)
+                ).fetchone()
+                if not row:
+                    return None
+                fid_new = str(row["file_id_a"])
+                fid_old = str(row["file_id_b"])
+                now = _utc_now_iso()
+
+                if action == "keep_new_archive_old":
+                    conn.execute(
+                        "UPDATE vault_files SET lifecycle_status = 'archived', effective_note = ? "
+                        "WHERE id = ?",
+                        (note or "Archived in favor of newer version", fid_old),
+                    )
+                    conn.execute(
+                        "UPDATE vault_files SET lifecycle_status = 'active' WHERE id = ?",
+                        (fid_new,),
+                    )
+                elif action == "keep_old_ignore_new":
+                    conn.execute(
+                        "UPDATE vault_files SET lifecycle_status = 'ignored', effective_note = ? "
+                        "WHERE id = ?",
+                        (note or "Ignored in favor of existing document", fid_new),
+                    )
+                    conn.execute(
+                        "UPDATE vault_files SET lifecycle_status = 'active' WHERE id = ?",
+                        (fid_old,),
+                    )
+                else:  # keep_both_parallel
+                    conn.execute(
+                        "UPDATE vault_files SET lifecycle_status = 'active', effective_note = ? "
+                        "WHERE id IN (?, ?)",
+                        (note or "Kept in parallel", fid_new, fid_old),
+                    )
+
+                conn.execute(
+                    """
+                    UPDATE doc_conflicts
+                    SET resolution_status = 'resolved',
+                        resolution_action = ?,
+                        resolution_note = ?,
+                        resolved_at = ?
+                    WHERE id = ?
+                    """,
+                    (action, note, now, conflict_id),
+                )
+                conn.commit()
+                updated = conn.execute(
+                    "SELECT * FROM doc_conflicts WHERE id = ?", (conflict_id,)
+                ).fetchone()
+                return self._row_to_conflict(updated)
+            finally:
+                conn.close()
+
+    async def resolve_conflict(
+        self, conflict_id: str, *, action: str, note: str = ""
+    ) -> dict[str, Any]:
+        res = await asyncio.to_thread(
+            self._resolve_conflict_sync, conflict_id, action=action, note=note
+        )
+        if res is None:
+            raise NotFoundError(f"Conflict {conflict_id} not found")
+        return res
+
+    def _get_gdrive_state_sync(self, folder_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT folder_id, start_page_token, last_sync_at, files_synced "
+                "FROM gdrive_sync_state WHERE folder_id = ?",
+                (folder_id,),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    async def get_gdrive_state(self, folder_id: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._get_gdrive_state_sync, folder_id)
+
+    def _list_gdrive_states_sync(self) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT folder_id, start_page_token, last_sync_at, files_synced "
+                "FROM gdrive_sync_state ORDER BY last_sync_at DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+    async def list_gdrive_states(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_gdrive_states_sync)
+
+    def _upsert_gdrive_state_sync(
+        self, *, folder_id: str, start_page_token: str, files_synced: int
+    ) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO gdrive_sync_state(
+                        folder_id, start_page_token, last_sync_at, files_synced
+                    ) VALUES (?, ?, ?, ?)
+                    ON CONFLICT(folder_id) DO UPDATE SET
+                        start_page_token = excluded.start_page_token,
+                        last_sync_at = excluded.last_sync_at,
+                        files_synced = excluded.files_synced
+                    """,
+                    (folder_id, start_page_token, _utc_now_iso(), files_synced),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def upsert_gdrive_state(
+        self, *, folder_id: str, start_page_token: str, files_synced: int
+    ) -> None:
+        await asyncio.to_thread(
+            self._upsert_gdrive_state_sync,
+            folder_id=folder_id,
+            start_page_token=start_page_token,
+            files_synced=files_synced,
+        )

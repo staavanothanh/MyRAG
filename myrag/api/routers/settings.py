@@ -39,6 +39,10 @@ def _build_settings_response(container: AppContainer, stored: dict[str, Any]) ->
         docs_update_mode=str(stored.get("docs_update_mode", cfg.myrag_docs_update_mode)),
         daily_budget_usd=float(stored.get("daily_budget_usd", cfg.myrag_daily_budget_usd)),
         openrouter_data_collection=cfg.myrag_openrouter_data_collection,
+        gdrive_configured=bool(
+            cfg.google_drive_credentials_file.strip() and cfg.gdrive_folder_ids_list
+        ),
+        gdrive_folder_ids=cfg.gdrive_folder_ids_list,
         s1_thresholds=S1ThresholdsSchema(
             injection=float(th.get("injection", cfg.myrag_s1_injection_threshold)),
             relevance=float(th.get("relevance", cfg.myrag_s1_relevance_threshold)),

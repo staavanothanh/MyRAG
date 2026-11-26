@@ -126,6 +126,53 @@ CHOT3_QUESTIONS: dict[str, dict[str, str]] = {
     },
 }
 
+DURABLE_MEMORY_QUESTIONS: dict[str, dict[str, str]] = {
+    "contains_durable_user_fact": {
+        "type": "noul",
+        "instructions": (
+            "Does the user message or conversation state a durable personal preference, "
+            "working convention, or persistent constraint worth remembering across sessions "
+            "(not merely a one-off lookup question)?"
+        ),
+    },
+}
+
+MEMORY_RELATION_QUESTIONS: dict[str, dict[str, str]] = {
+    "duplicates_existing": {
+        "type": "noul",
+        "instructions": (
+            "Does `new_memory` express the exact same rule or preference as `existing_memory`?"
+        ),
+    },
+    "contradicts_existing": {
+        "type": "noul",
+        "instructions": ("Does `new_memory` conflict with or contradict `existing_memory`?"),
+    },
+    "supersedes_existing": {
+        "type": "noul",
+        "instructions": (
+            "Does `new_memory` replace or update `existing_memory` with a newer instruction?"
+        ),
+    },
+}
+
+SEMANTIC_CONFLICT_QUESTIONS: dict[str, dict[str, str]] = {
+    "contradicts_claim": {
+        "type": "noul",
+        "instructions": (
+            "Do `new_passage` and `existing_passage` make conflicting or incompatible claims, "
+            "thresholds, dates, or rules about the same subject?"
+        ),
+    },
+    "supersedes_by_date_or_authority": {
+        "type": "noul",
+        "instructions": (
+            "Does `new_passage` appear to be a newer version or amendment that supersedes "
+            "`existing_passage`?"
+        ),
+    },
+}
+
 
 @dataclass(slots=True)
 class SystemOneThresholds:
@@ -196,6 +243,36 @@ class Chot3JudgeScores:
     supported: float
     citation_supports_claim: float
     risk: float
+    latency_ms: float
+    model: str
+
+
+@dataclass(slots=True)
+class DurableFactDecision:
+    """Judgment whether a conversation turn contains a durable user memory."""
+
+    contains_durable_user_fact: float
+    latency_ms: float
+    model: str
+
+
+@dataclass(slots=True)
+class MemoryRelationDecision:
+    """Judgment comparing a candidate memory against an existing stored memory."""
+
+    duplicates_existing: float
+    contradicts_existing: float
+    supersedes_existing: float
+    latency_ms: float
+    model: str
+
+
+@dataclass(slots=True)
+class SemanticConflictDecision:
+    """Judgment comparing a changed document passage against an active passage."""
+
+    contradicts_claim: float
+    supersedes_by_date_or_authority: float
     latency_ms: float
     model: str
 
@@ -539,6 +616,52 @@ class SystemOneJudge:
             supported=supported,
             citation_supports_claim=cit_sup,
             risk=round(risk, 4),
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            model=self.adapter.model,
+        )
+
+    async def check_durable_memory(self, *, query: str, answer: str) -> DurableFactDecision:
+        """Check whether a chat turn expresses a durable preference/convention for `/memory`."""
+        t0 = time.perf_counter()
+        scores = await self.adapter.ask(
+            {"query": query[:1500], "answer": answer[:1500]},
+            DURABLE_MEMORY_QUESTIONS,
+        )
+        return DurableFactDecision(
+            contains_durable_user_fact=scores["contains_durable_user_fact"],
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            model=self.adapter.model,
+        )
+
+    async def check_memory_relation(
+        self, *, new_memory: str, existing_memory: str
+    ) -> MemoryRelationDecision:
+        """Check duplicate / contradiction / supersession between new and existing memory."""
+        t0 = time.perf_counter()
+        scores = await self.adapter.ask(
+            {"new_memory": new_memory, "existing_memory": existing_memory},
+            MEMORY_RELATION_QUESTIONS,
+        )
+        return MemoryRelationDecision(
+            duplicates_existing=scores["duplicates_existing"],
+            contradicts_existing=scores["contradicts_existing"],
+            supersedes_existing=scores["supersedes_existing"],
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            model=self.adapter.model,
+        )
+
+    async def check_semantic_conflict(
+        self, *, new_passage: dict[str, Any], existing_passage: dict[str, Any]
+    ) -> SemanticConflictDecision:
+        """Compare a changed document chunk against a similar active chunk for conflict."""
+        t0 = time.perf_counter()
+        scores = await self.adapter.ask(
+            {"new_passage": new_passage, "existing_passage": existing_passage},
+            SEMANTIC_CONFLICT_QUESTIONS,
+        )
+        return SemanticConflictDecision(
+            contradicts_claim=scores["contradicts_claim"],
+            supersedes_by_date_or_authority=scores["supersedes_by_date_or_authority"],
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             model=self.adapter.model,
         )

@@ -10,6 +10,8 @@ export interface VaultFileItem {
   status_message: string;
   chunk_count: number;
   indexed_at: string;
+  lifecycle_status?: string;
+  effective_note?: string;
 }
 
 export interface VaultCollectionGroup {
@@ -97,6 +99,80 @@ export interface VerificationResult {
   };
 }
 
+export interface MemoryItem {
+  id: string;
+  memory_key: string;
+  content: string;
+  category: string;
+  source_session_id?: string | null;
+  status: string;
+  superseded_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemoryEventPayload {
+  event_type: "proposed" | "suggested" | "auto_saved" | "saved" | "superseded";
+  action?: string;
+  memory?: MemoryItem | null;
+  suggested_content?: string;
+  score?: number;
+}
+
+export interface ConflictItem {
+  id: string;
+  file_id_a: string;
+  file_id_b: string;
+  rel_path_a: string;
+  rel_path_b: string;
+  excerpt_a: string;
+  excerpt_b: string;
+  conflict_type: string;
+  description: string;
+  resolution_status: "pending" | "resolved";
+  resolution_action: string;
+  resolution_note: string;
+  s1_scores: Record<string, number>;
+  created_at: string;
+  resolved_at?: string | null;
+}
+
+export interface ConflictEventPayload {
+  new_conflicts: number;
+  total_pending: number;
+}
+
+export interface PendingDiffResponse {
+  added: string[];
+  modified: string[];
+  deleted: string[];
+  version_pairs: { new_path: string; existing_path: string }[];
+  total_changes: number;
+}
+
+export interface DocsUpdateScanResponse {
+  sync: SyncResponse;
+  new_conflicts: ConflictItem[];
+  total_pending_conflicts: number;
+}
+
+export interface GDriveStatusResponse {
+  configured: boolean;
+  folder_ids: string[];
+  states: { folder_id: string; last_sync_at: string; files_synced: number }[];
+}
+
+export interface GDriveSyncResponse {
+  folders_synced: number;
+  downloaded: number;
+  exported: number;
+  deleted: number;
+  unchanged: number;
+  errors: string[];
+  vault_sync: SyncResponse;
+  duration_ms: number;
+}
+
 export interface ChatSession {
   id: string;
   title: string;
@@ -113,6 +189,7 @@ export interface ChatMessage {
   citations: CitationItem[];
   metadata: Record<string, unknown> & {
     verification?: VerificationResult;
+    memory_event?: MemoryEventPayload;
     route?: string;
     abstained?: boolean;
   };
@@ -135,10 +212,12 @@ export interface SettingsResponse {
   index_dir: string;
   chunk_size: number;
   chunk_overlap: number;
-  memory_mode: "command_only" | "confirm" | "auto";
-  docs_update_mode: "command_only" | "confirm";
+  memory_mode: "command_only" | "suggest" | "auto";
+  docs_update_mode: "command_only" | "auto_detect";
   daily_budget_usd: number;
   openrouter_data_collection: string;
+  gdrive_configured: boolean;
+  gdrive_folder_ids: string[];
   s1_thresholds: {
     injection: number;
     relevance: number;
@@ -148,8 +227,8 @@ export interface SettingsResponse {
 }
 
 export interface SettingsUpdatePayload {
-  memory_mode?: "command_only" | "confirm" | "auto";
-  docs_update_mode?: "command_only" | "confirm";
+  memory_mode?: "command_only" | "suggest" | "auto";
+  docs_update_mode?: "command_only" | "auto_detect";
   daily_budget_usd?: number;
   llm_reasoning_enabled?: boolean;
 }
@@ -187,6 +266,33 @@ export const myragApi = {
     apiFetch<TabularPreviewResponse>(
       `/api/vault/tabular/${encodeURIComponent(fileId)}/${encodeURIComponent(sheetName)}?row_index=${rowIndex}&radius=4`
     ),
+  getGDriveStatus: () => apiFetch<GDriveStatusResponse>("/api/vault/gdrive/status"),
+  syncGDrive: () => apiFetch<GDriveSyncResponse>("/api/vault/gdrive/sync", { method: "POST" }),
+  listMemories: () => apiFetch<MemoryItem[]>("/api/memories"),
+  createMemory: (content: string, category = "general") =>
+    apiFetch<MemoryItem>("/api/memories", {
+      method: "POST",
+      body: JSON.stringify({ content, category }),
+    }),
+  updateMemory: (id: string, content: string, category?: string) =>
+    apiFetch<MemoryItem>(`/api/memories/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify({ content, ...(category ? { category } : {}) }),
+    }),
+  deleteMemory: (id: string) =>
+    apiFetch<void>(`/api/memories/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  listConflicts: () => apiFetch<ConflictItem[]>("/api/conflicts"),
+  getPendingDiff: () => apiFetch<PendingDiffResponse>("/api/conflicts/pending-diff"),
+  scanDocsUpdate: () => apiFetch<DocsUpdateScanResponse>("/api/conflicts/scan", { method: "POST" }),
+  resolveConflict: (
+    conflictId: string,
+    action: "keep_new_archive_old" | "keep_both_parallel" | "keep_old_ignore_new",
+    note = ""
+  ) =>
+    apiFetch<ConflictItem>(`/api/conflicts/${encodeURIComponent(conflictId)}/resolve`, {
+      method: "POST",
+      body: JSON.stringify({ action, note }),
+    }),
   listSessions: () => apiFetch<ChatSession[]>("/api/chat/sessions"),
   createSession: (collections: string[] = []) =>
     apiFetch<ChatSession>("/api/chat/sessions", {
@@ -210,6 +316,8 @@ export interface StreamHandlers {
   onToken?: (text: string) => void;
   onCitations?: (citations: CitationItem[]) => void;
   onVerification?: (verification: VerificationResult) => void;
+  onMemoryEvent?: (evt: MemoryEventPayload) => void;
+  onConflictEvent?: (evt: ConflictEventPayload) => void;
   onDone?: (payload: { message_id: string; abstained: boolean }) => void;
   onError?: (detail: string) => void;
 }
@@ -266,6 +374,10 @@ export async function streamChat(
       handlers.onCitations?.((parsed.citations as CitationItem[]) ?? []);
     } else if (eventName === "verification") {
       handlers.onVerification?.(parsed as unknown as VerificationResult);
+    } else if (eventName === "memory_event") {
+      handlers.onMemoryEvent?.(parsed as unknown as MemoryEventPayload);
+    } else if (eventName === "conflict_event") {
+      handlers.onConflictEvent?.(parsed as unknown as ConflictEventPayload);
     } else if (eventName === "done") {
       handlers.onDone?.({
         message_id: String(parsed.message_id ?? ""),

@@ -5,10 +5,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { ChatWorkspace } from "@/components/ChatWorkspace";
 import { CitationInspector } from "@/components/CitationInspector";
+import { ConflictDialog } from "@/components/ConflictDialog";
+import { MemoryDialog } from "@/components/MemoryDialog";
 import { SettingsDialog } from "@/components/SettingsDialog";
 import { VaultSidebar } from "@/components/VaultSidebar";
 import {
   type CitationItem,
+  type ConflictEventPayload,
+  type MemoryEventPayload,
   myragApi,
   type SettingsUpdatePayload,
   streamChat,
@@ -21,6 +25,8 @@ export default function HomePage() {
   const [selectedCollections, setSelectedCollections] = useState<string[]>([]);
   const [selectedCitation, setSelectedCitation] = useState<CitationItem | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [memoriesOpen, setMemoriesOpen] = useState(false);
+  const [conflictsOpen, setConflictsOpen] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   const [isStreaming, setIsStreaming] = useState(false);
@@ -28,6 +34,8 @@ export default function HomePage() {
   const [streamingStatus, setStreamingStatus] = useState("");
   const [streamingVerification, setStreamingVerification] =
     useState<VerificationResult | null>(null);
+  const [pendingMemoryCard, setPendingMemoryCard] = useState<MemoryEventPayload | null>(null);
+  const [pendingConflictCard, setPendingConflictCard] = useState<ConflictEventPayload | null>(null);
 
   const { data: tree } = useQuery({
     queryKey: ["vault-tree"],
@@ -44,6 +52,21 @@ export default function HomePage() {
   const { data: settings } = useQuery({
     queryKey: ["app-settings"],
     queryFn: myragApi.getSettings,
+  });
+
+  const { data: memories = [] } = useQuery({
+    queryKey: ["user-memories"],
+    queryFn: myragApi.listMemories,
+  });
+
+  const { data: conflicts = [] } = useQuery({
+    queryKey: ["doc-conflicts"],
+    queryFn: myragApi.listConflicts,
+  });
+
+  const { data: pendingDiff } = useQuery({
+    queryKey: ["pending-diff"],
+    queryFn: myragApi.getPendingDiff,
   });
 
   const { data: messages = [] } = useQuery({
@@ -88,6 +111,8 @@ export default function HomePage() {
     mutationFn: myragApi.syncVault,
     onSuccess: (report) => {
       queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
+      queryClient.invalidateQueries({ queryKey: ["pending-diff"] });
+      queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
       toast.success(
         `Đồng bộ xong (+${report.added} mới, ~${report.updated} cập nhật, -${report.deleted} xóa)`
       );
@@ -98,6 +123,33 @@ export default function HomePage() {
     onError: (err: Error) => {
       toast.error(`Lỗi đồng bộ kho: ${err.message}`);
     },
+  });
+
+  const gdriveMutation = useMutation({
+    mutationFn: myragApi.syncGDrive,
+    onSuccess: (rep) => {
+      queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
+      queryClient.invalidateQueries({ queryKey: ["pending-diff"] });
+      toast.success(
+        `Google Drive: +${rep.downloaded} tải, +${rep.exported} export, -${rep.deleted} xóa`
+      );
+    },
+    onError: (err: Error) => {
+      toast.error(`Lỗi Google Drive: ${err.message}`);
+    },
+  });
+
+  const scanConflictsMutation = useMutation({
+    mutationFn: myragApi.scanDocsUpdate,
+    onSuccess: (rep) => {
+      queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
+      queryClient.invalidateQueries({ queryKey: ["pending-diff"] });
+      queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
+      toast.success(
+        `Quét /docs-update xong: ${rep.new_conflicts.length} xung đột mới (${rep.total_pending_conflicts} đang chờ).`
+      );
+    },
+    onError: (err: Error) => toast.error(err.message),
   });
 
   const createSessionMutation = useMutation({
@@ -143,6 +195,8 @@ export default function HomePage() {
       setStreamingText("");
       setStreamingStatus("Đang khởi tạo truy vấn…");
       setStreamingVerification(null);
+      setPendingMemoryCard(null);
+      setPendingConflictCard(null);
 
       try {
         await streamChat(
@@ -164,8 +218,16 @@ export default function HomePage() {
                 setSelectedCitation(cits[0]);
               }
             },
-            onVerification: (ver) => {
-              setStreamingVerification(ver);
+            onVerification: (ver) => setStreamingVerification(ver),
+            onMemoryEvent: (evt) => {
+              setPendingMemoryCard(evt);
+              queryClient.invalidateQueries({ queryKey: ["user-memories"] });
+            },
+            onConflictEvent: (evt) => {
+              setPendingConflictCard(evt);
+              queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
+              queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
+              queryClient.invalidateQueries({ queryKey: ["pending-diff"] });
             },
             onError: (detail) => {
               toast.error(detail);
@@ -192,6 +254,7 @@ export default function HomePage() {
     toast.success("Đã lưu cài đặt MyRAG");
   };
 
+  const pendingConflictsCount = conflicts.filter((c) => c.resolution_status === "pending").length;
   const activeSession = sessions.find((s) => s.id === activeSessionId);
 
   return (
@@ -204,6 +267,14 @@ export default function HomePage() {
           onSelectAllCollections={() => setSelectedCollections([])}
           onSyncVault={() => syncMutation.mutate()}
           isSyncing={syncMutation.isPending}
+          gdriveConfigured={Boolean(settings?.gdrive_configured)}
+          onSyncGDrive={() => gdriveMutation.mutate()}
+          isSyncingGDrive={gdriveMutation.isPending}
+          memoryCount={memories.length}
+          pendingConflictsCount={pendingConflictsCount}
+          pendingChangesCount={pendingDiff?.total_changes ?? 0}
+          onOpenMemories={() => setMemoriesOpen(true)}
+          onOpenConflicts={() => setConflictsOpen(true)}
           sessions={sessions}
           activeSessionId={activeSessionId}
           onSelectSession={(id) => {
@@ -233,6 +304,22 @@ export default function HomePage() {
         streamingText={streamingText}
         streamingStatus={streamingStatus}
         streamingVerification={streamingVerification}
+        pendingMemoryCard={pendingMemoryCard}
+        pendingConflictCard={pendingConflictCard}
+        onApproveMemory={async (content) => {
+          await myragApi.createMemory(content);
+          await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
+          setPendingMemoryCard(null);
+          toast.success("Đã lưu vào User Memory");
+        }}
+        onDismissMemoryCard={() => setPendingMemoryCard(null)}
+        onUndoAutoMemory={async (id) => {
+          await myragApi.deleteMemory(id);
+          await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
+          setPendingMemoryCard(null);
+          toast.success("Đã hoàn tác memory vừa tự lưu");
+        }}
+        onOpenConflicts={() => setConflictsOpen(true)}
         isStreaming={isStreaming}
         onSendMessage={handleSendMessage}
         onSelectCitation={(cit) => setSelectedCitation(cit)}
@@ -246,6 +333,44 @@ export default function HomePage() {
         pageImageUrl={chunkDetail?.page_image_url}
         tabularPreview={tabularPreview}
         onClose={() => setSelectedCitation(null)}
+      />
+
+      <MemoryDialog
+        open={memoriesOpen}
+        onOpenChange={setMemoriesOpen}
+        memories={memories}
+        onCreate={async (content) => {
+          await myragApi.createMemory(content);
+          await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
+          toast.success("Đã thêm User Memory");
+        }}
+        onUpdate={async (id, content) => {
+          await myragApi.updateMemory(id, content);
+          await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
+          toast.success("Đã cập nhật Memory");
+        }}
+        onDelete={async (id) => {
+          await myragApi.deleteMemory(id);
+          await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
+          toast.success("Đã xóa Memory");
+        }}
+      />
+
+      <ConflictDialog
+        open={conflictsOpen}
+        onOpenChange={setConflictsOpen}
+        conflicts={conflicts}
+        pendingDiff={pendingDiff}
+        isScanning={scanConflictsMutation.isPending}
+        onScanUpdates={async () => {
+          await scanConflictsMutation.mutateAsync();
+        }}
+        onResolve={async (cid, action, note) => {
+          await myragApi.resolveConflict(cid, action, note);
+          await queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
+          await queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
+          toast.success("Đã lưu quyết định xử lý xung đột");
+        }}
       />
 
       <SettingsDialog

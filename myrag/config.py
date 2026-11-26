@@ -67,12 +67,21 @@ class MyRAGSettings(BaseSettings):
         default="deny", alias="MYRAG_OPENROUTER_DATA_COLLECTION"
     )
 
+    # Google Drive 1-way mirror (Phase 3)
+    google_drive_credentials_file: str = Field(default="", alias="GOOGLE_DRIVE_CREDENTIALS_FILE")
+    google_drive_sync_folder_ids: str = Field(default="", alias="GOOGLE_DRIVE_SYNC_FOLDER_IDS")
+
     # Security & API server
     open_notebook_encryption_key: str = Field(default="", alias="OPEN_NOTEBOOK_ENCRYPTION_KEY")
     myrag_app_password: str = Field(default="", alias="MYRAG_APP_PASSWORD")
     myrag_api_host: str = Field(default="127.0.0.1", alias="MYRAG_API_HOST")
     myrag_api_port: int = Field(default=5055, alias="MYRAG_API_PORT")
     cors_origins: str = Field(default="", alias="CORS_ORIGINS")
+
+    @property
+    def gdrive_folder_ids_list(self) -> list[str]:
+        """Configured non-empty Google Drive folder IDs."""
+        return [fid.strip() for fid in self.google_drive_sync_folder_ids.split(",") if fid.strip()]
 
     @property
     def sqlite_path(self) -> Path:

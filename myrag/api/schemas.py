@@ -40,6 +40,8 @@ class VaultFileItem(BaseModel):
     status_message: str
     chunk_count: int
     indexed_at: str
+    lifecycle_status: str = "active"
+    effective_note: str = ""
 
 
 class VaultCollectionGroup(BaseModel):
@@ -141,12 +143,91 @@ class SettingsResponse(BaseModel):
     docs_update_mode: str
     daily_budget_usd: float
     openrouter_data_collection: str
+    gdrive_configured: bool = False
+    gdrive_folder_ids: list[str] = Field(default_factory=list)
     s1_thresholds: S1ThresholdsSchema
 
 
 class SettingsUpdateRequest(BaseModel):
-    memory_mode: str | None = Field(default=None, pattern="^(command_only|confirm|auto)$")
-    docs_update_mode: str | None = Field(default=None, pattern="^(command_only|confirm)$")
+    memory_mode: str | None = Field(default=None, pattern="^(command_only|suggest|auto)$")
+    docs_update_mode: str | None = Field(default=None, pattern="^(command_only|auto_detect)$")
     daily_budget_usd: float | None = Field(default=None, ge=0.0, le=1000.0)
     llm_reasoning_enabled: bool | None = None
     s1_thresholds: S1ThresholdsSchema | None = None
+
+
+class MemoryItem(BaseModel):
+    id: str
+    memory_key: str
+    content: str
+    category: str
+    source_session_id: str | None = None
+    status: str
+    superseded_by: str = ""
+    created_at: str
+    updated_at: str
+
+
+class MemoryCreateRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=2000)
+    memory_key: str = Field(default="", max_length=120)
+    category: str = Field(default="general", max_length=60)
+
+
+class MemoryUpdateRequest(BaseModel):
+    content: str = Field(min_length=1, max_length=2000)
+    category: str | None = Field(default=None, max_length=60)
+
+
+class ConflictItem(BaseModel):
+    id: str
+    file_id_a: str
+    file_id_b: str
+    rel_path_a: str
+    rel_path_b: str
+    excerpt_a: str
+    excerpt_b: str
+    conflict_type: str
+    description: str
+    resolution_status: str
+    resolution_action: str
+    resolution_note: str
+    s1_scores: dict[str, Any]
+    created_at: str
+    resolved_at: str | None = None
+
+
+class ConflictResolveRequest(BaseModel):
+    action: str = Field(pattern="^(keep_new_archive_old|keep_both_parallel|keep_old_ignore_new)$")
+    note: str = Field(default="", max_length=500)
+
+
+class DocsUpdateScanResponse(BaseModel):
+    sync: SyncResponse
+    new_conflicts: list[ConflictItem]
+    total_pending_conflicts: int
+
+
+class PendingDiffResponse(BaseModel):
+    added: list[str]
+    modified: list[str]
+    deleted: list[str]
+    version_pairs: list[dict[str, str]]
+    total_changes: int
+
+
+class GDriveStatusResponse(BaseModel):
+    configured: bool
+    folder_ids: list[str]
+    states: list[dict[str, Any]]
+
+
+class GDriveSyncResponse(BaseModel):
+    folders_synced: int
+    downloaded: int
+    exported: int
+    deleted: int
+    unchanged: int
+    errors: list[str]
+    vault_sync: SyncResponse
+    duration_ms: float

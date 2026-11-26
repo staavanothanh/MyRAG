@@ -9,6 +9,8 @@ from fastapi.responses import FileResponse
 from myrag.api.dependencies import AppContainer, get_container
 from myrag.api.schemas import (
     ChunkDetailResponse,
+    GDriveStatusResponse,
+    GDriveSyncResponse,
     SyncResponse,
     TabularPreviewResponse,
     VaultTreeResponse,
@@ -31,8 +33,13 @@ async def get_vault_tree(
 async def sync_vault(
     container: AppContainer = Depends(get_container),
 ) -> SyncResponse:
-    """Trigger incremental SHA-256 sync against the read-only local vault."""
-    report = await container.vault_sync.sync()
+    """Trigger incremental SHA-256 sync (and auto-detect conflicts if configured)."""
+    settings = await container.store.get_all_settings()
+    if str(settings.get("docs_update_mode", "command_only")) == "auto_detect":
+        docs_rep = await container.conflict_resolver.run_docs_update()
+        report = docs_rep.sync
+    else:
+        report = await container.vault_sync.sync()
     return SyncResponse(
         added=report.added,
         updated=report.updated,
@@ -41,6 +48,44 @@ async def sync_vault(
         skipped=report.skipped,
         errors=report.errors,
         duration_ms=round(report.duration_ms, 2),
+    )
+
+
+@router.get("/gdrive/status", response_model=GDriveStatusResponse)
+async def get_gdrive_status(
+    container: AppContainer = Depends(get_container),
+) -> GDriveStatusResponse:
+    """Return Google Drive 1-way mirror configuration & sync cursor state (never secrets)."""
+    cfg = container.settings
+    folder_ids = cfg.gdrive_folder_ids_list
+    configured = bool(cfg.google_drive_credentials_file.strip() and folder_ids)
+    states = await container.store.list_gdrive_states()
+    return GDriveStatusResponse(configured=configured, folder_ids=folder_ids, states=states)
+
+
+@router.post("/gdrive/sync", response_model=GDriveSyncResponse)
+async def sync_gdrive_mirror(
+    container: AppContainer = Depends(get_container),
+) -> GDriveSyncResponse:
+    """Mirror configured Google Drive folders 1-way into `Vault/gdrive/` then sync Vault."""
+    rep = await container.gdrive_mirror.sync_folders(container.settings.gdrive_folder_ids_list)
+    return GDriveSyncResponse(
+        folders_synced=rep.folders_synced,
+        downloaded=rep.downloaded,
+        exported=rep.exported,
+        deleted=rep.deleted,
+        unchanged=rep.unchanged,
+        errors=rep.errors,
+        vault_sync=SyncResponse(
+            added=rep.vault_sync.added,
+            updated=rep.vault_sync.updated,
+            deleted=rep.vault_sync.deleted,
+            unchanged=rep.vault_sync.unchanged,
+            skipped=rep.vault_sync.skipped,
+            errors=rep.vault_sync.errors,
+            duration_ms=round(rep.vault_sync.duration_ms, 2),
+        ),
+        duration_ms=round(rep.duration_ms, 2),
     )
 
 

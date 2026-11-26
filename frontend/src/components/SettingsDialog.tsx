@@ -24,10 +24,10 @@ interface SettingsDialogProps {
 }
 
 export function SettingsDialog({ open, onOpenChange, settings, onSave }: SettingsDialogProps) {
-  const [memoryMode, setMemoryMode] = useState<"command_only" | "confirm" | "auto">(
+  const [memoryMode, setMemoryMode] = useState<"command_only" | "suggest" | "auto">(
     settings?.memory_mode ?? "command_only"
   );
-  const [docsUpdateMode, setDocsUpdateMode] = useState<"command_only" | "confirm">(
+  const [docsUpdateMode, setDocsUpdateMode] = useState<"command_only" | "auto_detect">(
     settings?.docs_update_mode ?? "command_only"
   );
   const [budget, setBudget] = useState<string>(String(settings?.daily_budget_usd ?? 2.0));
@@ -70,8 +70,8 @@ export function SettingsDialog({ open, onOpenChange, settings, onSave }: Setting
         <DialogHeader>
           <DialogTitle>Cài đặt MyRAG (3-Role Architecture)</DialogTitle>
           <DialogDescription>
-            Khóa API được quản lý an toàn trong `.env` phía backend và không bao giờ truyền ra trình
-            duyệt.
+            Khóa API và OAuth credentials được đọc an toàn trong `.env` phía backend và không bao
+            giờ truyền ra trình duyệt.
           </DialogDescription>
         </DialogHeader>
 
@@ -105,6 +105,14 @@ export function SettingsDialog({ open, onOpenChange, settings, onSave }: Setting
                   </Badge>
                 </div>
               </div>
+              <div className="flex items-center justify-between">
+                <span className="font-medium">Google Drive Mirror (1-chiều):</span>
+                <Badge variant={settings.gdrive_configured ? "default" : "secondary"}>
+                  {settings.gdrive_configured
+                    ? `${settings.gdrive_folder_ids.length} folder`
+                    : "Chưa cấu hình"}
+                </Badge>
+              </div>
               <div className="text-[11px] text-muted-foreground pt-1">
                 Vault: <code className="font-mono">{settings.vault_dir}</code>
               </div>
@@ -115,36 +123,36 @@ export function SettingsDialog({ open, onOpenChange, settings, onSave }: Setting
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <Label htmlFor="memory-mode" className="text-xs">
-                  Chế độ /memory (Phase 3)
+                  Chế độ /memory
                 </Label>
                 <select
                   id="memory-mode"
                   value={memoryMode}
                   onChange={(e) =>
-                    setMemoryMode(e.target.value as "command_only" | "confirm" | "auto")
+                    setMemoryMode(e.target.value as "command_only" | "suggest" | "auto")
                   }
                   className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
                 >
                   <option value="command_only">command_only (chỉ khi gọi lệnh)</option>
-                  <option value="confirm">confirm (hỏi xác nhận)</option>
-                  <option value="auto">auto (tự động)</option>
+                  <option value="suggest">suggest (gợi ý sau lượt chat)</option>
+                  <option value="auto">auto (tự động lưu + hoàn tác)</option>
                 </select>
               </div>
 
               <div className="space-y-1.5">
                 <Label htmlFor="docs-update-mode" className="text-xs">
-                  Chế độ /docs-update (Phase 3)
+                  Chế độ /docs-update
                 </Label>
                 <select
                   id="docs-update-mode"
                   value={docsUpdateMode}
                   onChange={(e) =>
-                    setDocsUpdateMode(e.target.value as "command_only" | "confirm")
+                    setDocsUpdateMode(e.target.value as "command_only" | "auto_detect")
                   }
                   className="h-9 w-full rounded-md border border-input bg-background px-2.5 text-xs"
                 >
-                  <option value="command_only">command_only</option>
-                  <option value="confirm">confirm</option>
+                  <option value="command_only">command_only (an toàn)</option>
+                  <option value="auto_detect">auto_detect (tự quét khi sync)</option>
                 </select>
               </div>
             </div>

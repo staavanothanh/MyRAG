@@ -1,0 +1,85 @@
+"""Slice 3.3 TDD tests for ConflictResolver (Tier 1 diff, Tier 2 semantic conflict, resolution)."""
+
+from pathlib import Path
+
+import pytest
+
+from myrag.ai.system_one import SystemOneJudge
+from myrag.db.store import LocalStore
+from myrag.ingest.vault_sync import LocalFolderConnector, VaultSync
+from myrag.rag.conflict_resolver import ConflictResolver
+from tests.fakes import FakeEmbeddingAdapter, FakeSystemOneAdapter, deterministic_vector
+
+
+@pytest.mark.asyncio
+async def test_conflict_resolver_tier1_tier2_and_all_actions(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    (vault / "hr").mkdir(parents=True)
+    f_v1 = vault / "hr" / "policy_v1.md"
+    f_v1.write_text("# Leave\nEmployees receive 12 days paid leave annually.\n", encoding="utf-8")
+
+    store = LocalStore(tmp_path / "index" / "myrag.sqlite", embedding_dim=1024)
+    await store.initialize()
+    embedder = FakeEmbeddingAdapter()
+    syncer = VaultSync(connector=LocalFolderConnector(vault), store=store, embedder=embedder)
+    await syncer.sync()
+
+    # Add conflicting v2 file to vault -> Tier 1 detects pending version pair (<100ms)
+    f_v2 = vault / "hr" / "policy_v2.md"
+    f_v2.write_text("# Leave\nEmployees receive 15 days paid leave annually.\n", encoding="utf-8")
+
+    def conflict_scorer(state, questions):
+        if "contradicts_claim" in questions:
+            return {"contradicts_claim": 0.91, "supersedes_by_date_or_authority": 0.87}
+        return {}
+
+    resolver = ConflictResolver(
+        store=store,
+        vault_sync=syncer,
+        embedder=embedder,
+        judge=SystemOneJudge(FakeSystemOneAdapter(conflict_scorer)),
+    )
+
+    diff = await resolver.preview_pending_diff()
+    assert diff.added == ["hr/policy_v2.md"]
+    assert len(diff.version_pairs) == 1
+
+    # Tier 2 detects semantic conflict and records pending conflict
+    report = await resolver.run_docs_update()
+    assert report.sync.added == 1
+    assert len(report.new_conflicts) == 1
+    assert report.total_pending_conflicts == 1
+    c_id = report.new_conflicts[0]["id"]
+
+    # Before resolution, both files are pending conflict -> hybrid_search returns both
+    hits_before = await store.hybrid_search(
+        "paid leave days", deterministic_vector("paid leave"), collections=["hr"], top_k=10
+    )
+    assert len(hits_before) == 2
+
+    # Action 1: keep_both_parallel keeps both active with effective note
+    res_parallel = await resolver.resolve(
+        c_id, action="keep_both_parallel", note="v1 applies until 2025, v2 from 2026"
+    )
+    assert res_parallel["resolution_action"] == "keep_both_parallel"
+    hits_par = await store.hybrid_search(
+        "paid leave", deterministic_vector("paid leave"), collections=["hr"], top_k=10
+    )
+    assert len(hits_par) == 2
+
+    # Action 2: keep_new_archive_old hides older v1 from search without touching disk file
+    c2 = await store.create_conflict(
+        file_id_a=report.new_conflicts[0]["file_id_a"],
+        file_id_b=report.new_conflicts[0]["file_id_b"],
+        rel_path_a="hr/policy_v2.md",
+        rel_path_b="hr/policy_v1.md",
+        excerpt_a="15 days",
+        excerpt_b="12 days",
+        description="Re-check conflict",
+    )
+    await resolver.resolve(c2["id"], action="keep_new_archive_old")
+    hits_arch = await store.hybrid_search(
+        "paid leave", deterministic_vector("paid leave"), collections=["hr"], top_k=10
+    )
+    assert [h.title for h in hits_arch] == ["policy_v2.md"]
+    assert f_v1.exists()  # Never deletes user file from local Vault!

@@ -4,12 +4,14 @@ import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
+  Brain,
   Menu,
   Send,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Table2,
+  Undo2,
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -20,6 +22,8 @@ import type {
   ChatMessage,
   ChatSession,
   CitationItem,
+  ConflictEventPayload,
+  MemoryEventPayload,
   VerificationResult,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -31,6 +35,12 @@ interface ChatWorkspaceProps {
   streamingText: string;
   streamingStatus: string;
   streamingVerification: VerificationResult | null;
+  pendingMemoryCard: MemoryEventPayload | null;
+  pendingConflictCard: ConflictEventPayload | null;
+  onApproveMemory: (content: string) => void;
+  onDismissMemoryCard: () => void;
+  onUndoAutoMemory: (id: string) => void;
+  onOpenConflicts: () => void;
   isStreaming: boolean;
   onSendMessage: (query: string) => void;
   onSelectCitation: (citation: CitationItem) => void;
@@ -90,6 +100,12 @@ export function ChatWorkspace({
   streamingText,
   streamingStatus,
   streamingVerification,
+  pendingMemoryCard,
+  pendingConflictCard,
+  onApproveMemory,
+  onDismissMemoryCard,
+  onUndoAutoMemory,
+  onOpenConflicts,
   isStreaming,
   onSendMessage,
   onSelectCitation,
@@ -101,7 +117,7 @@ export function ChatWorkspace({
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, streamingText, streamingStatus, streamingVerification]);
+  }, [messages, streamingText, streamingStatus, streamingVerification, pendingMemoryCard]);
 
   const handleSubmit = () => {
     const trimmed = draft.trim();
@@ -150,8 +166,10 @@ export function ChatWorkspace({
             <Sparkles className="mx-auto h-6 w-6 text-primary" />
             <h2 className="font-display text-base font-semibold">Sẵn sàng tra cứu kho cục bộ</h2>
             <p className="text-xs text-muted-foreground leading-relaxed">
-              Hỗ trợ văn bản, PDF scan/biểu đồ (Track B) và bảng biểu Excel/CSV (Track A DuckDB)
-              qua 3 điểm chốt kiểm chứng <strong>System One (Chốt 1 · Chốt 2 · Chốt 3)</strong>.
+              Hỗ trợ văn bản, PDF scan/biểu đồ (Track B), bảng biểu Excel/CSV (Track A DuckDB),
+              <code className="font-mono"> /memory </code> và{" "}
+              <code className="font-mono">/docs-update</code> qua 3 điểm chốt{" "}
+              <strong>System One</strong>.
             </p>
           </div>
         )}
@@ -227,9 +245,7 @@ export function ChatWorkspace({
                   <span>{streamingStatus}</span>
                 </div>
               )}
-              {streamingVerification && (
-                <VerificationBadge verification={streamingVerification} />
-              )}
+              {streamingVerification && <VerificationBadge verification={streamingVerification} />}
             </div>
             {streamingText && (
               <div className="w-full rounded-lg border border-border bg-card px-4 py-3 text-sm leading-relaxed">
@@ -238,6 +254,76 @@ export function ChatWorkspace({
                 </div>
               </div>
             )}
+          </div>
+        )}
+
+        {pendingMemoryCard &&
+          (pendingMemoryCard.event_type === "proposed" ||
+            pendingMemoryCard.event_type === "suggested") &&
+          pendingMemoryCard.suggested_content && (
+            <div className="mx-auto max-w-3xl rounded-md border border-primary/40 bg-primary/5 p-3 text-xs flex items-center justify-between gap-3">
+              <div className="flex items-start gap-2 min-w-0">
+                <Brain className="h-4 w-4 text-primary shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-medium text-foreground">Lưu vào User Memory?</div>
+                  <p className="text-muted-foreground mt-0.5">
+                    {pendingMemoryCard.suggested_content}
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <Button
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  onClick={() => onApproveMemory(pendingMemoryCard.suggested_content!)}
+                >
+                  Lưu
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 px-2 text-xs"
+                  onClick={onDismissMemoryCard}
+                >
+                  Bỏ qua
+                </Button>
+              </div>
+            </div>
+          )}
+
+        {pendingMemoryCard &&
+          pendingMemoryCard.event_type === "auto_saved" &&
+          pendingMemoryCard.memory && (
+            <div className="mx-auto max-w-3xl rounded-md border border-border bg-card p-3 text-xs flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <Brain className="h-4 w-4 text-primary shrink-0" />
+                <span className="truncate">
+                  Đã tự lưu vào Memory: <strong>{pendingMemoryCard.memory.content}</strong>
+                </span>
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                className="h-7 px-2 text-xs gap-1 shrink-0"
+                onClick={() => onUndoAutoMemory(pendingMemoryCard.memory!.id)}
+              >
+                <Undo2 className="h-3 w-3" /> Hoàn tác
+              </Button>
+            </div>
+          )}
+
+        {pendingConflictCard && pendingConflictCard.total_pending > 0 && (
+          <div className="mx-auto max-w-3xl rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-xs flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+              <span>
+                Phát hiện <strong>{pendingConflictCard.total_pending}</strong> xung đột tài liệu
+                đang chờ bạn chọn phiên bản hiệu lực.
+              </span>
+            </div>
+            <Button size="sm" variant="outline" className="h-7 text-xs" onClick={onOpenConflicts}>
+              Mở bảng đối chiếu
+            </Button>
           </div>
         )}
 
@@ -256,7 +342,7 @@ export function ChatWorkspace({
                   handleSubmit();
                 }
               }}
-              placeholder="Đặt câu hỏi về tài liệu, PDF scan hoặc bảng Excel... (Enter gửi, Shift+Enter xuống dòng)"
+              placeholder="Đặt câu hỏi hoặc gõ /memory, /docs-update... (Enter gửi, Shift+Enter xuống dòng)"
               rows={2}
               className="min-h-[52px] max-h-40 resize-none bg-background text-sm"
               disabled={isStreaming}
@@ -270,7 +356,7 @@ export function ChatWorkspace({
             </Button>
           </div>
           <div className="flex items-center justify-between text-[11px] text-muted-foreground px-1">
-            <span>Hỗ trợ `/memory` &amp; `/docs-update` (Phase 3 hooks — 0 token)</span>
+            <span>Lệnh: `/memory &lt;text|list|forget&gt;` · `/docs-update`</span>
             <span className="font-mono">Chốt 1 · Chốt 2 · Chốt 3 Active</span>
           </div>
         </div>

@@ -1,4 +1,4 @@
-"""End-to-end FastAPI vertical slice tests covering Phase 1 + Phase 2 preview/SSE flows."""
+"""End-to-end FastAPI vertical slice tests covering Phases 1, 2, and 3."""
 
 import json
 from pathlib import Path
@@ -12,12 +12,32 @@ from myrag.api.main import create_app
 from myrag.config import MyRAGSettings
 from myrag.db.store import LocalStore
 from myrag.db.tabular_store import TabularStore
+from myrag.ingest.gdrive_mirror import GDriveChange, GDriveRemoteFile, GoogleDriveMirror
 from myrag.ingest.track_b_pdf import LayoutVisionPDFTrack
 from myrag.ingest.vault_sync import LocalFolderConnector, VaultSync
 from myrag.rag.chat_engine import UnifiedChatRAG
+from myrag.rag.conflict_resolver import ConflictResolver
+from myrag.rag.memory_manager import MemoryManager
 from myrag.rag.tabular_query import TabularQueryEngine
 from myrag.rag.verifier import AnswerVerifier
 from tests.fakes import FakeEmbeddingAdapter, FakeLLMAdapter, FakeSystemOneAdapter
+
+
+class _NoopDriveClient:
+    async def get_start_page_token(self) -> str:
+        return "tok_init"
+
+    async def list_folder_files(self, folder_id: str) -> list[GDriveRemoteFile]:
+        return []
+
+    async def list_changes(self, page_token: str) -> tuple[list[GDriveChange], str]:
+        return [], page_token
+
+    async def download_file(self, file_id: str) -> bytes:
+        return b""
+
+    async def export_file(self, file_id: str, export_mime: str) -> bytes:
+        return b""
 
 
 def _build_test_container(tmp_path: Path) -> AppContainer:
@@ -64,6 +84,18 @@ def _build_test_container(tmp_path: Path) -> AppContainer:
     )
     tab_engine = TabularQueryEngine(store=store, tabular_store=tabular_store, llm=llm)
     verifier = AnswerVerifier(judge=judge, store=store)
+    memory_manager = MemoryManager(
+        store=store, embedder=embedder, judge=judge, llm=llm, vault_dir=vault_dir
+    )
+    conflict_resolver = ConflictResolver(
+        store=store, vault_sync=vault_sync, embedder=embedder, judge=judge
+    )
+    gdrive_mirror = GoogleDriveMirror(
+        client=_NoopDriveClient(),
+        store=store,
+        vault_sync=vault_sync,
+        vault_dir=vault_dir,
+    )
     chat_rag = UnifiedChatRAG(
         store=store,
         embedder=embedder,
@@ -71,6 +103,8 @@ def _build_test_container(tmp_path: Path) -> AppContainer:
         llm=llm,
         tabular_engine=tab_engine,
         verifier=verifier,
+        memory_manager=memory_manager,
+        conflict_resolver=conflict_resolver,
     )
     return AppContainer(
         settings=cfg,
@@ -80,6 +114,9 @@ def _build_test_container(tmp_path: Path) -> AppContainer:
         llm=llm,
         judge=judge,
         vault_sync=vault_sync,
+        memory_manager=memory_manager,
+        conflict_resolver=conflict_resolver,
+        gdrive_mirror=gdrive_mirror,
         chat_rag=chat_rag,
     )
 
@@ -163,8 +200,45 @@ def test_full_api_vertical_slice(tmp_path: Path) -> None:
 
         upd = client.put(
             "/api/settings",
-            json={"memory_mode": "confirm", "daily_budget_usd": 5.0},
+            json={
+                "memory_mode": "suggest",
+                "docs_update_mode": "auto_detect",
+                "daily_budget_usd": 5.0,
+            },
         )
         assert upd.status_code == 200
-        assert upd.json()["memory_mode"] == "confirm"
-        assert upd.json()["daily_budget_usd"] == 5.0
+        assert upd.json()["memory_mode"] == "suggest"
+        assert upd.json()["docs_update_mode"] == "auto_detect"
+
+        # 5. Phase 3 endpoints: /memory command, /api/memories CRUD, /docs-update, GDrive status
+        mem_sse = client.post(
+            "/api/chat/stream",
+            json={"session_id": sess["id"], "query": "/memory Always cite exact line numbers"},
+        )
+        assert mem_sse.status_code == 200
+        mem_evts = _parse_sse(mem_sse.text)
+        assert any(n == "memory_event" for n, _ in mem_evts)
+
+        mems = client.get("/api/memories").json()
+        assert len(mems) == 1
+        assert "Always cite exact line numbers" in mems[0]["content"]
+
+        upd_mem = client.put(
+            f"/api/memories/{mems[0]['id']}",
+            json={"content": "Always cite page or line spans", "category": "style"},
+        )
+        assert upd_mem.status_code == 200
+        assert upd_mem.json()["category"] == "style"
+        assert client.delete(f"/api/memories/{mems[0]['id']}").status_code == 204
+        assert client.get("/api/memories").json() == []
+
+        docs_sse = client.post(
+            "/api/chat/stream",
+            json={"session_id": sess["id"], "query": "/docs-update"},
+        )
+        assert docs_sse.status_code == 200
+        assert any("docs-update" in str(d) for _, d in _parse_sse(docs_sse.text))
+
+        assert client.get("/api/conflicts").status_code == 200
+        assert client.get("/api/conflicts/pending-diff").json()["total_changes"] == 0
+        assert client.get("/api/vault/gdrive/status").json()["configured"] is False

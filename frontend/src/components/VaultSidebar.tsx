@@ -2,8 +2,11 @@
 
 import { useState } from "react";
 import {
+  AlertTriangle,
+  Brain,
   ChevronDown,
   ChevronRight,
+  CloudDownload,
   FolderOpen,
   MessageSquarePlus,
   Moon,
@@ -27,6 +30,14 @@ interface VaultSidebarProps {
   onSelectAllCollections: () => void;
   onSyncVault: () => void;
   isSyncing: boolean;
+  gdriveConfigured: boolean;
+  onSyncGDrive: () => void;
+  isSyncingGDrive: boolean;
+  memoryCount: number;
+  pendingConflictsCount: number;
+  pendingChangesCount: number;
+  onOpenMemories: () => void;
+  onOpenConflicts: () => void;
   sessions: ChatSession[];
   activeSessionId: string | null;
   onSelectSession: (id: string) => void;
@@ -42,6 +53,14 @@ export function VaultSidebar({
   onSelectAllCollections,
   onSyncVault,
   isSyncing,
+  gdriveConfigured,
+  onSyncGDrive,
+  isSyncingGDrive,
+  memoryCount,
+  pendingConflictsCount,
+  pendingChangesCount,
+  onOpenMemories,
+  onOpenConflicts,
   sessions,
   activeSessionId,
   onSelectSession,
@@ -90,13 +109,56 @@ export function VaultSidebar({
           <MessageSquarePlus className="h-4 w-4" />
           Cuộc trò chuyện mới
         </Button>
+
+        <div className="grid grid-cols-2 gap-1.5">
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 px-2 text-xs justify-between"
+            onClick={onOpenMemories}
+          >
+            <span className="flex items-center gap-1">
+              <Brain className="h-3.5 w-3.5 text-primary" />
+              Memory
+            </span>
+            <Badge variant="secondary" className="text-[10px] font-mono px-1">
+              {memoryCount}
+            </Badge>
+          </Button>
+
+          <Button
+            variant="outline"
+            size="sm"
+            className={cn(
+              "h-7 px-2 text-xs justify-between",
+              (pendingConflictsCount > 0 || pendingChangesCount > 0) && "border-amber-500/60"
+            )}
+            onClick={onOpenConflicts}
+          >
+            <span className="flex items-center gap-1">
+              <AlertTriangle
+                className={cn(
+                  "h-3.5 w-3.5",
+                  pendingConflictsCount > 0 ? "text-amber-600" : "text-muted-foreground"
+                )}
+              />
+              Xung đột
+            </span>
+            <Badge
+              variant={pendingConflictsCount > 0 ? "destructive" : "secondary"}
+              className="text-[10px] font-mono px-1"
+            >
+              {pendingConflictsCount > 0 ? pendingConflictsCount : pendingChangesCount}
+            </Badge>
+          </Button>
+        </div>
       </div>
 
       <div className="px-3 pb-2">
         <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground mb-1.5">
           Phiên chat ({sessions.length})
         </div>
-        <div className="max-h-44 overflow-y-auto space-y-1 pr-1">
+        <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
           {sessions.length === 0 ? (
             <p className="text-xs text-muted-foreground py-2 px-1">Chưa có cuộc trò chuyện nào.</p>
           ) : (
@@ -131,21 +193,35 @@ export function VaultSidebar({
 
       <Separator />
 
-      <div className="flex items-center justify-between px-3 pt-3 pb-2">
-        <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
-          <FolderOpen className="h-3.5 w-3.5" />
-          <span>Kho tài liệu ({tree?.total_files ?? 0})</span>
+      <div className="flex items-center justify-between px-3 pt-3 pb-2 gap-1">
+        <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground truncate">
+          <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+          <span>Kho ({tree?.total_files ?? 0})</span>
         </div>
-        <Button
-          variant="outline"
-          size="sm"
-          className="h-7 px-2 text-xs gap-1"
-          onClick={onSyncVault}
-          disabled={isSyncing}
-        >
-          <RefreshCw className={cn("h-3 w-3", isSyncing && "animate-spin")} />
-          {isSyncing ? "Đang quét" : "Đồng bộ kho"}
-        </Button>
+        <div className="flex items-center gap-1">
+          {gdriveConfigured && (
+            <Button
+              variant="outline"
+              size="icon"
+              className="h-7 w-7"
+              onClick={onSyncGDrive}
+              disabled={isSyncingGDrive}
+              title="Đồng bộ 1 chiều từ Google Drive"
+            >
+              <CloudDownload className={cn("h-3.5 w-3.5", isSyncingGDrive && "animate-pulse")} />
+            </Button>
+          )}
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 px-2 text-xs gap-1"
+            onClick={onSyncVault}
+            disabled={isSyncing}
+          >
+            <RefreshCw className={cn("h-3 w-3", isSyncing && "animate-spin")} />
+            {isSyncing ? "Đang quét" : "Đồng bộ kho"}
+          </Button>
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-1.5">
@@ -188,12 +264,21 @@ export function VaultSidebar({
                   {col.files.map((f) => (
                     <div
                       key={f.id}
-                      className="flex items-center justify-between text-[11px] text-muted-foreground py-0.5"
-                      title={f.status_message || f.rel_path}
+                      className={cn(
+                        "flex items-center justify-between text-[11px] py-0.5",
+                        f.lifecycle_status && f.lifecycle_status !== "active"
+                          ? "text-muted-foreground/50 line-through"
+                          : "text-muted-foreground"
+                      )}
+                      title={f.effective_note || f.status_message || f.rel_path}
                     >
                       <span className="truncate pr-2">{f.title}</span>
                       <span className="font-mono shrink-0">
-                        {f.status === "indexed" ? `${f.chunk_count}c` : f.status}
+                        {f.lifecycle_status && f.lifecycle_status !== "active"
+                          ? f.lifecycle_status
+                          : f.status === "indexed"
+                            ? `${f.chunk_count}c`
+                            : f.status}
                       </span>
                     </div>
                   ))}
@@ -205,8 +290,8 @@ export function VaultSidebar({
 
         {tree && tree.collections.length === 0 && (
           <div className="rounded-md border border-dashed border-border p-3 text-xs text-muted-foreground">
-            Kho đang trống. Đặt file `.md`, `.txt`, `.pdf`, `.docx` vào thư mục Vault rồi bấm{" "}
-            <strong>Đồng bộ kho</strong>.
+            Kho đang trống. Đặt file `.md`, `.txt`, `.pdf`, `.docx`, `.xlsx`, `.csv` vào thư mục
+            Vault rồi bấm <strong>Đồng bộ kho</strong>.
           </div>
         )}
       </div>

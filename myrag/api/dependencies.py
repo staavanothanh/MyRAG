@@ -1,4 +1,4 @@
-"""Dependency container wiring settings, stores, AI adapters, VaultSync, and UnifiedChatRAG."""
+"""Dependency container wiring settings, stores, AI adapters, ingestors, and RAG engines."""
 
 from dataclasses import dataclass
 
@@ -17,9 +17,12 @@ from myrag.ai.system_one import (
 from myrag.config import MyRAGSettings, get_settings
 from myrag.db.store import LocalStore
 from myrag.db.tabular_store import TabularStore
+from myrag.ingest.gdrive_mirror import GoogleDriveMirror, HttpxGoogleDriveClient
 from myrag.ingest.track_b_pdf import LayoutVisionPDFTrack
 from myrag.ingest.vault_sync import LocalFolderConnector, VaultSync
 from myrag.rag.chat_engine import UnifiedChatRAG
+from myrag.rag.conflict_resolver import ConflictResolver
+from myrag.rag.memory_manager import MemoryManager
 from myrag.rag.tabular_query import TabularQueryEngine
 from myrag.rag.verifier import AnswerVerifier
 
@@ -35,6 +38,9 @@ class AppContainer:
     llm: LLMAdapter
     judge: SystemOneJudge
     vault_sync: VaultSync
+    memory_manager: MemoryManager
+    conflict_resolver: ConflictResolver
+    gdrive_mirror: GoogleDriveMirror
     chat_rag: UnifiedChatRAG
 
 
@@ -97,6 +103,25 @@ def build_default_container(settings: MyRAGSettings | None = None) -> AppContain
         store=store,
         risk_threshold=judge.thresholds.verification_risk_max,
     )
+    memory_manager = MemoryManager(
+        store=store,
+        embedder=embedder,
+        judge=judge,
+        llm=llm,
+        vault_dir=cfg.myrag_vault_dir,
+    )
+    conflict_resolver = ConflictResolver(
+        store=store,
+        vault_sync=vault_sync,
+        embedder=embedder,
+        judge=judge,
+    )
+    gdrive_mirror = GoogleDriveMirror(
+        client=HttpxGoogleDriveClient(credentials_file=cfg.google_drive_credentials_file),
+        store=store,
+        vault_sync=vault_sync,
+        vault_dir=cfg.myrag_vault_dir,
+    )
     chat_rag = UnifiedChatRAG(
         store=store,
         embedder=embedder,
@@ -104,6 +129,8 @@ def build_default_container(settings: MyRAGSettings | None = None) -> AppContain
         llm=llm,
         tabular_engine=tabular_engine,
         verifier=verifier,
+        memory_manager=memory_manager,
+        conflict_resolver=conflict_resolver,
     )
     return AppContainer(
         settings=cfg,
@@ -113,6 +140,9 @@ def build_default_container(settings: MyRAGSettings | None = None) -> AppContain
         llm=llm,
         judge=judge,
         vault_sync=vault_sync,
+        memory_manager=memory_manager,
+        conflict_resolver=conflict_resolver,
+        gdrive_mirror=gdrive_mirror,
         chat_rag=chat_rag,
     )
 

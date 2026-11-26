@@ -12,7 +12,7 @@ from starlette.responses import Response
 
 from myrag import __version__
 from myrag.api.dependencies import AppContainer, build_default_container
-from myrag.api.routers import chat, health, settings, vault
+from myrag.api.routers import chat, conflicts, health, memory, settings, vault
 from myrag.exceptions import MyRAGError
 
 
@@ -76,6 +76,8 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     app_instance.include_router(health.router)
     app_instance.include_router(vault.router)
     app_instance.include_router(chat.router)
+    app_instance.include_router(memory.router)
+    app_instance.include_router(conflicts.router)
     app_instance.include_router(settings.router)
     return app_instance
 
