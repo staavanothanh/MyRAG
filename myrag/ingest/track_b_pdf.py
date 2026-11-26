@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -128,7 +130,14 @@ class LayoutVisionPDFTrack:
         self.index_dir = index_dir
         self.ocr_concurrency = max(1, ocr_concurrency)
 
-    async def extract(self, *, rel_path: str, title: str, raw: bytes) -> ExtractResult:
+    async def extract(
+        self,
+        *,
+        rel_path: str,
+        title: str,
+        raw: bytes,
+        on_progress: Callable[[str], None] | None = None,
+    ) -> ExtractResult:
         page_count = await asyncio.to_thread(_count_pdf_pages, raw)
         if page_count == 0:
             return ExtractResult(
@@ -137,6 +146,10 @@ class LayoutVisionPDFTrack:
                 status="skipped_empty",
                 message="Empty PDF document",
             )
+
+        if on_progress is not None:
+            with suppress(Exception):
+                on_progress(f"Đang render {page_count} trang PDF — {title}")
 
         if page_count >= _PROCESS_POOL_PAGE_THRESHOLD:
             loop = asyncio.get_running_loop()
@@ -162,8 +175,11 @@ class LayoutVisionPDFTrack:
         ]
 
         sem = asyncio.Semaphore(self.ocr_concurrency)
+        total_pages = len(rendered)
+        done_pages = 0
 
         async def _process_page(rp: _RenderedPage) -> TextBlock | None:
+            nonlocal done_pages
             is_scanned = len(rp.native_text) < _MIN_NATIVE_PAGE_CHARS
             cached = await self.store.get_page_cache(rp.page_sha256)
 
@@ -247,7 +263,17 @@ class LayoutVisionPDFTrack:
                 page_image_rel_path=rp.png_rel_path,
             )
 
-        processed = await asyncio.gather(*(_process_page(rp) for rp in rendered))
+        async def _tracked_process(rp: _RenderedPage) -> TextBlock | None:
+            nonlocal done_pages
+            try:
+                return await _process_page(rp)
+            finally:
+                done_pages += 1
+                if on_progress is not None:
+                    with suppress(Exception):
+                        on_progress(f"Đang OCR/xử lý trang {done_pages}/{total_pages} — {title}")
+
+        processed = await asyncio.gather(*(_tracked_process(rp) for rp in rendered))
         blocks = [blk for blk in processed if blk is not None]
         if not blocks:
             return ExtractResult(

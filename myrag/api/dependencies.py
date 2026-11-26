@@ -18,6 +18,7 @@ from myrag.config import MyRAGSettings, get_settings
 from myrag.db.store import LocalStore
 from myrag.db.tabular_store import TabularStore
 from myrag.ingest.gdrive_mirror import GoogleDriveMirror, HttpxGoogleDriveClient
+from myrag.ingest.sync_jobs import VaultSyncJobManager
 from myrag.ingest.track_b_pdf import LayoutVisionPDFTrack
 from myrag.ingest.vault_sync import LocalFolderConnector, VaultSync
 from myrag.rag.chat_engine import UnifiedChatRAG
@@ -43,6 +44,7 @@ class AppContainer:
     conflict_resolver: ConflictResolver
     gdrive_mirror: GoogleDriveMirror
     chat_rag: UnifiedChatRAG
+    sync_jobs: VaultSyncJobManager | None = None
 
 
 def build_default_container(settings: MyRAGSettings | None = None) -> AppContainer:
@@ -135,6 +137,11 @@ def build_default_container(settings: MyRAGSettings | None = None) -> AppContain
         conflict_resolver=conflict_resolver,
         tree_navigator=tree_navigator,
     )
+    sync_jobs = VaultSyncJobManager(
+        store=store,
+        vault_sync=vault_sync,
+        conflict_resolver=conflict_resolver,
+    )
     return AppContainer(
         settings=cfg,
         store=store,
@@ -147,6 +154,7 @@ def build_default_container(settings: MyRAGSettings | None = None) -> AppContain
         conflict_resolver=conflict_resolver,
         gdrive_mirror=gdrive_mirror,
         chat_rag=chat_rag,
+        sync_jobs=sync_jobs,
     )
 
 

@@ -28,6 +28,20 @@ class SyncResponse(BaseModel):
     duration_ms: float
 
 
+class SyncJobStatusResponse(BaseModel):
+    job_id: str
+    status: str
+    phase: str = ""
+    current_file: str = ""
+    processed_files: int = 0
+    total_files: int = 0
+    detail: str = ""
+    result: SyncResponse | None = None
+    error: str = ""
+    started_at: str = ""
+    updated_at: str = ""
+
+
 class VaultFileItem(BaseModel):
     id: str
     rel_path: str

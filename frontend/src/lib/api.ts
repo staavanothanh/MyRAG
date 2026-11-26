@@ -38,6 +38,20 @@ export interface SyncResponse {
   duration_ms: number;
 }
 
+export interface SyncJobStatusResponse {
+  job_id: string;
+  status: "idle" | "running" | "completed" | "failed";
+  phase: string;
+  current_file: string;
+  processed_files: number;
+  total_files: number;
+  detail: string;
+  result: SyncResponse | null;
+  error: string;
+  started_at: string;
+  updated_at: string;
+}
+
 export interface ChunkDetailResponse {
   id: number;
   file_id: string;
@@ -367,6 +381,9 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 export const myragApi = {
   getVaultTree: () => apiFetch<VaultTreeResponse>("/api/vault/tree"),
   syncVault: () => apiFetch<SyncResponse>("/api/vault/sync", { method: "POST" }),
+  startVaultSync: () =>
+    apiFetch<SyncJobStatusResponse>("/api/vault/sync/start", { method: "POST" }),
+  getVaultSyncStatus: () => apiFetch<SyncJobStatusResponse>("/api/vault/sync/status"),
   getChunkDetail: (chunkId: number) =>
     apiFetch<ChunkDetailResponse>(`/api/vault/chunks/${chunkId}`),
   getTabularPreview: (fileId: string, sheetName: string, rowIndex: number) =>

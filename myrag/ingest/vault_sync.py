@@ -2,8 +2,11 @@
 
 import asyncio
 import hashlib
+import inspect
 import os
 import time
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -20,6 +23,8 @@ from myrag.ingest.doc_tree import (
 from myrag.ingest.track_a_tabular import TRACK_A_EXTENSIONS, extract_track_a
 from myrag.ingest.track_c import extract_track_c
 from myrag.utils.chunking import ChunkSpec, chunk_blocks
+
+ProgressCallback = Callable[[str, str, int, int, str], None]
 
 
 class PDFTrackAdapter(Protocol):
@@ -157,9 +162,12 @@ class VaultSync:
         if old_tables:
             await self.tabular_store.drop_tables(old_tables)
 
-    async def sync(self) -> SyncReport:
+    async def sync(self, *, on_progress: ProgressCallback | None = None) -> SyncReport:
         t0 = time.perf_counter()
         report = SyncReport()
+        if on_progress is not None:
+            with suppress(Exception):
+                on_progress("scanning", "", 0, 0, "Đang quét thư mục Vault...")
         scanned = await asyncio.to_thread(self.connector.scan)
         existing_rows = await self.store.list_vault_files()
         existing_by_path = {row["rel_path"]: row for row in existing_rows}
@@ -172,11 +180,22 @@ class VaultSync:
                 await self.store.delete_vault_file(old_path)
                 report.deleted += 1
 
-        for sf in scanned:
+        total_files = len(scanned)
+        for idx, sf in enumerate(scanned, start=1):
             prev = existing_by_path.get(sf.rel_path)
             if prev is not None and prev["sha256"] == sf.sha256:
                 report.unchanged += 1
                 continue
+
+            if on_progress is not None:
+                with suppress(Exception):
+                    on_progress(
+                        "indexing",
+                        sf.rel_path,
+                        idx - 1,
+                        total_files,
+                        f"Đang xử lý ({idx}/{total_files}): {sf.title}",
+                    )
 
             is_update = prev is not None
             try:
@@ -260,9 +279,27 @@ class VaultSync:
                     continue
 
                 if sf.file_ext == ".pdf" and self.pdf_track is not None:
-                    extracted = await self.pdf_track.extract(
-                        rel_path=sf.rel_path, title=sf.title, raw=raw
-                    )
+                    pdf_sig = inspect.signature(self.pdf_track.extract)
+                    if "on_progress" in pdf_sig.parameters and on_progress is not None:
+
+                        def _pdf_progress(
+                            msg: str,
+                            _rel: str = sf.rel_path,
+                            _done: int = idx - 1,
+                            _tot: int = total_files,
+                        ) -> None:
+                            on_progress("indexing", _rel, _done, _tot, msg)
+
+                        extracted = await self.pdf_track.extract(  # type: ignore[call-arg]
+                            rel_path=sf.rel_path,
+                            title=sf.title,
+                            raw=raw,
+                            on_progress=_pdf_progress,
+                        )
+                    else:
+                        extracted = await self.pdf_track.extract(
+                            rel_path=sf.rel_path, title=sf.title, raw=raw
+                        )
                 else:
                     extracted = await asyncio.to_thread(extract_track_c, sf.file_ext, raw)
 
@@ -351,5 +388,8 @@ class VaultSync:
             except Exception as exc:
                 report.errors.append(f"{sf.rel_path}: {exc}")
 
+        if on_progress is not None:
+            with suppress(Exception):
+                on_progress("completed", "", total_files, total_files, "Hoàn tất đồng bộ kho.")
         report.duration_ms = (time.perf_counter() - t0) * 1000.0
         return report

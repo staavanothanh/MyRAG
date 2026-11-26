@@ -6,6 +6,9 @@ const allowedDevOrigins = process.env.NEXT_ALLOWED_DEV_ORIGINS
 
 const nextConfig: NextConfig = {
   ...(allowedDevOrigins && allowedDevOrigins.length > 0 ? { allowedDevOrigins } : {}),
+  experimental: {
+    proxyTimeout: 300_000,
+  },
 
   async rewrites() {
     const internalApiUrl = process.env.INTERNAL_API_URL || "http://127.0.0.1:5055";

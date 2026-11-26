@@ -19,7 +19,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Separator } from "@/components/ui/separator";
-import type { ChatSession, VaultTreeResponse } from "@/lib/api";
+import type { ChatSession, SyncJobStatusResponse, VaultTreeResponse } from "@/lib/api";
 import { useTheme } from "@/lib/stores/theme-store";
 import { cn } from "@/lib/utils";
 
@@ -30,6 +30,7 @@ interface VaultSidebarProps {
   onSelectAllCollections: () => void;
   onSyncVault: () => void;
   isSyncing: boolean;
+  syncProgress?: SyncJobStatusResponse | null;
   gdriveConfigured: boolean;
   onSyncGDrive: () => void;
   isSyncingGDrive: boolean;
@@ -53,6 +54,7 @@ export function VaultSidebar({
   onSelectAllCollections,
   onSyncVault,
   isSyncing,
+  syncProgress,
   gdriveConfigured,
   onSyncGDrive,
   isSyncingGDrive,
@@ -219,10 +221,33 @@ export function VaultSidebar({
             disabled={isSyncing}
           >
             <RefreshCw className={cn("h-3 w-3", isSyncing && "animate-spin")} />
-            {isSyncing ? "Đang quét" : "Đồng bộ kho"}
+            {isSyncing ? "Đang đồng bộ" : "Đồng bộ kho"}
           </Button>
         </div>
       </div>
+
+      {syncProgress && syncProgress.status === "running" && (
+        <div className="mx-3 mb-2 rounded-md border border-border bg-muted/40 px-2.5 py-2 space-y-1">
+          <div className="flex items-center justify-between text-[11px] font-medium text-foreground">
+            <span className="truncate pr-2">{syncProgress.detail || "Đang đồng bộ kho…"}</span>
+            {syncProgress.total_files > 0 && (
+              <span className="font-mono text-[10px] text-muted-foreground shrink-0">
+                {syncProgress.processed_files}/{syncProgress.total_files}
+              </span>
+            )}
+          </div>
+          {syncProgress.total_files > 0 && (
+            <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+              <div
+                className="h-full bg-primary transition-all duration-300"
+                style={{
+                  width: `${Math.min(100, Math.round((syncProgress.processed_files / syncProgress.total_files) * 100))}%`,
+                }}
+              />
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-1.5">
         <label className="flex items-center gap-2 rounded-md px-2 py-1 text-xs cursor-pointer hover:bg-accent/50">

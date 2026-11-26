@@ -16,12 +16,14 @@ from myrag.ingest.gdrive_mirror import (
     GoogleDriveMirror,
     HttpxGoogleDriveClient,
 )
+from myrag.ingest.sync_jobs import SyncJobSnapshot, VaultSyncJobManager
 from myrag.ingest.track_a_tabular import ParsedSheet, TabularExtractResult, extract_track_a
 from myrag.ingest.track_b_pdf import LayoutVisionPDFTrack
 from myrag.ingest.track_c import ExtractResult, extract_track_c
 from myrag.ingest.vault_sync import (
     LocalFolderConnector,
     PDFTrackAdapter,
+    ProgressCallback,
     ScannedFile,
     SourceConnector,
     SyncReport,
@@ -42,11 +44,14 @@ __all__ = [
     "LocalFolderConnector",
     "PDFTrackAdapter",
     "ParsedSheet",
+    "ProgressCallback",
     "ScannedFile",
     "SourceConnector",
+    "SyncJobSnapshot",
     "SyncReport",
     "TabularExtractResult",
     "VaultSync",
+    "VaultSyncJobManager",
     "build_document_tree",
     "delete_tree_json",
     "extract_pdf_outline",

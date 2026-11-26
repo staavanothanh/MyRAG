@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { ChatWorkspace } from "@/components/ChatWorkspace";
@@ -119,18 +119,51 @@ export default function HomePage() {
     enabled: isTabularCitation,
   });
 
-  const syncMutation = useMutation({
-    mutationFn: myragApi.syncVault,
-    onSuccess: (report) => {
+  const sawRunningJobRef = useRef<string | null>(null);
+  const notifiedJobRef = useRef<string | null>(null);
+
+  const { data: syncStatus } = useQuery({
+    queryKey: ["vault-sync-status"],
+    queryFn: myragApi.getVaultSyncStatus,
+    refetchInterval: (query) => (query.state.data?.status === "running" ? 1500 : false),
+  });
+
+  useEffect(() => {
+    if (!syncStatus?.job_id) return;
+    if (syncStatus.status === "running") {
+      sawRunningJobRef.current = syncStatus.job_id;
+      return;
+    }
+    if (
+      sawRunningJobRef.current === syncStatus.job_id &&
+      notifiedJobRef.current !== syncStatus.job_id &&
+      (syncStatus.status === "completed" || syncStatus.status === "failed")
+    ) {
+      notifiedJobRef.current = syncStatus.job_id;
       queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
       queryClient.invalidateQueries({ queryKey: ["pending-diff"] });
       queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
-      toast.success(
-        `Đồng bộ xong (+${report.added} mới, ~${report.updated} cập nhật, -${report.deleted} xóa)`
-      );
-      if (report.errors.length > 0) {
-        toast.warning(`Có ${report.errors.length} lỗi nhỏ khi đọc tài liệu.`);
+      if (syncStatus.status === "completed" && syncStatus.result) {
+        const rep = syncStatus.result;
+        toast.success(
+          `Đồng bộ xong (+${rep.added} mới, ~${rep.updated} cập nhật, -${rep.deleted} xóa)`
+        );
+        if (rep.errors.length > 0) {
+          toast.warning(`Có ${rep.errors.length} lỗi nhỏ khi đọc tài liệu.`);
+        }
+      } else if (syncStatus.status === "failed") {
+        toast.error(`Lỗi đồng bộ kho: ${syncStatus.error || "Không xác định"}`);
       }
+    }
+  }, [syncStatus, queryClient]);
+
+  const syncMutation = useMutation({
+    mutationFn: myragApi.startVaultSync,
+    onSuccess: (job) => {
+      if (job.job_id) {
+        sawRunningJobRef.current = job.job_id;
+      }
+      queryClient.setQueryData(["vault-sync-status"], job);
     },
     onError: (err: Error) => {
       toast.error(`Lỗi đồng bộ kho: ${err.message}`);
@@ -278,7 +311,8 @@ export default function HomePage() {
           onToggleCollection={handleToggleCollection}
           onSelectAllCollections={() => setSelectedCollections([])}
           onSyncVault={() => syncMutation.mutate()}
-          isSyncing={syncMutation.isPending}
+          isSyncing={syncMutation.isPending || syncStatus?.status === "running"}
+          syncProgress={syncStatus?.status === "running" ? syncStatus : null}
           gdriveConfigured={Boolean(settings?.gdrive_configured)}
           onSyncGDrive={() => gdriveMutation.mutate()}
           isSyncingGDrive={gdriveMutation.isPending}

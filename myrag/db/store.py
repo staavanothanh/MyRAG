@@ -2130,6 +2130,141 @@ class LocalStore:
         """Delete stored navigation tree for a file (e.g. when re-indexed without sections)."""
         await asyncio.to_thread(self._delete_document_tree_sync, file_id)
 
+    # ------------------------------------------------------------------
+    # Background Async Jobs (`async_jobs` table)
+    # ------------------------------------------------------------------
+
+    def _upsert_async_job_sync(
+        self,
+        *,
+        job_id: str,
+        job_type: str,
+        status: str,
+        payload: dict[str, Any],
+        result: dict[str, Any] | None = None,
+        error_message: str = "",
+    ) -> dict[str, Any]:
+        now = _utc_now_iso()
+        payload_str = json.dumps(payload, ensure_ascii=False)
+        result_str = json.dumps(result or {}, ensure_ascii=False)
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO async_jobs(
+                        id, job_type, status, payload_json, result_json,
+                        error_message, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        status = excluded.status,
+                        payload_json = excluded.payload_json,
+                        result_json = excluded.result_json,
+                        error_message = excluded.error_message,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        job_id,
+                        job_type,
+                        status,
+                        payload_str,
+                        result_str,
+                        error_message,
+                        now,
+                        now,
+                    ),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM async_jobs WHERE id = ?", (job_id,)).fetchone()
+                return {
+                    "id": str(row["id"]),
+                    "job_type": str(row["job_type"]),
+                    "status": str(row["status"]),
+                    "payload": json.loads(row["payload_json"] or "{}"),
+                    "result": json.loads(row["result_json"] or "{}"),
+                    "error_message": str(row["error_message"] or ""),
+                    "created_at": str(row["created_at"]),
+                    "updated_at": str(row["updated_at"]),
+                }
+            finally:
+                conn.close()
+
+    async def upsert_async_job(
+        self,
+        *,
+        job_id: str,
+        job_type: str,
+        status: str,
+        payload: dict[str, Any],
+        result: dict[str, Any] | None = None,
+        error_message: str = "",
+    ) -> dict[str, Any]:
+        """Insert or update a persisted background job record."""
+        return await asyncio.to_thread(
+            self._upsert_async_job_sync,
+            job_id=job_id,
+            job_type=job_type,
+            status=status,
+            payload=payload,
+            result=result,
+            error_message=error_message,
+        )
+
+    def _get_latest_async_job_sync(self, job_type: str = "vault_sync") -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT * FROM async_jobs
+                WHERE job_type = ?
+                ORDER BY updated_at DESC, created_at DESC
+                LIMIT 1
+                """,
+                (job_type,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "id": str(row["id"]),
+                "job_type": str(row["job_type"]),
+                "status": str(row["status"]),
+                "payload": json.loads(row["payload_json"] or "{}"),
+                "result": json.loads(row["result_json"] or "{}"),
+                "error_message": str(row["error_message"] or ""),
+                "created_at": str(row["created_at"]),
+                "updated_at": str(row["updated_at"]),
+            }
+        finally:
+            conn.close()
+
+    async def get_latest_async_job(self, job_type: str = "vault_sync") -> dict[str, Any] | None:
+        """Return the most recent async job row for `job_type`, if any."""
+        return await asyncio.to_thread(self._get_latest_async_job_sync, job_type)
+
+    def _mark_stale_running_jobs_failed_sync(self, job_type: str = "vault_sync") -> int:
+        now = _utc_now_iso()
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute(
+                    """
+                    UPDATE async_jobs
+                    SET status = 'failed',
+                        error_message = 'Interrupted by server restart',
+                        updated_at = ?
+                    WHERE job_type = ? AND status = 'running'
+                    """,
+                    (now, job_type),
+                )
+                conn.commit()
+                return int(cur.rowcount)
+            finally:
+                conn.close()
+
+    async def mark_stale_running_jobs_failed(self, job_type: str = "vault_sync") -> int:
+        """Recover orphaned `running` jobs on startup after server restart."""
+        return await asyncio.to_thread(self._mark_stale_running_jobs_failed_sync, job_type)
+
     async def get_telemetry_summary(self, days: int = 30) -> dict[str, Any]:
         """Aggregate System One call volume, latency percentiles, and acceptance rates per gate."""
         return await asyncio.to_thread(self._get_telemetry_summary_sync, days)

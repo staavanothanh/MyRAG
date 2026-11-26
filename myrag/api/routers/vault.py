@@ -12,13 +12,54 @@ from myrag.api.schemas import (
     DocumentTreeResponse,
     GDriveStatusResponse,
     GDriveSyncResponse,
+    SyncJobStatusResponse,
     SyncResponse,
     TabularPreviewResponse,
     VaultTreeResponse,
 )
 from myrag.exceptions import NotFoundError
+from myrag.ingest.sync_jobs import SyncJobSnapshot, VaultSyncJobManager
 
 router = APIRouter(prefix="/api/vault", tags=["vault"])
+
+
+def _get_sync_jobs(container: AppContainer) -> VaultSyncJobManager:
+    if container.sync_jobs is None:
+        container.sync_jobs = VaultSyncJobManager(
+            store=container.store,
+            vault_sync=container.vault_sync,
+            conflict_resolver=container.conflict_resolver,
+        )
+    return container.sync_jobs
+
+
+def _to_job_response(snap: SyncJobSnapshot) -> SyncJobStatusResponse:
+    res = (
+        SyncResponse(
+            added=int(snap.result["added"]),
+            updated=int(snap.result["updated"]),
+            deleted=int(snap.result["deleted"]),
+            unchanged=int(snap.result["unchanged"]),
+            skipped=int(snap.result["skipped"]),
+            errors=list(snap.result.get("errors") or []),
+            duration_ms=float(snap.result["duration_ms"]),
+        )
+        if snap.result is not None
+        else None
+    )
+    return SyncJobStatusResponse(
+        job_id=snap.job_id,
+        status=snap.status,
+        phase=snap.phase,
+        current_file=snap.current_file,
+        processed_files=snap.processed_files,
+        total_files=snap.total_files,
+        detail=snap.detail,
+        result=res,
+        error=snap.error,
+        started_at=snap.started_at,
+        updated_at=snap.updated_at,
+    )
 
 
 @router.get("/tree", response_model=VaultTreeResponse)
@@ -30,11 +71,36 @@ async def get_vault_tree(
     return VaultTreeResponse(**tree)
 
 
+@router.post("/sync/start", status_code=202, response_model=SyncJobStatusResponse)
+async def start_vault_sync(
+    container: AppContainer = Depends(get_container),
+) -> SyncJobStatusResponse:
+    """Start asynchronous background vault sync (single-flight; returns 202 immediately)."""
+    snap = await _get_sync_jobs(container).start_sync()
+    return _to_job_response(snap)
+
+
+@router.get("/sync/status", response_model=SyncJobStatusResponse)
+async def get_vault_sync_status(
+    container: AppContainer = Depends(get_container),
+) -> SyncJobStatusResponse:
+    """Poll current or most recent asynchronous vault sync job progress."""
+    snap = await _get_sync_jobs(container).get_status()
+    return _to_job_response(snap)
+
+
 @router.post("/sync", response_model=SyncResponse)
 async def sync_vault(
     container: AppContainer = Depends(get_container),
 ) -> SyncResponse:
-    """Trigger incremental SHA-256 sync (and auto-detect conflicts if configured)."""
+    """Synchronous compatibility endpoint (shares active background job if already running)."""
+    jobs = _get_sync_jobs(container)
+    current = await jobs.get_status()
+    if current.status == "running":
+        done = await jobs.wait_for_current()
+        if done.result is not None:
+            return _to_job_response(done).result  # type: ignore[return-value]
+
     settings = await container.store.get_all_settings()
     if str(settings.get("docs_update_mode", "command_only")) == "auto_detect":
         docs_rep = await container.conflict_resolver.run_docs_update()

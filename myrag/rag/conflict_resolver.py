@@ -10,7 +10,7 @@ from typing import Any
 from myrag.ai.embeddings import EmbeddingAdapter
 from myrag.ai.system_one import SystemOneJudge
 from myrag.db.store import LocalStore
-from myrag.ingest.vault_sync import SyncReport, VaultSync
+from myrag.ingest.vault_sync import ProgressCallback, SyncReport, VaultSync
 from myrag.utils.text_utils import norm_unicode_for_fts
 
 _VERSION_TOKEN_RE = re.compile(r"(?:^|[_\-\s.])(?:v\d+|\d{4}[.\-_]\d{2}(?:[.\-_]\d{2})?)", re.I)
@@ -103,10 +103,12 @@ class ConflictResolver:
             version_pairs=version_pairs,
         )
 
-    async def run_docs_update(self) -> DocsUpdateReport:
+    async def run_docs_update(
+        self, *, on_progress: ProgressCallback | None = None
+    ) -> DocsUpdateReport:
         """Sync Vault changes, then run Tier 2 System One conflict checks on changed files."""
         pre_manifest = {row["rel_path"]: row for row in await self.store.list_vault_files()}
-        sync_report = await self.vault_sync.sync()
+        sync_report = await self.vault_sync.sync(on_progress=on_progress)
         post_manifest = {row["rel_path"]: row for row in await self.store.list_vault_files()}
 
         changed_files = [

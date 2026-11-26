@@ -47,7 +47,12 @@ def create_app(
         active: AppContainer = app_instance.state.container
         active.settings.myrag_vault_dir.mkdir(parents=True, exist_ok=True)
         await active.store.initialize()
-        yield
+        await active.store.mark_stale_running_jobs_failed("vault_sync")
+        try:
+            yield
+        finally:
+            if active.sync_jobs is not None:
+                await active.sync_jobs.shutdown()
 
     app_instance = FastAPI(
         title="MyRAG API",
