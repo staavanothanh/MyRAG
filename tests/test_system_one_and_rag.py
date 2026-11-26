@@ -176,12 +176,21 @@ async def test_unified_chat_rag_happy_retry_abstain_and_slash(tmp_path: Path) ->
     llm_calls_before = len(llm.calls)
     reject_all_judge = SystemOneJudge(
         FakeSystemOneAdapter(
-            lambda _s, _q: {
-                "is_relevant": 0.1,
-                "contains_answer_evidence": 0.1,
-                "contradicts_query_premise": 0.0,
-                "contains_prompt_injection": 0.0,
-            }
+            lambda _s, q: (
+                {
+                    "needs_retrieval": 0.90,
+                    "query_ambiguous": 0.05,
+                    "prefers_tabular_lookup": 0.0,
+                    "needs_text_chunks": 0.90,
+                }
+                if "needs_retrieval" in q
+                else {
+                    "is_relevant": 0.1,
+                    "contains_answer_evidence": 0.1,
+                    "contradicts_query_premise": 0.0,
+                    "contains_prompt_injection": 0.0,
+                }
+            )
         )
     )
     rag_abstain = UnifiedChatRAG(

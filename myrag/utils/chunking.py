@@ -24,6 +24,7 @@ class TextBlock:
     section_path: str = ""
     line_start: int | None = None
     line_end: int | None = None
+    page_image_rel_path: str = ""
 
 
 @dataclass(slots=True)
@@ -38,6 +39,7 @@ class ChunkSpec:
     section_path: str
     line_start: int | None
     line_end: int | None
+    page_image_rel_path: str = ""
 
 
 def _split_oversized_text(text: str, max_tokens: int, overlap_tokens: int) -> list[str]:
@@ -108,6 +110,7 @@ def chunk_blocks(
     acc_line_start: int | None = None
     acc_line_end: int | None = None
     acc_section = ""
+    acc_page_image = ""
 
     def flush() -> None:
         nonlocal \
@@ -117,7 +120,8 @@ def chunk_blocks(
             acc_page_end, \
             acc_line_start, \
             acc_line_end, \
-            acc_section
+            acc_section, \
+            acc_page_image
         if not acc_texts:
             return
         body = "\n\n".join(acc_texts).strip()
@@ -132,6 +136,7 @@ def chunk_blocks(
                     section_path=acc_section,
                     line_start=acc_line_start,
                     line_end=acc_line_end,
+                    page_image_rel_path=acc_page_image,
                 )
             )
         acc_texts = []
@@ -141,6 +146,7 @@ def chunk_blocks(
         acc_line_start = None
         acc_line_end = None
         acc_section = ""
+        acc_page_image = ""
 
     for block in blocks:
         clean = block.text.strip()
@@ -160,6 +166,7 @@ def chunk_blocks(
                         section_path=block.section_path,
                         line_start=block.line_start,
                         line_end=block.line_end,
+                        page_image_rel_path=block.page_image_rel_path,
                     )
                 )
             continue
@@ -180,8 +187,11 @@ def chunk_blocks(
             acc_page_start = block.page_start
             acc_line_start = block.line_start
             acc_section = block.section_path
+            acc_page_image = block.page_image_rel_path
         elif block.section_path and not acc_section:
             acc_section = block.section_path
+        if block.page_image_rel_path and not acc_page_image:
+            acc_page_image = block.page_image_rel_path
 
         if block.page_end is not None:
             acc_page_end = block.page_end

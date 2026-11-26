@@ -1,4 +1,4 @@
-"""Dependency container wiring settings, store, AI adapters, VaultSync, and UnifiedChatRAG."""
+"""Dependency container wiring settings, stores, AI adapters, VaultSync, and UnifiedChatRAG."""
 
 from dataclasses import dataclass
 
@@ -16,8 +16,12 @@ from myrag.ai.system_one import (
 )
 from myrag.config import MyRAGSettings, get_settings
 from myrag.db.store import LocalStore
+from myrag.db.tabular_store import TabularStore
+from myrag.ingest.track_b_pdf import LayoutVisionPDFTrack
 from myrag.ingest.vault_sync import LocalFolderConnector, VaultSync
 from myrag.rag.chat_engine import UnifiedChatRAG
+from myrag.rag.tabular_query import TabularQueryEngine
+from myrag.rag.verifier import AnswerVerifier
 
 
 @dataclass(slots=True)
@@ -26,6 +30,7 @@ class AppContainer:
 
     settings: MyRAGSettings
     store: LocalStore
+    tabular_store: TabularStore
     embedder: EmbeddingAdapter
     llm: LLMAdapter
     judge: SystemOneJudge
@@ -37,6 +42,7 @@ def build_default_container(settings: MyRAGSettings | None = None) -> AppContain
     """Build production/dev `AppContainer` from `MyRAGSettings`."""
     cfg = settings or get_settings()
     store = LocalStore(cfg.sqlite_path, embedding_dim=cfg.myrag_embedding_dim)
+    tabular_store = TabularStore(cfg.duckdb_path)
     embedder = OpenAICompatEmbeddingAdapter(
         api_key=cfg.embedding_model_api_key,
         base_url=cfg.embedding_model_base_url,
@@ -65,22 +71,44 @@ def build_default_container(settings: MyRAGSettings | None = None) -> AppContain
         max_concurrency=cfg.myrag_s1_max_concurrency,
     )
     connector = LocalFolderConnector(cfg.myrag_vault_dir)
+    pdf_track = LayoutVisionPDFTrack(
+        store=store,
+        llm=llm,
+        judge=judge,
+        index_dir=cfg.myrag_index_dir,
+    )
     vault_sync = VaultSync(
         connector=connector,
         store=store,
         embedder=embedder,
+        tabular_store=tabular_store,
+        pdf_track=pdf_track,
+        index_dir=cfg.myrag_index_dir,
         chunk_size=cfg.myrag_chunk_size,
         chunk_overlap=cfg.myrag_chunk_overlap,
+    )
+    tabular_engine = TabularQueryEngine(
+        store=store,
+        tabular_store=tabular_store,
+        llm=llm,
+    )
+    verifier = AnswerVerifier(
+        judge=judge,
+        store=store,
+        risk_threshold=judge.thresholds.verification_risk_max,
     )
     chat_rag = UnifiedChatRAG(
         store=store,
         embedder=embedder,
         judge=judge,
         llm=llm,
+        tabular_engine=tabular_engine,
+        verifier=verifier,
     )
     return AppContainer(
         settings=cfg,
         store=store,
+        tabular_store=tabular_store,
         embedder=embedder,
         llm=llm,
         judge=judge,

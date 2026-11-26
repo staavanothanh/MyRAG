@@ -1,5 +1,6 @@
 """System Two LLM adapter seam and OpenAI-compatible streaming client (Role 1)."""
 
+import base64
 import json
 from collections.abc import AsyncIterator
 from typing import Any, Protocol
@@ -33,6 +34,17 @@ class LLMAdapter(Protocol):
         reasoning_enabled: bool | None = None,
     ) -> AsyncIterator[str]:
         """Yield streamed assistant text tokens."""
+        ...
+
+    async def complete_with_image(
+        self,
+        prompt: str,
+        image_bytes: bytes,
+        *,
+        mime_type: str = "image/png",
+        max_tokens: int = 4096,
+    ) -> str:
+        """Run a multimodal vision completion with deterministic non-reasoning settings."""
         ...
 
 
@@ -106,7 +118,7 @@ class OpenAICompatLLMAdapter:
 
     def _build_payload(
         self,
-        messages: list[dict[str, str]],
+        messages: list[dict[str, Any]],
         *,
         temperature: float,
         max_tokens: int,
@@ -226,3 +238,50 @@ class OpenAICompatLLMAdapter:
         tail = stripper.flush()
         if tail:
             yield tail
+
+    async def complete_with_image(
+        self,
+        prompt: str,
+        image_bytes: bytes,
+        *,
+        mime_type: str = "image/png",
+        max_tokens: int = 4096,
+    ) -> str:
+        """Vision OCR/chart extraction with OpenRouter DeepSeek reasoning explicitly disabled."""
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64}"}},
+                ],
+            }
+        ]
+        payload = self._build_payload(
+            messages,
+            temperature=0.0,
+            max_tokens=max_tokens,
+            reasoning_enabled=False,
+            stream=False,
+        )
+        async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            try:
+                resp = await client.post(
+                    f"{self.base_url}/chat/completions",
+                    headers=self._headers(),
+                    json=payload,
+                )
+            except httpx.HTTPError as exc:
+                raise ExternalServiceError(f"Vision completion failed: {exc}") from exc
+
+        if resp.status_code == 429:
+            raise RateLimitError("LLM Vision rate limit exceeded (HTTP 429)")
+        if resp.status_code >= 400:
+            raise ExternalServiceError(f"LLM Vision HTTP {resp.status_code}: {resp.text[:250]}")
+
+        try:
+            content = resp.json()["choices"][0]["message"].get("content")
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise ExternalServiceError(f"Malformed Vision response: {exc}") from exc
+        return clean_thinking_content(extract_text_content(content)).strip()

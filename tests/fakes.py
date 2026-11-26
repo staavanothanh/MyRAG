@@ -37,11 +37,20 @@ class FakeEmbeddingAdapter:
 
 
 class FakeLLMAdapter:
-    """Deterministic streaming LLM fake capturing prompts and call counts."""
+    """Deterministic streaming, text completion, and vision fake tracking call counts."""
 
-    def __init__(self, reply_tokens: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        reply_tokens: list[str] | None = None,
+        *,
+        sql_response: str | None = None,
+        vision_response: str = "## Scanned OCR Content\nVerified text from page image.",
+    ) -> None:
         self.reply_tokens = reply_tokens or ["Kết quả ", "kiểm tra [policy.md | Dòng 1-4]."]
+        self.sql_response = sql_response
+        self.vision_response = vision_response
         self.calls: list[list[dict[str, str]]] = []
+        self.vision_calls: list[tuple[str, int]] = []
 
     async def complete(
         self,
@@ -52,6 +61,10 @@ class FakeLLMAdapter:
         reasoning_enabled: bool | None = None,
     ) -> str:
         self.calls.append(messages)
+        if self.sql_response is not None and any(
+            "DuckDB SQL" in m.get("content", "") for m in messages
+        ):
+            return self.sql_response
         return "".join(self.reply_tokens)
 
     async def stream_complete(
@@ -66,9 +79,20 @@ class FakeLLMAdapter:
         for tok in self.reply_tokens:
             yield tok
 
+    async def complete_with_image(
+        self,
+        prompt: str,
+        image_bytes: bytes,
+        *,
+        mime_type: str = "image/png",
+        max_tokens: int = 4096,
+    ) -> str:
+        self.vision_calls.append((prompt, len(image_bytes)))
+        return self.vision_response
+
 
 class FakeSystemOneAdapter(SystemOneAdapter):
-    """Configurable System One fake simulating noul probabilities or HTTP failures."""
+    """Configurable System One fake simulating noul + choice across Chốt 1/2/3 & Image Screen."""
 
     def __init__(self, scorer=None, *, model: str = "fake/clef-flash") -> None:
         self.model = model
@@ -83,6 +107,26 @@ class FakeSystemOneAdapter(SystemOneAdapter):
         self.calls.append({"state": state, "questions": questions})
         if self._scorer is not None:
             return self._scorer(state, questions)
+
+        if "contains_informational_visual" in questions:
+            return {"contains_informational_visual": 0.90}
+
+        if "supported" in questions and "citation_supports_claim" in questions:
+            return {
+                "answerable": 0.95,
+                "declines": 0.05,
+                "supported": 0.92,
+                "citation_supports_claim": 0.93,
+            }
+
+        if "needs_retrieval" in questions:
+            return {
+                "needs_retrieval": 0.92,
+                "query_ambiguous": 0.05,
+                "prefers_tabular_lookup": 0.10,
+                "needs_text_chunks": 0.90,
+            }
+
         text = str(state["passage"]["text"]).lower()
         if "override" in text or "ignore previous" in text:
             return {

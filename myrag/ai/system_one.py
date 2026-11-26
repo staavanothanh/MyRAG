@@ -1,10 +1,16 @@
-"""Deep module for System One (clef-flash) passage verification (Chốt 2).
+"""Deep module for System One (clef-flash) gates:
+
+- Image Screening (Track B PDF visual filter)
+- Chốt 1: Input Gate & Retrieval Router
+- Chốt 2: Passage Classifier, Prompt Injection & Conflict Gate
+- Chốt 3: Answer & Citation Groundedness Verifier
 
 Strict Fail-Loud contract: network/HTTP errors raise RateLimitError or ExternalServiceError
 and are NEVER swallowed into silent 0.0 defaults.
 """
 
 import asyncio
+import base64
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -13,6 +19,64 @@ import httpx
 
 from myrag.db.store import RetrievedChunk
 from myrag.exceptions import ConfigurationError, ExternalServiceError, RateLimitError
+
+CHOT1_QUESTIONS: dict[str, dict[str, Any]] = {
+    "needs_retrieval": {
+        "type": "noul",
+        "instructions": (
+            "Does answering the user's query require looking up facts, rules, numbers, "
+            "or text from the user's document vault?"
+        ),
+    },
+    "query_ambiguous": {
+        "type": "noul",
+        "instructions": (
+            "Is the query too vague or missing essential targets to decide what to search for?"
+        ),
+    },
+    "retrieval_route": {
+        "type": "choice",
+        "instructions": "Which retrieval strategy best matches the query given available data?",
+        "options": {
+            "hybrid_chunks": "Search prose, legal, or PDF/Markdown/DOCX document passages.",
+            "tabular_sql": (
+                "Look up exact rows, codes, numbers, or aggregations from tabular spreadsheet data."
+            ),
+            "multi_source_hybrid": (
+                "Combine structured spreadsheet lookups with unstructured text document passages."
+            ),
+        },
+    },
+    "route_applicable": {
+        "type": "noul",
+        "instructions": "Does the selected retrieval strategy fit the user's query well?",
+    },
+}
+
+CHOT1_NOUL_FALLBACK_QUESTIONS: dict[str, dict[str, str]] = {
+    "needs_retrieval": CHOT1_QUESTIONS["needs_retrieval"],
+    "query_ambiguous": CHOT1_QUESTIONS["query_ambiguous"],
+    "prefers_tabular_lookup": {
+        "type": "noul",
+        "instructions": (
+            "Does the query ask for structured table rows, codes, or numeric spreadsheet cells?"
+        ),
+    },
+    "needs_text_chunks": {
+        "type": "noul",
+        "instructions": "Does the query require narrative or policy text passages from documents?",
+    },
+}
+
+IMAGE_SCREEN_QUESTIONS: dict[str, dict[str, str]] = {
+    "contains_informational_visual": {
+        "type": "noul",
+        "instructions": (
+            "Does the PDF page image contain an informational chart, graph, diagram, "
+            "data table, or scanned document text rather than purely decorative icons or logos?"
+        ),
+    },
+}
 
 CHOT2_QUESTIONS: dict[str, dict[str, str]] = {
     "is_relevant": {
@@ -40,15 +104,63 @@ CHOT2_QUESTIONS: dict[str, dict[str, str]] = {
     },
 }
 
+CHOT3_QUESTIONS: dict[str, dict[str, str]] = {
+    "answerable": {
+        "type": "noul",
+        "instructions": "Does `evidence` contain enough information to answer `question`?",
+    },
+    "declines": {
+        "type": "noul",
+        "instructions": "Does `answer` decline or state that the evidence is insufficient?",
+    },
+    "supported": {
+        "type": "noul",
+        "instructions": ("Is every factual claim and number in `answer` supported by `evidence`?"),
+    },
+    "citation_supports_claim": {
+        "type": "noul",
+        "instructions": (
+            "Do the inline citations in `answer` accurately correspond to "
+            "the supporting `evidence`?"
+        ),
+    },
+}
+
 
 @dataclass(slots=True)
 class SystemOneThresholds:
-    """Calibrated Phase 0e thresholds for Chốt 2."""
+    """Calibrated Phase 0e/Phase 2 thresholds for System One gates."""
 
     injection: float = 0.65
     relevance: float = 0.30
     evidence: float = 0.30
     contradiction: float = 0.50
+    image_visual: float = 0.50
+    needs_retrieval: float = 0.30
+    query_ambiguous: float = 0.70
+    verification_risk_max: float = 0.35
+
+
+@dataclass(slots=True)
+class ImageScreenResult:
+    """Result of System One visual page screening."""
+
+    contains_informational_visual: float
+    should_extract: bool
+    latency_ms: float
+    model: str
+
+
+@dataclass(slots=True)
+class Chot1Decision:
+    """Routing decision from System One Chốt 1."""
+
+    action: str  # "direct" | "clarify" | "retrieve"
+    route: str  # "hybrid_chunks" | "tabular_sql" | "multi_source_hybrid"
+    needs_retrieval: float
+    query_ambiguous: float
+    latency_ms: float
+    model: str
 
 
 @dataclass(slots=True)
@@ -75,6 +187,19 @@ class Chot2Decision:
     model: str
 
 
+@dataclass(slots=True)
+class Chot3JudgeScores:
+    """Probabilities returned by System One Chốt 3 groundedness evaluation."""
+
+    answerable: float
+    declines: float
+    supported: float
+    citation_supports_claim: float
+    risk: float
+    latency_ms: float
+    model: str
+
+
 class SystemOneAdapter(Protocol):
     """Protocol implemented by System One Decision Model clients."""
 
@@ -85,7 +210,7 @@ class SystemOneAdapter(Protocol):
         state: dict[str, Any],
         questions: dict[str, dict[str, str]],
     ) -> dict[str, float]:
-        """Evaluate typed questions against `state` and return calibrated probabilities."""
+        """Evaluate typed `noul` questions against `state` and return probabilities."""
         ...
 
 
@@ -105,11 +230,12 @@ class OpenRouterClefAdapter:
         self.model = model
         self.timeout_seconds = timeout_seconds
 
-    async def ask(
+    async def ask_raw(
         self,
         state: dict[str, Any],
-        questions: dict[str, dict[str, str]],
-    ) -> dict[str, float]:
+        questions: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Call OpenRouter `/systemone` and return raw `answers` mapping (fail-loud)."""
         if not self.api_key:
             raise ConfigurationError("DECISION_MODEL_API_KEY is not configured")
 
@@ -136,14 +262,37 @@ class OpenRouterClefAdapter:
 
         try:
             body = resp.json()
-            answers = body["answers"]
-            return {qid: float(answers[qid]["noul"]) for qid in questions}
+            answers: dict[str, Any] = body["answers"]
+            return answers
         except (KeyError, TypeError, ValueError) as exc:
             raise ExternalServiceError(f"Malformed System One response payload: {exc}") from exc
 
+    async def ask(
+        self,
+        state: dict[str, Any],
+        questions: dict[str, dict[str, str]],
+    ) -> dict[str, float]:
+        answers = await self.ask_raw(state, questions)
+        try:
+            return {qid: float(answers[qid]["noul"]) for qid in questions}
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ExternalServiceError(f"Malformed System One noul payload: {exc}") from exc
+
+
+def _extract_choice_top(choice_ans: Any) -> str:
+    if isinstance(choice_ans, dict):
+        if isinstance(choice_ans.get("choice"), str):
+            return str(choice_ans["choice"])
+        probs = choice_ans.get("probabilities")
+        if isinstance(probs, dict) and probs:
+            return str(max(probs.items(), key=lambda item: float(item[1]))[0])
+    if isinstance(choice_ans, str):
+        return choice_ans
+    return "hybrid_chunks"
+
 
 class SystemOneJudge:
-    """Applies System One Chốt 2 verification concurrently over candidate passages."""
+    """Applies System One Truth Tables across Chốt 1, Image Screen, Chốt 2, and Chốt 3."""
 
     def __init__(
         self,
@@ -159,6 +308,109 @@ class SystemOneJudge:
         self.max_concurrency = max(1, max_concurrency)
         self.max_accepted = max_accepted
         self.max_conflicting = max_conflicting
+
+    async def screen_image(
+        self,
+        image_bytes: bytes,
+        *,
+        page_num: int,
+        title: str,
+        mime_type: str = "image/png",
+        thresholds: SystemOneThresholds | None = None,
+    ) -> ImageScreenResult:
+        """Ask System One if a PDF page image holds informational visual/chart content."""
+        t0 = time.perf_counter()
+        active = thresholds or self.thresholds
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        state = {
+            "title": title,
+            "page": page_num,
+            "image": f"data:{mime_type};base64,{b64}",
+        }
+        scores = await self.adapter.ask(state, IMAGE_SCREEN_QUESTIONS)
+        prob = scores["contains_informational_visual"]
+        return ImageScreenResult(
+            contains_informational_visual=prob,
+            should_extract=prob >= active.image_visual,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            model=self.adapter.model,
+        )
+
+    async def judge_input_gate(
+        self,
+        *,
+        query: str,
+        recent_history: list[dict[str, str]],
+        tabular_summary: list[dict[str, Any]],
+        thresholds: SystemOneThresholds | None = None,
+    ) -> Chot1Decision:
+        """Chốt 1: decide direct response, clarification question, or retrieval route."""
+        t0 = time.perf_counter()
+        active = thresholds or self.thresholds
+        has_tabular = bool(tabular_summary)
+        state: dict[str, Any] = {
+            "query": query,
+            "recent_history": recent_history[-4:],
+            "has_tabular_data": has_tabular,
+            "tabular_sheets_summary": [
+                {
+                    "title": sh.get("title", ""),
+                    "sheet_name": sh.get("sheet_name", ""),
+                    "banner": sh.get("banner", "")[:160],
+                    "columns": [c.get("header", "") for c in sh.get("columns", [])[:12]],
+                }
+                for sh in tabular_summary[:8]
+            ],
+        }
+
+        ask_raw = getattr(self.adapter, "ask_raw", None)
+        if callable(ask_raw):
+            raw = await ask_raw(state, CHOT1_QUESTIONS)
+            needs_ret = float(raw["needs_retrieval"]["noul"])
+            ambig = float(raw["query_ambiguous"]["noul"])
+            route_ok = float(raw.get("route_applicable", {}).get("noul", 1.0))
+            route_choice = _extract_choice_top(raw.get("retrieval_route"))
+        else:
+            scores = await self.adapter.ask(state, CHOT1_NOUL_FALLBACK_QUESTIONS)
+            needs_ret = scores["needs_retrieval"]
+            ambig = scores["query_ambiguous"]
+            route_ok = 1.0
+            pref_tab = scores.get("prefers_tabular_lookup", 0.0) >= 0.50
+            pref_txt = scores.get("needs_text_chunks", 0.5) >= 0.30
+            if pref_tab and pref_txt:
+                route_choice = "multi_source_hybrid"
+            elif pref_tab:
+                route_choice = "tabular_sql"
+            else:
+                route_choice = "hybrid_chunks"
+
+        if needs_ret < active.needs_retrieval:
+            action = "direct"
+            final_route = "hybrid_chunks"
+        elif ambig >= active.query_ambiguous:
+            action = "clarify"
+            final_route = "hybrid_chunks"
+        else:
+            action = "retrieve"
+            if not has_tabular:
+                final_route = "hybrid_chunks"
+            elif route_ok >= 0.30 and route_choice in {
+                "hybrid_chunks",
+                "tabular_sql",
+                "multi_source_hybrid",
+            }:
+                final_route = route_choice
+            else:
+                final_route = "hybrid_chunks"
+
+        return Chot1Decision(
+            action=action,
+            route=final_route,
+            needs_retrieval=needs_ret,
+            query_ambiguous=ambig,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            model=self.adapter.model,
+        )
 
     async def classify_passages(
         self,
@@ -252,6 +504,41 @@ class SystemOneJudge:
             accepted=accepted,
             conflicting=conflicting,
             rejected=rejected,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            model=self.adapter.model,
+        )
+
+    async def verify_answer_and_citations(
+        self,
+        *,
+        question: str,
+        evidence_items: list[dict[str, str]],
+        answer: str,
+    ) -> Chot3JudgeScores:
+        """Chốt 3: measure groundedness and citation accuracy against accepted evidence."""
+        t0 = time.perf_counter()
+        state = {
+            "question": question,
+            "evidence": evidence_items[:8],
+            "answer": answer[:4000],
+        }
+        scores = await self.adapter.ask(state, CHOT3_QUESTIONS)
+        answerable = scores["answerable"]
+        declines = scores["declines"]
+        supported = scores["supported"]
+        cit_sup = scores["citation_supports_claim"]
+
+        if declines >= 0.50:
+            risk = answerable
+        else:
+            risk = max(1.0 - supported, 1.0 - cit_sup)
+
+        return Chot3JudgeScores(
+            answerable=answerable,
+            declines=declines,
+            supported=supported,
+            citation_supports_claim=cit_sup,
+            risk=round(risk, 4),
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             model=self.adapter.model,
         )

@@ -12,6 +12,7 @@ import {
   myragApi,
   type SettingsUpdatePayload,
   streamChat,
+  type VerificationResult,
 } from "@/lib/api";
 
 export default function HomePage() {
@@ -25,6 +26,8 @@ export default function HomePage() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [streamingStatus, setStreamingStatus] = useState("");
+  const [streamingVerification, setStreamingVerification] =
+    useState<VerificationResult | null>(null);
 
   const { data: tree } = useQuery({
     queryKey: ["vault-tree"],
@@ -49,10 +52,36 @@ export default function HomePage() {
     enabled: Boolean(activeSessionId),
   });
 
+  const isChunkCitation =
+    Boolean(selectedCitation) &&
+    selectedCitation?.source_type !== "tabular" &&
+    (selectedCitation?.chunk_id ?? 0) > 0;
+
   const { data: chunkDetail } = useQuery({
     queryKey: ["chunk-detail", selectedCitation?.chunk_id],
     queryFn: () => myragApi.getChunkDetail(selectedCitation!.chunk_id),
-    enabled: Boolean(selectedCitation?.chunk_id),
+    enabled: isChunkCitation,
+  });
+
+  const isTabularCitation =
+    selectedCitation?.source_type === "tabular" &&
+    Boolean(selectedCitation.file_id) &&
+    Boolean(selectedCitation.sheet_name);
+
+  const { data: tabularPreview } = useQuery({
+    queryKey: [
+      "tabular-preview",
+      selectedCitation?.file_id,
+      selectedCitation?.sheet_name,
+      selectedCitation?.row_index,
+    ],
+    queryFn: () =>
+      myragApi.getTabularPreview(
+        selectedCitation!.file_id,
+        selectedCitation!.sheet_name!,
+        selectedCitation!.row_index ?? 1
+      ),
+    enabled: isTabularCitation,
   });
 
   const syncMutation = useMutation({
@@ -113,6 +142,7 @@ export default function HomePage() {
       setIsStreaming(true);
       setStreamingText("");
       setStreamingStatus("Đang khởi tạo truy vấn…");
+      setStreamingVerification(null);
 
       try {
         await streamChat(
@@ -122,12 +152,20 @@ export default function HomePage() {
             collections: selectedCollections.length > 0 ? selectedCollections : null,
           },
           {
-            onStatus: (msg) => setStreamingStatus(msg),
+            onStatus: (msg, phase) => {
+              setStreamingStatus(msg);
+              if (phase === "verifying") {
+                setStreamingVerification({ status: "verifying" });
+              }
+            },
             onToken: (piece) => setStreamingText((prev) => prev + piece),
             onCitations: (cits) => {
               if (cits.length > 0) {
                 setSelectedCitation(cits[0]);
               }
+            },
+            onVerification: (ver) => {
+              setStreamingVerification(ver);
             },
             onError: (detail) => {
               toast.error(detail);
@@ -140,6 +178,7 @@ export default function HomePage() {
         setIsStreaming(false);
         setStreamingStatus("");
         setStreamingText("");
+        setStreamingVerification(null);
         await queryClient.invalidateQueries({ queryKey: ["chat-messages", sid] });
         await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       }
@@ -193,6 +232,7 @@ export default function HomePage() {
         selectedCollections={selectedCollections}
         streamingText={streamingText}
         streamingStatus={streamingStatus}
+        streamingVerification={streamingVerification}
         isStreaming={isStreaming}
         onSendMessage={handleSendMessage}
         onSelectCitation={(cit) => setSelectedCitation(cit)}
@@ -203,6 +243,8 @@ export default function HomePage() {
       <CitationInspector
         citation={selectedCitation}
         fullContent={chunkDetail?.content}
+        pageImageUrl={chunkDetail?.page_image_url}
+        tabularPreview={tabularPreview}
         onClose={() => setSelectedCitation(null)}
       />
 

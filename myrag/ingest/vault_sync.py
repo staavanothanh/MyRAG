@@ -6,12 +6,22 @@ import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from myrag.ai.embeddings import EmbeddingAdapter
 from myrag.db.store import LocalStore
+from myrag.db.tabular_store import TabularStore
+from myrag.ingest.track_a_tabular import TRACK_A_EXTENSIONS, extract_track_a
 from myrag.ingest.track_c import extract_track_c
 from myrag.utils.chunking import ChunkSpec, chunk_blocks
+
+
+class PDFTrackAdapter(Protocol):
+    """Seam for Phase 2 Track B Vision PDF extraction."""
+
+    async def extract(self, *, rel_path: str, title: str, raw: bytes) -> Any:
+        """Extract `TextBlock` list for a PDF file."""
+        ...
 
 
 @dataclass(slots=True)
@@ -119,14 +129,27 @@ class VaultSync:
         connector: SourceConnector,
         store: LocalStore,
         embedder: EmbeddingAdapter,
+        tabular_store: TabularStore | None = None,
+        pdf_track: PDFTrackAdapter | None = None,
+        index_dir: Path | None = None,
         chunk_size: int = 900,
         chunk_overlap: int = 120,
     ) -> None:
         self.connector = connector
         self.store = store
         self.embedder = embedder
+        self.tabular_store = tabular_store
+        self.pdf_track = pdf_track
+        self.index_dir = index_dir
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
+
+    async def _cleanup_old_tabular_tables(self, rel_path: str) -> None:
+        if self.tabular_store is None:
+            return
+        old_tables = await self.store.get_tabular_table_names_for_file(rel_path)
+        if old_tables:
+            await self.tabular_store.drop_tables(old_tables)
 
     async def sync(self) -> SyncReport:
         t0 = time.perf_counter()
@@ -138,6 +161,7 @@ class VaultSync:
 
         for old_path in existing_by_path:
             if old_path not in scanned_paths:
+                await self._cleanup_old_tabular_tables(old_path)
                 await self.store.delete_vault_file(old_path)
                 report.deleted += 1
 
@@ -150,7 +174,91 @@ class VaultSync:
             is_update = prev is not None
             try:
                 raw = await asyncio.to_thread(self.connector.read_bytes, sf.rel_path)
-                extracted = await asyncio.to_thread(extract_track_c, sf.file_ext, raw)
+
+                if sf.file_ext in TRACK_A_EXTENSIONS and self.tabular_store is not None:
+                    await self._cleanup_old_tabular_tables(sf.rel_path)
+                    tab_res = await extract_track_a(
+                        rel_path=sf.rel_path,
+                        title=sf.title,
+                        file_ext=sf.file_ext,
+                        raw=raw,
+                        index_dir=self.index_dir,
+                    )
+                    if tab_res.status != "indexed":
+                        await self.store.upsert_vault_file_with_chunks(
+                            rel_path=sf.rel_path,
+                            collection=sf.collection,
+                            title=sf.title,
+                            file_ext=sf.file_ext,
+                            sha256=sf.sha256,
+                            size_bytes=sf.size_bytes,
+                            mtime_ns=sf.mtime_ns,
+                            track="track_a",
+                            status=tab_res.status,
+                            status_message=tab_res.message,
+                            chunks=[],
+                            embeddings=[],
+                        )
+                        report.skipped += 1
+                        continue
+
+                    for sheet in tab_res.sheets:
+                        await self.tabular_store.load_sheet_from_rows(
+                            sheet.table_name, sheet.sql_columns, sheet.rows
+                        )
+                    chunks = await asyncio.to_thread(
+                        chunk_blocks,
+                        tab_res.summary_blocks,
+                        chunk_size=self.chunk_size,
+                        chunk_overlap=self.chunk_overlap,
+                    )
+                    embed_inputs = [_format_embed_header(sf.title, c) for c in chunks]
+                    embeddings = await self.embedder.embed(embed_inputs) if embed_inputs else []
+                    file_id = await self.store.upsert_vault_file_with_chunks(
+                        rel_path=sf.rel_path,
+                        collection=sf.collection,
+                        title=sf.title,
+                        file_ext=sf.file_ext,
+                        sha256=sf.sha256,
+                        size_bytes=sf.size_bytes,
+                        mtime_ns=sf.mtime_ns,
+                        track="track_a",
+                        status="indexed",
+                        status_message="",
+                        chunks=chunks,
+                        embeddings=embeddings,
+                    )
+                    await self.store.replace_tabular_catalog_for_file(
+                        file_id=file_id,
+                        rel_path=sf.rel_path,
+                        collection=sf.collection,
+                        title=sf.title,
+                        sheets=[
+                            {
+                                "sheet_name": sh.sheet_name,
+                                "table_name": sh.table_name,
+                                "row_count": sh.row_count,
+                                "data_start_row": sh.data_start_row,
+                                "banner": sh.banner,
+                                "columns": sh.columns,
+                                "sample_rows": sh.sample_rows,
+                            }
+                            for sh in tab_res.sheets
+                        ],
+                    )
+                    if is_update:
+                        report.updated += 1
+                    else:
+                        report.added += 1
+                    continue
+
+                if sf.file_ext == ".pdf" and self.pdf_track is not None:
+                    extracted = await self.pdf_track.extract(
+                        rel_path=sf.rel_path, title=sf.title, raw=raw
+                    )
+                else:
+                    extracted = await asyncio.to_thread(extract_track_c, sf.file_ext, raw)
+
                 if extracted.status != "indexed":
                     await self.store.upsert_vault_file_with_chunks(
                         rel_path=sf.rel_path,

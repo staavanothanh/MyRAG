@@ -70,6 +70,16 @@ class ChunkDetailResponse(BaseModel):
     section_path: str
     line_start: int | None
     line_end: int | None
+    page_image_url: str | None = None
+
+
+class TabularPreviewResponse(BaseModel):
+    file_id: str
+    sheet_name: str
+    table_name: str
+    highlight_row: int | None = None
+    columns: list[str]
+    rows: list[dict[str, Any]]
 
 
 class SessionCreate(BaseModel):

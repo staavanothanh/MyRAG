@@ -1,9 +1,19 @@
-"""Vault tree, sync, and chunk inspection endpoints."""
+"""Vault tree, sync, chunk inspection, and page/tabular preview endpoints."""
 
-from fastapi import APIRouter, Depends
+import asyncio
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, Query
+from fastapi.responses import FileResponse
 
 from myrag.api.dependencies import AppContainer, get_container
-from myrag.api.schemas import ChunkDetailResponse, SyncResponse, VaultTreeResponse
+from myrag.api.schemas import (
+    ChunkDetailResponse,
+    SyncResponse,
+    TabularPreviewResponse,
+    VaultTreeResponse,
+)
+from myrag.exceptions import NotFoundError
 
 router = APIRouter(prefix="/api/vault", tags=["vault"])
 
@@ -41,6 +51,11 @@ async def get_chunk_detail(
 ) -> ChunkDetailResponse:
     """Return full chunk content and location metadata for the Citation Inspector."""
     chunk = await container.store.get_chunk_by_id(chunk_id)
+    page_img_url = (
+        f"/api/vault/pages/{chunk.file_id}/{chunk.page_start}"
+        if chunk.page_image_rel_path and chunk.page_start is not None
+        else None
+    )
     return ChunkDetailResponse(
         id=chunk.id,
         file_id=chunk.file_id,
@@ -55,4 +70,52 @@ async def get_chunk_detail(
         section_path=chunk.section_path,
         line_start=chunk.line_start,
         line_end=chunk.line_end,
+        page_image_url=page_img_url,
+    )
+
+
+def _resolve_cached_page_path(index_dir: Path, rel: str) -> Path | None:
+    cache_root = (index_dir / "page_cache").resolve()
+    target = (index_dir / rel).resolve()
+    if not target.is_relative_to(cache_root) or not target.exists():
+        return None
+    return target
+
+
+@router.get("/pages/{file_id}/{page_num}")
+async def get_vault_page_image(
+    file_id: str,
+    page_num: int,
+    container: AppContainer = Depends(get_container),
+) -> FileResponse:
+    """Serve cached upright PNG preview of a PDF page strictly from `index_dir/page_cache`."""
+    rel = await container.store.get_page_image_rel_path(file_id, page_num)
+    target = await asyncio.to_thread(
+        _resolve_cached_page_path, container.settings.myrag_index_dir, rel
+    )
+    if target is None:
+        raise NotFoundError(f"Page image not found on disk for {file_id} p.{page_num}")
+    return FileResponse(str(target), media_type="image/png")
+
+
+@router.get("/tabular/{file_id}/{sheet_name}", response_model=TabularPreviewResponse)
+async def get_tabular_preview(
+    file_id: str,
+    sheet_name: str,
+    row_index: int = Query(default=1, ge=1),
+    radius: int = Query(default=5, ge=0, le=12),
+    container: AppContainer = Depends(get_container),
+) -> TabularPreviewResponse:
+    """Return surrounding DuckDB rows around `row_index` for spreadsheet Citation Inspector."""
+    sheet = await container.store.get_tabular_sheet(file_id, sheet_name)
+    win = await container.tabular_store.fetch_row_window(
+        sheet["table_name"], row_center=row_index, radius=radius
+    )
+    return TabularPreviewResponse(
+        file_id=file_id,
+        sheet_name=sheet_name,
+        table_name=sheet["table_name"],
+        highlight_row=row_index,
+        columns=win.columns,
+        rows=win.rows,
     )

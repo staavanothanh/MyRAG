@@ -1,13 +1,27 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, BookOpen, Menu, Send, Sparkles } from "lucide-react";
+import {
+  AlertTriangle,
+  BookOpen,
+  Menu,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Table2,
+} from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
-import type { ChatMessage, ChatSession, CitationItem } from "@/lib/api";
+import type {
+  ChatMessage,
+  ChatSession,
+  CitationItem,
+  VerificationResult,
+} from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 interface ChatWorkspaceProps {
@@ -16,11 +30,57 @@ interface ChatWorkspaceProps {
   selectedCollections: string[];
   streamingText: string;
   streamingStatus: string;
+  streamingVerification: VerificationResult | null;
   isStreaming: boolean;
   onSendMessage: (query: string) => void;
   onSelectCitation: (citation: CitationItem) => void;
   selectedChunkId: number | null;
   onToggleSidebar: () => void;
+}
+
+function VerificationBadge({ verification }: { verification: VerificationResult }) {
+  if (verification.status === "verifying") {
+    return (
+      <span
+        className="inline-flex items-center gap-1 rounded-full border border-border bg-muted/60 px-2 py-0.5 text-[11px] text-muted-foreground"
+        title="Đang chạy hậu kiểm Chốt 3"
+      >
+        <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
+        Đang xác minh…
+      </span>
+    );
+  }
+  if (verification.status === "verified") {
+    return (
+      <span
+        className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-400"
+        title={verification.reason ?? "Đã xác minh bằng chứng & trích dẫn"}
+      >
+        <ShieldCheck className="h-3 w-3" />
+        Verified
+      </span>
+    );
+  }
+  if (verification.status === "error") {
+    return (
+      <span
+        className="inline-flex items-center gap-1 rounded-full border border-destructive/40 bg-destructive/10 px-2 py-0.5 text-[11px] font-medium text-destructive"
+        title={verification.reason ?? "Lỗi kiểm chứng System One"}
+      >
+        <ShieldAlert className="h-3 w-3" />
+        Lỗi xác minh
+      </span>
+    );
+  }
+  return (
+    <span
+      className="inline-flex items-center gap-1 rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
+      title={verification.reason ?? "Một phần trích dẫn cần kiểm tra lại"}
+    >
+      <ShieldAlert className="h-3 w-3" />
+      Cần kiểm tra lại
+    </span>
+  );
 }
 
 export function ChatWorkspace({
@@ -29,6 +89,7 @@ export function ChatWorkspace({
   selectedCollections,
   streamingText,
   streamingStatus,
+  streamingVerification,
   isStreaming,
   onSendMessage,
   onSelectCitation,
@@ -40,7 +101,7 @@ export function ChatWorkspace({
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages, streamingText, streamingStatus]);
+  }, [messages, streamingText, streamingStatus, streamingVerification]);
 
   const handleSubmit = () => {
     const trimmed = draft.trim();
@@ -89,9 +150,8 @@ export function ChatWorkspace({
             <Sparkles className="mx-auto h-6 w-6 text-primary" />
             <h2 className="font-display text-base font-semibold">Sẵn sàng tra cứu kho cục bộ</h2>
             <p className="text-xs text-muted-foreground leading-relaxed">
-              Mọi câu hỏi đều đi qua Hybrid Search (FTS5 + sqlite-vec) và cổng kiểm chứng{" "}
-              <strong>System One</strong> để lọc nhiễu / prompt injection trước khi sinh câu trả
-              lời kèm trích dẫn trang hoặc dòng gốc.
+              Hỗ trợ văn bản, PDF scan/biểu đồ (Track B) và bảng biểu Excel/CSV (Track A DuckDB)
+              qua 3 điểm chốt kiểm chứng <strong>System One (Chốt 1 · Chốt 2 · Chốt 3)</strong>.
             </p>
           </div>
         )}
@@ -121,11 +181,14 @@ export function ChatWorkspace({
               )}
             </div>
 
-            {m.role === "assistant" && m.citations && m.citations.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 pl-1">
-                {m.citations.map((c) => (
+            {m.role === "assistant" && (m.citations?.length > 0 || m.metadata?.verification) && (
+              <div className="flex flex-wrap items-center gap-1.5 pl-1">
+                {m.metadata?.verification && (
+                  <VerificationBadge verification={m.metadata.verification} />
+                )}
+                {m.citations?.map((c, idx) => (
                   <button
-                    key={`${m.id}-${c.chunk_id}`}
+                    key={`${m.id}-${c.chunk_id}-${idx}`}
                     type="button"
                     onClick={() => onSelectCitation(c)}
                     className={cn(
@@ -137,13 +200,17 @@ export function ChatWorkspace({
                   >
                     {c.is_conflict ? (
                       <AlertTriangle className="h-3 w-3 text-amber-600 shrink-0" />
+                    ) : c.source_type === "tabular" ? (
+                      <Table2 className="h-3 w-3 text-primary shrink-0" />
                     ) : (
                       <BookOpen className="h-3 w-3 text-primary shrink-0" />
                     )}
-                    <span className="truncate max-w-[230px]">{c.label}</span>
-                    <span className="font-mono text-[10px] opacity-75">
-                      {Math.round(c.s1_evid * 100)}%
-                    </span>
+                    <span className="truncate max-w-[240px]">{c.label}</span>
+                    {c.source_type !== "tabular" && (
+                      <span className="font-mono text-[10px] opacity-75">
+                        {Math.round(c.s1_evid * 100)}%
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>
@@ -153,12 +220,17 @@ export function ChatWorkspace({
 
         {isStreaming && (
           <div className="mx-auto max-w-3xl flex flex-col items-start gap-2">
-            {streamingStatus && (
-              <div className="inline-flex items-center gap-2 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground">
-                <span className="h-2 w-2 rounded-full bg-primary animate-pulse" />
-                <span>{streamingStatus}</span>
-              </div>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {streamingStatus && (
+                <div className="inline-flex items-center gap-2 rounded-full border border-border bg-card px-3 py-1 text-xs text-muted-foreground">
+                  <span className="h-2 w-2 rounded-full bg-primary animate-pulse" />
+                  <span>{streamingStatus}</span>
+                </div>
+              )}
+              {streamingVerification && (
+                <VerificationBadge verification={streamingVerification} />
+              )}
+            </div>
             {streamingText && (
               <div className="w-full rounded-lg border border-border bg-card px-4 py-3 text-sm leading-relaxed">
                 <div className="prose prose-sm dark:prose-invert max-w-none break-words">
@@ -184,7 +256,7 @@ export function ChatWorkspace({
                   handleSubmit();
                 }
               }}
-              placeholder="Đặt câu hỏi về tài liệu trong kho... (Enter gửi, Shift+Enter xuống dòng)"
+              placeholder="Đặt câu hỏi về tài liệu, PDF scan hoặc bảng Excel... (Enter gửi, Shift+Enter xuống dòng)"
               rows={2}
               className="min-h-[52px] max-h-40 resize-none bg-background text-sm"
               disabled={isStreaming}
@@ -198,8 +270,8 @@ export function ChatWorkspace({
             </Button>
           </div>
           <div className="flex items-center justify-between text-[11px] text-muted-foreground px-1">
-            <span>Hỗ trợ `/memory` &amp; `/docs-update` (Phase 3 hooks — 0 token khi chưa kích hoạt)</span>
-            <span className="font-mono">Chốt 2: System One Active</span>
+            <span>Hỗ trợ `/memory` &amp; `/docs-update` (Phase 3 hooks — 0 token)</span>
+            <span className="font-mono">Chốt 1 · Chốt 2 · Chốt 3 Active</span>
           </div>
         </div>
       </div>

@@ -50,9 +50,20 @@ export interface ChunkDetailResponse {
   section_path: string;
   line_start: number | null;
   line_end: number | null;
+  page_image_url?: string | null;
+}
+
+export interface TabularPreviewResponse {
+  file_id: string;
+  sheet_name: string;
+  table_name: string;
+  highlight_row: number | null;
+  columns: string[];
+  rows: Record<string, unknown>[];
 }
 
 export interface CitationItem {
+  source_type?: "chunk" | "tabular";
   chunk_id: number;
   file_id: string;
   title: string;
@@ -64,12 +75,26 @@ export interface CitationItem {
   line_start: number | null;
   line_end: number | null;
   section_path: string;
+  page_image_url?: string | null;
+  sheet_name?: string | null;
+  row_index?: number | null;
   excerpt: string;
   content: string;
   s1_rel: number;
   s1_evid: number;
   s1_contra: number;
   is_conflict: boolean;
+}
+
+export interface VerificationResult {
+  status: "verifying" | "verified" | "caution" | "error";
+  risk?: number;
+  reason?: string;
+  code_check?: {
+    cited_count: number;
+    matched_count: number;
+    unmatched_labels: string[];
+  };
 }
 
 export interface ChatSession {
@@ -86,7 +111,11 @@ export interface ChatMessage {
   role: "user" | "assistant" | "system";
   content: string;
   citations: CitationItem[];
-  metadata: Record<string, unknown>;
+  metadata: Record<string, unknown> & {
+    verification?: VerificationResult;
+    route?: string;
+    abstained?: boolean;
+  };
   created_at: string;
 }
 
@@ -154,6 +183,10 @@ export const myragApi = {
   syncVault: () => apiFetch<SyncResponse>("/api/vault/sync", { method: "POST" }),
   getChunkDetail: (chunkId: number) =>
     apiFetch<ChunkDetailResponse>(`/api/vault/chunks/${chunkId}`),
+  getTabularPreview: (fileId: string, sheetName: string, rowIndex: number) =>
+    apiFetch<TabularPreviewResponse>(
+      `/api/vault/tabular/${encodeURIComponent(fileId)}/${encodeURIComponent(sheetName)}?row_index=${rowIndex}&radius=4`
+    ),
   listSessions: () => apiFetch<ChatSession[]>("/api/chat/sessions"),
   createSession: (collections: string[] = []) =>
     apiFetch<ChatSession>("/api/chat/sessions", {
@@ -173,9 +206,10 @@ export const myragApi = {
 };
 
 export interface StreamHandlers {
-  onStatus?: (message: string) => void;
+  onStatus?: (message: string, phase?: string) => void;
   onToken?: (text: string) => void;
   onCitations?: (citations: CitationItem[]) => void;
+  onVerification?: (verification: VerificationResult) => void;
   onDone?: (payload: { message_id: string; abstained: boolean }) => void;
   onError?: (detail: string) => void;
 }
@@ -222,11 +256,16 @@ export async function streamChat(
     const raw = dataLines.join("\n");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (eventName === "status") {
-      handlers.onStatus?.(String(parsed.message ?? ""));
+      handlers.onStatus?.(
+        String(parsed.message ?? ""),
+        parsed.phase ? String(parsed.phase) : undefined
+      );
     } else if (eventName === "token") {
       handlers.onToken?.(String(parsed.text ?? ""));
     } else if (eventName === "citations") {
       handlers.onCitations?.((parsed.citations as CitationItem[]) ?? []);
+    } else if (eventName === "verification") {
+      handlers.onVerification?.(parsed as unknown as VerificationResult);
     } else if (eventName === "done") {
       handlers.onDone?.({
         message_id: String(parsed.message_id ?? ""),

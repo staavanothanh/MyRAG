@@ -70,6 +70,7 @@ class StoredChunk:
     section_path: str
     line_start: int | None
     line_end: int | None
+    page_image_rel_path: str = ""
 
 
 @dataclass(slots=True)
@@ -88,6 +89,7 @@ class RetrievedChunk:
     line_start: int | None
     line_end: int | None
     rrf_score: float
+    page_image_rel_path: str = ""
 
 
 class LocalStore:
@@ -254,8 +256,9 @@ class LocalStore:
                         """
                         INSERT INTO chunks(
                             file_id, chunk_index, content, token_count,
-                            page_start, page_end, section_path, line_start, line_end, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            page_start, page_end, section_path, line_start, line_end,
+                            page_image_rel_path, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             file_id,
@@ -267,6 +270,7 @@ class LocalStore:
                             chunk.section_path,
                             chunk.line_start,
                             chunk.line_end,
+                            chunk.page_image_rel_path,
                             now,
                         ),
                     )
@@ -420,7 +424,8 @@ class LocalStore:
                 """
                 SELECT c.id, c.file_id, vf.rel_path, vf.title, vf.collection,
                        c.chunk_index, c.content, c.token_count,
-                       c.page_start, c.page_end, c.section_path, c.line_start, c.line_end
+                       c.page_start, c.page_end, c.section_path, c.line_start, c.line_end,
+                       c.page_image_rel_path
                 FROM chunks c
                 JOIN vault_files vf ON vf.id = c.file_id
                 WHERE c.id = ?
@@ -443,6 +448,7 @@ class LocalStore:
                 section_path=str(row["section_path"] or ""),
                 line_start=row["line_start"],
                 line_end=row["line_end"],
+                page_image_rel_path=str(row["page_image_rel_path"] or ""),
             )
         finally:
             conn.close()
@@ -542,7 +548,7 @@ class LocalStore:
             sql = f"""
                 SELECT c.id, c.file_id, vf.rel_path, vf.title, vf.collection,
                        c.content, c.page_start, c.page_end, c.section_path,
-                       c.line_start, c.line_end
+                       c.line_start, c.line_end, c.page_image_rel_path
                 FROM chunks c
                 JOIN vault_files vf ON vf.id = c.file_id
                 WHERE c.id IN ({id_placeholders})
@@ -575,6 +581,7 @@ class LocalStore:
                         line_start=row["line_start"],
                         line_end=row["line_end"],
                         rrf_score=rrf_scores[rid],
+                        page_image_rel_path=str(row["page_image_rel_path"] or ""),
                     )
                 )
                 if len(results) >= top_k:
@@ -936,3 +943,294 @@ class LocalStore:
 
     async def get_stats(self) -> dict[str, int]:
         return await asyncio.to_thread(self._get_stats_sync)
+
+    # ------------------------------------------------------------------
+    # Phase 2 extensions: Tabular catalog & PDF page cache
+    # ------------------------------------------------------------------
+
+    def _replace_tabular_catalog_sync(
+        self,
+        *,
+        file_id: str,
+        rel_path: str,
+        collection: str,
+        title: str,
+        sheets: list[dict[str, Any]],
+    ) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                now = _utc_now_iso()
+                conn.execute("DELETE FROM tabular_sheets WHERE file_id = ?", (file_id,))
+                for sh in sheets:
+                    conn.execute(
+                        """
+                        INSERT INTO tabular_sheets(
+                            id, file_id, rel_path, collection, title,
+                            sheet_name, table_name, row_count, data_start_row,
+                            banner, columns_json, sample_rows_json, indexed_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(uuid.uuid4()),
+                            file_id,
+                            rel_path,
+                            collection,
+                            title,
+                            str(sh["sheet_name"]),
+                            str(sh["table_name"]),
+                            int(sh["row_count"]),
+                            int(sh["data_start_row"]),
+                            str(sh.get("banner", "")),
+                            json.dumps(sh["columns"], ensure_ascii=False),
+                            json.dumps(sh.get("sample_rows", []), ensure_ascii=False),
+                            now,
+                        ),
+                    )
+                conn.commit()
+            except sqlite3.Error as exc:
+                conn.rollback()
+                raise DatabaseOperationError(
+                    f"Failed updating tabular catalog for {rel_path}: {exc}"
+                ) from exc
+            finally:
+                conn.close()
+
+    async def replace_tabular_catalog_for_file(
+        self,
+        *,
+        file_id: str,
+        rel_path: str,
+        collection: str,
+        title: str,
+        sheets: list[dict[str, Any]],
+    ) -> None:
+        """Replace sheet catalog entries for an indexed spreadsheet/CSV file."""
+        await asyncio.to_thread(
+            self._replace_tabular_catalog_sync,
+            file_id=file_id,
+            rel_path=rel_path,
+            collection=collection,
+            title=title,
+            sheets=sheets,
+        )
+
+    def _get_tabular_tables_for_file_sync(self, rel_path: str) -> list[str]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT table_name FROM tabular_sheets WHERE rel_path = ?", (rel_path,)
+            ).fetchall()
+            return [str(r["table_name"]) for r in rows]
+        finally:
+            conn.close()
+
+    async def get_tabular_table_names_for_file(self, rel_path: str) -> list[str]:
+        """Return DuckDB table names currently registered for `rel_path`."""
+        return await asyncio.to_thread(self._get_tabular_tables_for_file_sync, rel_path)
+
+    @staticmethod
+    def _row_to_tabular_sheet(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "file_id": str(row["file_id"]),
+            "rel_path": str(row["rel_path"]),
+            "collection": str(row["collection"]),
+            "title": str(row["title"]),
+            "sheet_name": str(row["sheet_name"]),
+            "table_name": str(row["table_name"]),
+            "row_count": int(row["row_count"]),
+            "data_start_row": int(row["data_start_row"]),
+            "banner": str(row["banner"] or ""),
+            "columns": json.loads(row["columns_json"] or "[]"),
+            "sample_rows": json.loads(row["sample_rows_json"] or "[]"),
+        }
+
+    def _list_tabular_catalog_sync(self, collections: list[str] | None) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            scoped = [c for c in (collections or []) if c]
+            if scoped:
+                ph = ",".join("?" for _ in scoped)
+                rows = conn.execute(
+                    f"""
+                    SELECT file_id, rel_path, collection, title, sheet_name, table_name,
+                           row_count, data_start_row, banner, columns_json, sample_rows_json
+                    FROM tabular_sheets
+                    WHERE collection IN ({ph})
+                    ORDER BY collection, title, sheet_name
+                    """,
+                    tuple(scoped),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT file_id, rel_path, collection, title, sheet_name, table_name,
+                           row_count, data_start_row, banner, columns_json, sample_rows_json
+                    FROM tabular_sheets
+                    ORDER BY collection, title, sheet_name
+                    """
+                ).fetchall()
+            return [self._row_to_tabular_sheet(r) for r in rows]
+        finally:
+            conn.close()
+
+    async def list_tabular_catalog(
+        self, collections: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """List indexed tabular sheets scoped optionally by collections."""
+        return await asyncio.to_thread(self._list_tabular_catalog_sync, collections)
+
+    def _get_tabular_sheet_sync(self, file_id: str, sheet_name: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT file_id, rel_path, collection, title, sheet_name, table_name,
+                       row_count, data_start_row, banner, columns_json, sample_rows_json
+                FROM tabular_sheets
+                WHERE file_id = ? AND sheet_name = ?
+                """,
+                (file_id, sheet_name),
+            ).fetchone()
+            return self._row_to_tabular_sheet(row) if row else None
+        finally:
+            conn.close()
+
+    async def get_tabular_sheet(self, file_id: str, sheet_name: str) -> dict[str, Any]:
+        """Fetch catalog metadata for one sheet or raise NotFoundError."""
+        row = await asyncio.to_thread(self._get_tabular_sheet_sync, file_id, sheet_name)
+        if row is None:
+            raise NotFoundError(f"Tabular sheet '{sheet_name}' not found for file {file_id}")
+        return row
+
+    def _get_page_cache_sync(self, page_sha256: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT page_sha256, rel_path, page_num, png_rel_path,
+                       ocr_markdown, is_scanned, has_visual_content, created_at
+                FROM pdf_page_cache WHERE page_sha256 = ?
+                """,
+                (page_sha256,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "page_sha256": str(row["page_sha256"]),
+                "rel_path": str(row["rel_path"]),
+                "page_num": int(row["page_num"]),
+                "png_rel_path": str(row["png_rel_path"]),
+                "ocr_markdown": str(row["ocr_markdown"] or ""),
+                "is_scanned": bool(row["is_scanned"]),
+                "has_visual_content": bool(row["has_visual_content"]),
+                "created_at": str(row["created_at"]),
+            }
+        finally:
+            conn.close()
+
+    async def get_page_cache(self, page_sha256: str) -> dict[str, Any] | None:
+        """Retrieve cached page PNG/OCR entry by SHA-256."""
+        return await asyncio.to_thread(self._get_page_cache_sync, page_sha256)
+
+    def _upsert_page_cache_sync(
+        self,
+        *,
+        page_sha256: str,
+        rel_path: str,
+        page_num: int,
+        png_rel_path: str,
+        ocr_markdown: str,
+        is_scanned: bool,
+        has_visual_content: bool,
+    ) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO pdf_page_cache(
+                        page_sha256, rel_path, page_num, png_rel_path,
+                        ocr_markdown, is_scanned, has_visual_content, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(page_sha256) DO UPDATE SET
+                        ocr_markdown = CASE
+                            WHEN excluded.ocr_markdown != '' THEN excluded.ocr_markdown
+                            ELSE pdf_page_cache.ocr_markdown
+                        END,
+                        has_visual_content = CASE
+                            WHEN excluded.has_visual_content = 1 THEN 1
+                            ELSE pdf_page_cache.has_visual_content
+                        END
+                    """,
+                    (
+                        page_sha256,
+                        rel_path,
+                        page_num,
+                        png_rel_path,
+                        ocr_markdown,
+                        1 if is_scanned else 0,
+                        1 if has_visual_content else 0,
+                        _utc_now_iso(),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def upsert_page_cache(
+        self,
+        *,
+        page_sha256: str,
+        rel_path: str,
+        page_num: int,
+        png_rel_path: str,
+        ocr_markdown: str,
+        is_scanned: bool,
+        has_visual_content: bool,
+    ) -> None:
+        """Cache rendered page PNG and optional OCR Markdown by page image hash."""
+        await asyncio.to_thread(
+            self._upsert_page_cache_sync,
+            page_sha256=page_sha256,
+            rel_path=rel_path,
+            page_num=page_num,
+            png_rel_path=png_rel_path,
+            ocr_markdown=ocr_markdown,
+            is_scanned=is_scanned,
+            has_visual_content=has_visual_content,
+        )
+
+    def _get_page_image_rel_path_sync(self, file_id: str, page_num: int) -> str | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT page_image_rel_path FROM chunks
+                WHERE file_id = ? AND page_start <= ? AND COALESCE(page_end, page_start) >= ?
+                  AND page_image_rel_path != ''
+                LIMIT 1
+                """,
+                (file_id, page_num, page_num),
+            ).fetchone()
+            if row:
+                return str(row["page_image_rel_path"])
+            row2 = conn.execute(
+                """
+                SELECT p.png_rel_path FROM pdf_page_cache p
+                JOIN vault_files vf ON vf.rel_path = p.rel_path
+                WHERE vf.id = ? AND p.page_num = ?
+                LIMIT 1
+                """,
+                (file_id, page_num),
+            ).fetchone()
+            return str(row2["png_rel_path"]) if row2 else None
+        finally:
+            conn.close()
+
+    async def get_page_image_rel_path(self, file_id: str, page_num: int) -> str:
+        """Resolve cached relative PNG path for `(file_id, page_num)` or raise NotFoundError."""
+        rel = await asyncio.to_thread(self._get_page_image_rel_path_sync, file_id, page_num)
+        if not rel:
+            raise NotFoundError(f"Page image for file {file_id} page {page_num} not found")
+        return rel

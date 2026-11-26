@@ -1,0 +1,259 @@
+"""Track B ingestion: Layout & Vision PDF extraction (pymupdf + System One + Vision OCR).
+
+Handles scanned PDFs and native PDFs containing embedded charts/tables while caching
+rendered page PNGs and OCR Markdown by `page_sha256`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+
+import pymupdf
+
+from myrag.ai.llm import LLMAdapter
+from myrag.ai.system_one import SystemOneJudge
+from myrag.db.store import LocalStore
+from myrag.ingest.track_c import ExtractResult
+from myrag.utils.chunking import TextBlock
+
+_MIN_NATIVE_PAGE_CHARS = 40
+_MIN_IMAGE_DIM_PX = 120
+_PROCESS_POOL_PAGE_THRESHOLD = 6
+
+OCR_PROMPT = (
+    "You are a high-precision document digitization engine. Transcribe EVERY visible word, "
+    "number, heading, footnote, table, stamp, and signature from this document page image into "
+    "clean GitHub-Flavored Markdown.\n"
+    "Rules:\n"
+    "1. Preserve the original language(s) and diacritics strictly verbatim — do NOT translate.\n"
+    "2. Preserve section hierarchy using Markdown headings (#, ##, ###).\n"
+    "3. Render any tabular data as clean Markdown tables preserving all columns and values.\n"
+    "4. Output ONLY the transcribed Markdown content for this page, with no preamble."
+)
+
+VISUAL_EXTRACT_PROMPT = (
+    "Extract ONLY the factual data, labels, trends, numbers, and tables shown inside the "
+    "charts, diagrams, or image-tables on this page into concise GitHub-Flavored Markdown.\n"
+    "Do not repeat normal surrounding body text. Preserve the original language(s) verbatim."
+)
+
+
+@dataclass(slots=True)
+class _RenderedPage:
+    page_num: int
+    native_text: str
+    png_rel_path: str
+    png_abs_path: str
+    page_sha256: str
+    has_candidate_images: bool
+
+
+def _render_and_preflight_pdf_worker(
+    rel_path: str,
+    raw: bytes,
+    index_dir_str: str,
+) -> list[dict[str, object]]:
+    """Top-level picklable worker rendering upright 150-DPI page PNGs & preflight metadata."""
+    index_dir = Path(index_dir_str)
+    file_hash = hashlib.sha256(rel_path.encode("utf-8")).hexdigest()[:12]
+    out_dir = index_dir / "page_cache" / file_hash
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    doc = pymupdf.open(stream=raw, filetype="pdf")
+    rendered: list[dict[str, object]] = []
+    try:
+        for page_idx in range(doc.page_count):
+            page_num = page_idx + 1
+            page = doc.load_page(page_idx)
+            native_text = str(page.get_text("text") or "").strip()
+
+            # Check if page contains non-tiny raster images (charts/diagrams vs 16px icons)
+            has_large_image = False
+            for img_info in page.get_images(full=True):
+                width = int(img_info[2]) if len(img_info) > 2 else 0
+                height = int(img_info[3]) if len(img_info) > 3 else 0
+                if width >= _MIN_IMAGE_DIM_PX and height >= _MIN_IMAGE_DIM_PX:
+                    has_large_image = True
+                    break
+
+            pix = page.get_pixmap(dpi=150)
+            png_bytes = pix.tobytes("png")
+            page_sha = hashlib.sha256(png_bytes).hexdigest()
+            png_rel = f"page_cache/{file_hash}/p{page_num:04d}.png"
+            png_abs = index_dir / png_rel
+            png_abs.write_bytes(png_bytes)
+
+            rendered.append(
+                {
+                    "page_num": page_num,
+                    "native_text": native_text,
+                    "png_rel_path": png_rel,
+                    "png_abs_path": str(png_abs),
+                    "page_sha256": page_sha,
+                    "has_candidate_images": has_large_image,
+                }
+            )
+    finally:
+        doc.close()
+    return rendered
+
+
+def _count_pdf_pages(raw: bytes) -> int:
+    doc = pymupdf.open(stream=raw, filetype="pdf")
+    try:
+        return int(doc.page_count)
+    finally:
+        doc.close()
+
+
+class LayoutVisionPDFTrack:
+    """Preflights PDF pages, screens embedded visuals with System One, and runs cached OCR."""
+
+    def __init__(
+        self,
+        *,
+        store: LocalStore,
+        llm: LLMAdapter,
+        judge: SystemOneJudge,
+        index_dir: Path,
+        ocr_concurrency: int = 3,
+    ) -> None:
+        self.store = store
+        self.llm = llm
+        self.judge = judge
+        self.index_dir = index_dir
+        self.ocr_concurrency = max(1, ocr_concurrency)
+
+    async def extract(self, *, rel_path: str, title: str, raw: bytes) -> ExtractResult:
+        page_count = await asyncio.to_thread(_count_pdf_pages, raw)
+        if page_count == 0:
+            return ExtractResult(
+                blocks=[],
+                track="track_b",
+                status="skipped_empty",
+                message="Empty PDF document",
+            )
+
+        if page_count >= _PROCESS_POOL_PAGE_THRESHOLD:
+            loop = asyncio.get_running_loop()
+            with ProcessPoolExecutor(max_workers=2) as pool:
+                raw_pages = await loop.run_in_executor(
+                    pool, _render_and_preflight_pdf_worker, rel_path, raw, str(self.index_dir)
+                )
+        else:
+            raw_pages = await asyncio.to_thread(
+                _render_and_preflight_pdf_worker, rel_path, raw, str(self.index_dir)
+            )
+
+        rendered = [
+            _RenderedPage(
+                page_num=int(str(p["page_num"])),
+                native_text=str(p["native_text"]),
+                png_rel_path=str(p["png_rel_path"]),
+                png_abs_path=str(p["png_abs_path"]),
+                page_sha256=str(p["page_sha256"]),
+                has_candidate_images=bool(p["has_candidate_images"]),
+            )
+            for p in raw_pages
+        ]
+
+        sem = asyncio.Semaphore(self.ocr_concurrency)
+
+        async def _process_page(rp: _RenderedPage) -> TextBlock | None:
+            is_scanned = len(rp.native_text) < _MIN_NATIVE_PAGE_CHARS
+            cached = await self.store.get_page_cache(rp.page_sha256)
+
+            if not is_scanned and not rp.has_candidate_images:
+                # Fast pure-text page: cache PNG path only, $0 LLM/System One
+                await self.store.upsert_page_cache(
+                    page_sha256=rp.page_sha256,
+                    rel_path=rel_path,
+                    page_num=rp.page_num,
+                    png_rel_path=rp.png_rel_path,
+                    ocr_markdown="",
+                    is_scanned=False,
+                    has_visual_content=False,
+                )
+                return TextBlock(
+                    text=rp.native_text,
+                    page_start=rp.page_num,
+                    page_end=rp.page_num,
+                    section_path=f"Trang {rp.page_num}",
+                    page_image_rel_path=rp.png_rel_path,
+                )
+
+            if cached is not None and (cached["ocr_markdown"] or not cached["has_visual_content"]):
+                ocr_md = str(cached["ocr_markdown"])
+                has_vis = bool(cached["has_visual_content"])
+            else:
+                png_bytes = await asyncio.to_thread(Path(rp.png_abs_path).read_bytes)
+                ocr_md = ""
+                has_vis = False
+                if is_scanned:
+                    async with sem:
+                        ocr_md = await self.llm.complete_with_image(
+                            f"{OCR_PROMPT}\n\n[Document: {title} | Page {rp.page_num}]",
+                            png_bytes,
+                        )
+                    has_vis = bool(ocr_md)
+                elif rp.has_candidate_images:
+                    screen = await self.judge.screen_image(
+                        png_bytes, page_num=rp.page_num, title=title
+                    )
+                    if screen.should_extract:
+                        async with sem:
+                            vis_prompt = (
+                                f"{VISUAL_EXTRACT_PROMPT}\n\n"
+                                f"[Document: {title} | Page {rp.page_num}]"
+                            )
+                            ocr_md = await self.llm.complete_with_image(
+                                vis_prompt,
+                                png_bytes,
+                            )
+                        has_vis = bool(ocr_md)
+
+                await self.store.upsert_page_cache(
+                    page_sha256=rp.page_sha256,
+                    rel_path=rel_path,
+                    page_num=rp.page_num,
+                    png_rel_path=rp.png_rel_path,
+                    ocr_markdown=ocr_md,
+                    is_scanned=is_scanned,
+                    has_visual_content=has_vis,
+                )
+
+            if is_scanned:
+                combined = ocr_md.strip()
+            elif ocr_md.strip():
+                combined = (
+                    f"{rp.native_text}\n\n"
+                    f"[Nội dung biểu đồ/hình ảnh — Trang {rp.page_num}]\n{ocr_md.strip()}"
+                )
+            else:
+                combined = rp.native_text
+
+            if not combined:
+                return None
+
+            return TextBlock(
+                text=combined,
+                page_start=rp.page_num,
+                page_end=rp.page_num,
+                section_path=f"Trang {rp.page_num}",
+                page_image_rel_path=rp.png_rel_path,
+            )
+
+        processed = await asyncio.gather(*(_process_page(rp) for rp in rendered))
+        blocks = [blk for blk in processed if blk is not None]
+        if not blocks:
+            return ExtractResult(
+                blocks=[],
+                track="track_b",
+                status="skipped_empty",
+                message="No readable or OCR content extracted from PDF",
+            )
+        return ExtractResult(blocks=blocks, track="track_b", status="indexed")
