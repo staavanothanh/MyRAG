@@ -1,4 +1,4 @@
--- Phase 2 schema additions: Tabular sheet catalog, PDF page cache, and chunk page image path
+-- Tabular sheet catalog, PDF page cache, and chunk page image path
 
 CREATE TABLE IF NOT EXISTS tabular_sheets (
     id TEXT PRIMARY KEY,

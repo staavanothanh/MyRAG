@@ -1,4 +1,4 @@
--- Phase 4: Document hierarchical trees for long-document navigation (DecisionRAG / PageIndex)
+-- Hierarchical document navigation trees for structured long-document lookup
 
 CREATE TABLE IF NOT EXISTS document_trees (
     file_id TEXT PRIMARY KEY REFERENCES vault_files(id) ON DELETE CASCADE,

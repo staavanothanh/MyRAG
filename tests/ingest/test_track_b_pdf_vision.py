@@ -1,4 +1,4 @@
-"""Slice 2.3 TDD tests for Track B LayoutVisionPDFTrack (preflight, cache, image screen, OCR)."""
+"""Tests for Track B `LayoutVisionPDFTrack` (page preflight, cache, visual screening, OCR)."""
 
 import io
 from pathlib import Path

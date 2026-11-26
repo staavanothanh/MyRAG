@@ -1,4 +1,4 @@
-"""Slice 3.4 TDD tests for GoogleDriveMirror (1-way sync into Vault/gdrive)."""
+"""Tests for `GoogleDriveMirror` (1-way selective export and mirror into `Vault/gdrive`)."""
 
 from pathlib import Path
 

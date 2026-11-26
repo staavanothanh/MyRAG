@@ -23,6 +23,12 @@ from myrag.utils.text_utils import (
 
 _MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
+_LEGACY_MIGRATION_ALIASES: dict[str, str] = {
+    "002_phase2_tabular_and_pages": "002_tabular_and_page_cache",
+    "003_phase3_memory_conflicts_gdrive": "003_memory_conflicts_and_gdrive",
+    "004_phase4_document_trees": "004_document_trees",
+}
+
 DEFAULT_APP_SETTINGS: dict[str, Any] = {
     "memory_mode": "command_only",
     "docs_update_mode": "command_only",
@@ -136,6 +142,14 @@ class LocalStore:
                     row["version"]
                     for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
                 }
+                for old_ver, new_ver in _LEGACY_MIGRATION_ALIASES.items():
+                    if old_ver in applied and new_ver not in applied:
+                        conn.execute(
+                            "UPDATE schema_migrations SET version = ? WHERE version = ?",
+                            (new_ver, old_ver),
+                        )
+                        applied.remove(old_ver)
+                        applied.add(new_ver)
                 migration_files = sorted(_MIGRATIONS_DIR.glob("*.sql"))
                 for mfile in migration_files:
                     version = mfile.stem

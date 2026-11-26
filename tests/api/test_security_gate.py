@@ -1,4 +1,4 @@
-"""Slice 4.3 TDD tests for Security Gate, Cloudflare Access RS256 JWT, and Rate Limiter."""
+"""Tests for API Security Gate, Cloudflare Access RS256 JWT verification, and Rate Limiter."""
 
 from __future__ import annotations
 

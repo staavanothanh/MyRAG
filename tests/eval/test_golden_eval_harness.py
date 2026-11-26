@@ -1,4 +1,4 @@
-"""Slice 4.5 TDD tests verifying 100-question Golden Eval, Baseline delta, & non-circular scorer."""
+"""Tests for the 100-question Golden Eval dataset, Baseline delta, and non-circular scorer."""
 
 import pytest
 

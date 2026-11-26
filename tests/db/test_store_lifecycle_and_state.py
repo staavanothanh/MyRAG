@@ -1,4 +1,4 @@
-"""Slice 3.1 TDD tests for migration 003 and LocalStore Memory / Conflict / GDrive CRUD."""
+"""Tests for `LocalStore` file lifecycle, conflict tracking, memory CRUD, and Drive cursors."""
 
 from pathlib import Path
 
@@ -11,7 +11,7 @@ from tests.fakes import deterministic_vector
 
 
 @pytest.mark.asyncio
-async def test_phase3_store_lifecycle_conflicts_memories_and_gdrive(tmp_path: Path) -> None:
+async def test_store_lifecycle_conflicts_memories_and_gdrive_state(tmp_path: Path) -> None:
     store = LocalStore(tmp_path / "index" / "myrag.sqlite", embedding_dim=1024)
     await store.initialize()
 

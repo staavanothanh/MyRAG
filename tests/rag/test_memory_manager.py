@@ -1,4 +1,4 @@
-"""Slice 3.2 TDD tests for MemoryManager (/memory 3 modes, dedup, supersession, memories.md)."""
+"""Tests for `MemoryManager` (3 modes, deduplication, supersession, `memories.md` export)."""
 
 from pathlib import Path
 

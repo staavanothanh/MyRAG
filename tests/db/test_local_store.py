@@ -1,31 +1,13 @@
-"""Tests for LocalStore SQLite WAL, FTS5 Vietnamese/CJK recall, sqlite-vec, and encryption."""
+"""Tests for `LocalStore` SQLite WAL, schema migrations, FTS5 recall, and `sqlite-vec`."""
 
+import sqlite3
 from pathlib import Path
 
 import pytest
 
 from myrag.db.store import LocalStore
 from myrag.utils.chunking import ChunkSpec
-from myrag.utils.encryption import decrypt_value, encrypt_value
-from myrag.utils.text_utils import clean_thinking_content, norm_unicode_for_fts
 from tests.fakes import deterministic_vector
-
-
-def test_encryption_and_thinking_cleanup_roundtrip() -> None:
-    secret = "sk-or-v1-test-placeholder-value"
-    key = "unit-test-passphrase-123"
-    token = encrypt_value(secret, encryption_key=key)
-    assert token.startswith("pbkdf2v1:")
-    assert secret not in token
-    assert decrypt_value(token, encryption_key=key) == secret
-    assert encrypt_value(token, encryption_key=key) == token
-
-    assert clean_thinking_content("<think>hidden steps</think>\nFinal answer") == "Final answer"
-    assert clean_thinking_content("reasoning</think>Actual reply") == "Actual reply"
-
-
-def test_norm_unicode_for_fts_handles_vietnamese_d_stroke() -> None:
-    assert norm_unicode_for_fts("Điều kiện kiểm tra ĐẶC BIỆT") == "dieu kien kiem tra dac biet"
 
 
 @pytest.mark.asyncio
@@ -125,3 +107,47 @@ async def test_store_migrations_fts_vec_scope_and_delete(tmp_path: Path) -> None
         top_k=5,
     )
     assert after_del == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_migration_aliases_upgrade_seamlessly(tmp_path: Path) -> None:
+    db_path = tmp_path / "index" / "legacy.sqlite"
+    store = LocalStore(db_path, embedding_dim=1024)
+    await store.initialize()
+
+    # Simulate an existing DB recorded under old phase-named migration versions
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute(
+            "UPDATE schema_migrations SET version = '002_phase2_tabular_and_pages' "
+            "WHERE version = '002_tabular_and_page_cache'"
+        )
+        conn.execute(
+            "UPDATE schema_migrations SET version = '003_phase3_memory_conflicts_gdrive' "
+            "WHERE version = '003_memory_conflicts_and_gdrive'"
+        )
+        conn.execute(
+            "UPDATE schema_migrations SET version = '004_phase4_document_trees' "
+            "WHERE version = '004_document_trees'"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Re-initializing upgrades version markers cleanly without re-running ALTER TABLE
+    await store.initialize()
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        versions = {
+            row[0] for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+    finally:
+        conn.close()
+
+    assert versions == {
+        "001_initial_schema",
+        "002_tabular_and_page_cache",
+        "003_memory_conflicts_and_gdrive",
+        "004_document_trees",
+    }

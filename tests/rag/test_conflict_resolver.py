@@ -1,4 +1,4 @@
-"""Slice 3.3 TDD tests for ConflictResolver (Tier 1 diff, Tier 2 semantic conflict, resolution)."""
+"""Tests for `ConflictResolver` (Tier 1 diff, Tier 2 semantic conflict scan, resolutions)."""
 
 from pathlib import Path
 

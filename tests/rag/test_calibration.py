@@ -1,4 +1,4 @@
-"""Slice 4.4 TDD tests for telemetry aggregation, calibration recommendations, and APIs."""
+"""Tests for telemetry aggregation, calibration recommendations, and telemetry/tree APIs."""
 
 from pathlib import Path
 

@@ -1,4 +1,4 @@
-"""Slice 2.1 TDD tests for TabularStore (DuckDB) and LocalStore migration 002."""
+"""Tests for `TabularStore` (DuckDB read-only SQL), sheet catalog, and PDF page cache."""
 
 from pathlib import Path
 
@@ -72,7 +72,7 @@ async def test_tabular_store_load_readonly_query_and_safety_guard(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_local_store_migration_002_catalog_and_page_cache(tmp_path: Path) -> None:
+async def test_local_store_tabular_catalog_and_page_cache(tmp_path: Path) -> None:
     store = LocalStore(tmp_path / "index" / "myrag.sqlite", embedding_dim=1024)
     await store.initialize()
 

@@ -1,4 +1,4 @@
-"""Slice 4.2 TDD tests for TreeNavigator and Chốt 1 `structured_doc_tree` route."""
+"""Tests for `TreeNavigator` hierarchical section selection and `structured_doc_tree` RAG route."""
 
 from pathlib import Path
 

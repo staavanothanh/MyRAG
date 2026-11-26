@@ -1,4 +1,4 @@
--- MyRAG Initial SQLite Schema (Phase 1 + Phase 2/3-ready tables)
+-- Core SQLite schema: config, vault manifest, chunks, FTS5, sqlite-vec, chat, memory, conflicts, telemetry
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
     version TEXT PRIMARY KEY,

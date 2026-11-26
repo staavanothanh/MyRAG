@@ -1,4 +1,4 @@
--- Phase 3 schema additions: file lifecycle, memory metadata/embeddings, conflict diff details, Google Drive sync state
+-- Vault lifecycle metadata, user memory embeddings, conflict diff metadata, and Google Drive sync state
 
 ALTER TABLE vault_files ADD COLUMN lifecycle_status TEXT NOT NULL DEFAULT 'active';
 ALTER TABLE vault_files ADD COLUMN effective_note TEXT NOT NULL DEFAULT '';

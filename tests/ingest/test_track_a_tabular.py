@@ -1,4 +1,4 @@
-"""Slice 2.2 TDD tests for Track A (.xlsx / .csv) ingestion into DuckDB + SQLite catalog."""
+"""Tests for Track A (`.xlsx` / `.csv`) ingestion into DuckDB and SQLite tabular sheet catalog."""
 
 import io
 import zipfile
@@ -96,7 +96,7 @@ def _build_minimal_xlsx_with_merged_header(path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_vault_sync_track_a_xlsx_and_csv_lifecycle(tmp_path: Path) -> None:
+async def test_track_a_xlsx_and_csv_lifecycle(tmp_path: Path) -> None:
     vault = tmp_path / "vault"
     (vault / "trade").mkdir(parents=True)
     xlsx_path = vault / "trade" / "schedule.xlsx"

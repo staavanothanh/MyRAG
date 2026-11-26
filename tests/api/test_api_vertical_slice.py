@@ -1,4 +1,4 @@
-"""End-to-end FastAPI vertical slice tests covering Phases 1, 2, and 3."""
+"""End-to-end FastAPI vertical slice tests covering all MyRAG modules and routers."""
 
 import json
 from pathlib import Path

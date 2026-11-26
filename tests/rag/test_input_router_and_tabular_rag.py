@@ -1,4 +1,4 @@
-"""Slice 2.4 TDD tests for Chốt 1 Router + TabularQueryEngine + Multi-source RAG."""
+"""Tests for System One input router, `TabularQueryEngine`, and multi-source RAG pipelines."""
 
 from pathlib import Path
 
@@ -20,7 +20,7 @@ from tests.fakes import (
 
 
 @pytest.mark.asyncio
-async def test_chot1_direct_clarify_tabular_and_multisource(tmp_path: Path) -> None:
+async def test_input_router_direct_clarify_tabular_and_multisource(tmp_path: Path) -> None:
     store = LocalStore(tmp_path / "index" / "myrag.sqlite", embedding_dim=1024)
     await store.initialize()
     tstore = TabularStore(tmp_path / "index" / "tabular.duckdb")

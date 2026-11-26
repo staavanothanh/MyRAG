@@ -1,4 +1,4 @@
-"""Slice 4.1 TDD tests for document tree builder, LocalStore storage, and VaultSync lifecycle."""
+"""Tests for document tree builder, `LocalStore` persistence, and `VaultSync` cleanup."""
 
 from pathlib import Path
 

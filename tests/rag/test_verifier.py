@@ -1,4 +1,4 @@
-"""Slice 2.5 TDD tests for Chốt 3 AnswerVerifier ($0 citation check + System One risk)."""
+"""Tests for `AnswerVerifier` (inline citation check and System One groundedness verify)."""
 
 from pathlib import Path
 
