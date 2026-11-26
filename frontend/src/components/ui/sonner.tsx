@@ -5,12 +5,10 @@ import { Toaster as Sonner, ToasterProps } from "sonner"
 
 const Toaster = ({ ...props }: ToasterProps) => {
   const theme = useThemeStore((state) => state.theme)
-  const systemTheme = useThemeStore((state) => state.getSystemTheme())
-  const effectiveTheme = theme === 'system' ? systemTheme : theme
 
   return (
     <Sonner
-      theme={effectiveTheme as ToasterProps["theme"]}
+      theme={theme}
       className="toaster group"
       // Bottom-right (the default) covers the chat composer and its send button,
       // and the top-right corner holds page actions (Archive, Delete)

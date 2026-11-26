@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import { createJSONStorage, persist } from 'zustand/middleware'
+import { useSyncExternalStore } from 'react'
 
 export type Theme = 'light' | 'dark' | 'system'
 
@@ -61,15 +62,26 @@ export const useThemeStore = create<ThemeState>()(
   )
 )
 
-// Hook for components to use theme
+const subscribeSystemTheme = (callback: () => void) => {
+  const media = window.matchMedia('(prefers-color-scheme: dark)')
+  media.addEventListener('change', callback)
+  return () => media.removeEventListener('change', callback)
+}
+
+const getSystemSnapshot = () => window.matchMedia('(prefers-color-scheme: dark)').matches
+const getServerSnapshot = () => false
+
+// React uses the same system-theme snapshot on the server and during hydration.
 export function useTheme() {
-  const { theme, hasHydrated, setTheme, getEffectiveTheme } = useThemeStore()
+  const { theme, hasHydrated, setTheme } = useThemeStore()
+  const systemIsDark = useSyncExternalStore(subscribeSystemTheme, getSystemSnapshot, getServerSnapshot)
+  const effectiveTheme = theme === 'system' ? (systemIsDark ? 'dark' : 'light') : theme
   
   return {
     theme,
     hasHydrated,
     setTheme,
-    effectiveTheme: getEffectiveTheme(),
-    isDark: getEffectiveTheme() === 'dark'
+    effectiveTheme,
+    isDark: effectiveTheme === 'dark'
   }
 }
