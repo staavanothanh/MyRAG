@@ -1,0 +1,98 @@
+"""Chat session CRUD and real-time SSE RAG streaming endpoints."""
+
+import json
+from collections.abc import AsyncIterator
+
+from fastapi import APIRouter, Depends, status
+from fastapi.responses import StreamingResponse
+
+from myrag.api.dependencies import AppContainer, get_container
+from myrag.api.schemas import (
+    ChatStreamRequest,
+    MessageResponse,
+    SessionCreate,
+    SessionResponse,
+)
+from myrag.exceptions import MyRAGError
+
+router = APIRouter(prefix="/api/chat", tags=["chat"])
+
+
+def _format_sse(event: str, data: dict[str, object]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.get("/sessions", response_model=list[SessionResponse])
+async def list_sessions(
+    container: AppContainer = Depends(get_container),
+) -> list[SessionResponse]:
+    rows = await container.store.list_sessions()
+    return [SessionResponse(**row) for row in rows]
+
+
+@router.post("/sessions", response_model=SessionResponse, status_code=status.HTTP_201_CREATED)
+async def create_session(
+    payload: SessionCreate,
+    container: AppContainer = Depends(get_container),
+) -> SessionResponse:
+    row = await container.store.create_session(
+        title=payload.title,
+        collections=payload.collections,
+    )
+    return SessionResponse(**row)
+
+
+@router.delete("/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_session(
+    session_id: str,
+    container: AppContainer = Depends(get_container),
+) -> None:
+    await container.store.delete_session(session_id)
+
+
+@router.get("/sessions/{session_id}/messages", response_model=list[MessageResponse])
+async def list_session_messages(
+    session_id: str,
+    container: AppContainer = Depends(get_container),
+) -> list[MessageResponse]:
+    await container.store.get_session(session_id)
+    rows = await container.store.list_messages(session_id)
+    return [MessageResponse(**row) for row in rows]
+
+
+@router.post("/stream")
+async def stream_chat(
+    payload: ChatStreamRequest,
+    container: AppContainer = Depends(get_container),
+) -> StreamingResponse:
+    """Stream UnifiedChatRAG events (`status`, `token`, `citations`, `done`, `error`) over SSE."""
+    await container.store.get_session(payload.session_id)
+
+    async def event_generator() -> AsyncIterator[str]:
+        try:
+            async for evt in container.chat_rag.stream_answer(
+                session_id=payload.session_id,
+                user_query=payload.query,
+                collections=payload.collections,
+            ):
+                yield _format_sse(evt.event, evt.data)
+        except MyRAGError as exc:
+            yield _format_sse(
+                "error",
+                {"detail": str(exc), "error_code": exc.error_code},
+            )
+        except Exception as exc:
+            yield _format_sse(
+                "error",
+                {"detail": f"Unexpected chat stream error: {exc}", "error_code": "internal_error"},
+            )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )

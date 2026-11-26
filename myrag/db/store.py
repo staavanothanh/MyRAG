@@ -1,0 +1,938 @@
+"""Deep module wrapping SQLite WAL, schema migrations, FTS5 dual-search, and sqlite-vec."""
+
+import asyncio
+import json
+import sqlite3
+import struct
+import threading
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import sqlite_vec
+
+from myrag.exceptions import DatabaseOperationError, NotFoundError
+from myrag.utils.chunking import ChunkSpec
+from myrag.utils.text_utils import (
+    norm_unicode_for_fts,
+    safe_fts_trigram_terms,
+    safe_fts_unicode_query,
+)
+
+_MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
+
+DEFAULT_APP_SETTINGS: dict[str, Any] = {
+    "memory_mode": "command_only",
+    "docs_update_mode": "command_only",
+    "daily_budget_usd": 2.00,
+    "llm_reasoning_enabled": False,
+    "s1_thresholds": {
+        "injection": 0.65,
+        "relevance": 0.30,
+        "evidence": 0.30,
+        "contradiction": 0.50,
+    },
+}
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _format_chunk_location(chunk: ChunkSpec) -> str:
+    if chunk.page_start is not None:
+        if chunk.page_end is not None and chunk.page_end != chunk.page_start:
+            return f"Trang {chunk.page_start}-{chunk.page_end}"
+        return f"Trang {chunk.page_start}"
+    if chunk.line_start is not None:
+        if chunk.line_end is not None and chunk.line_end != chunk.line_start:
+            return f"Dòng {chunk.line_start}-{chunk.line_end}"
+        return f"Dòng {chunk.line_start}"
+    return chunk.section_path
+
+
+@dataclass(slots=True)
+class StoredChunk:
+    """Persisted chunk record returned by detail lookups."""
+
+    id: int
+    file_id: str
+    rel_path: str
+    title: str
+    collection: str
+    chunk_index: int
+    content: str
+    token_count: int
+    page_start: int | None
+    page_end: int | None
+    section_path: str
+    line_start: int | None
+    line_end: int | None
+
+
+@dataclass(slots=True)
+class RetrievedChunk:
+    """Search candidate produced by Hybrid RRF retrieval."""
+
+    chunk_id: int
+    file_id: str
+    rel_path: str
+    title: str
+    collection: str
+    content: str
+    page_start: int | None
+    page_end: int | None
+    section_path: str
+    line_start: int | None
+    line_end: int | None
+    rrf_score: float
+
+
+class LocalStore:
+    """In-process SQLite store with WAL, FTS5 (`unicode61` + `trigram`), and `sqlite-vec`."""
+
+    def __init__(self, db_path: Path, *, embedding_dim: int = 1024) -> None:
+        self.db_path = db_path
+        self.embedding_dim = embedding_dim
+        self._write_lock = threading.Lock()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), timeout=10.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        return conn
+
+    def _pack_vec(self, vec: list[float]) -> bytes:
+        if len(vec) != self.embedding_dim:
+            raise DatabaseOperationError(
+                f"Embedding dimension mismatch: expected {self.embedding_dim}, got {len(vec)}"
+            )
+        return struct.pack(f"{self.embedding_dim}f", *vec)
+
+    def _initialize_sync(self) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS schema_migrations "
+                    "(version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
+                )
+                applied = {
+                    row["version"]
+                    for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
+                }
+                migration_files = sorted(_MIGRATIONS_DIR.glob("*.sql"))
+                for mfile in migration_files:
+                    version = mfile.stem
+                    if version in applied:
+                        continue
+                    sql = mfile.read_text(encoding="utf-8")
+                    conn.executescript(sql)
+                    conn.execute(
+                        "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                        (version, _utc_now_iso()),
+                    )
+                now = _utc_now_iso()
+                for key, val in DEFAULT_APP_SETTINGS.items():
+                    conn.execute(
+                        "INSERT OR IGNORE INTO app_settings(key, value_json, updated_at) "
+                        "VALUES (?, ?, ?)",
+                        (key, json.dumps(val), now),
+                    )
+                conn.commit()
+            except sqlite3.Error as exc:
+                raise DatabaseOperationError(f"Failed to initialize SQLite store: {exc}") from exc
+            finally:
+                conn.close()
+
+    async def initialize(self) -> None:
+        """Create schema tables and seed default application settings idempotently."""
+        await asyncio.to_thread(self._initialize_sync)
+
+    def _delete_virtual_rows_for_file(self, conn: sqlite3.Connection, file_id: str) -> None:
+        chunk_ids = [
+            int(row["id"])
+            for row in conn.execute(
+                "SELECT id FROM chunks WHERE file_id = ?", (file_id,)
+            ).fetchall()
+        ]
+        for cid in chunk_ids:
+            conn.execute("DELETE FROM chunks_fts_unicode WHERE rowid = ?", (cid,))
+            conn.execute("DELETE FROM chunks_fts_trigram WHERE rowid = ?", (cid,))
+            conn.execute("DELETE FROM chunks_vec WHERE rowid = ?", (cid,))
+        conn.execute("DELETE FROM chunks WHERE file_id = ?", (file_id,))
+
+    def _upsert_vault_file_sync(
+        self,
+        *,
+        rel_path: str,
+        collection: str,
+        title: str,
+        file_ext: str,
+        sha256: str,
+        size_bytes: int,
+        mtime_ns: int,
+        track: str,
+        status: str,
+        status_message: str,
+        chunks: list[ChunkSpec],
+        embeddings: list[list[float]],
+    ) -> str:
+        if len(chunks) != len(embeddings):
+            raise DatabaseOperationError("Chunk count does not match embedding count")
+
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                now = _utc_now_iso()
+                existing = conn.execute(
+                    "SELECT id FROM vault_files WHERE rel_path = ?", (rel_path,)
+                ).fetchone()
+                file_id = str(existing["id"]) if existing else str(uuid.uuid4())
+
+                if existing:
+                    self._delete_virtual_rows_for_file(conn, file_id)
+                    conn.execute(
+                        """
+                        UPDATE vault_files
+                        SET collection = ?, title = ?, file_ext = ?, sha256 = ?,
+                            size_bytes = ?, mtime_ns = ?, track = ?, status = ?,
+                            status_message = ?, chunk_count = ?, indexed_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            collection,
+                            title,
+                            file_ext,
+                            sha256,
+                            size_bytes,
+                            mtime_ns,
+                            track,
+                            status,
+                            status_message,
+                            len(chunks),
+                            now,
+                            file_id,
+                        ),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO vault_files(
+                            id, rel_path, collection, title, file_ext, sha256,
+                            size_bytes, mtime_ns, track, status, status_message,
+                            chunk_count, indexed_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            file_id,
+                            rel_path,
+                            collection,
+                            title,
+                            file_ext,
+                            sha256,
+                            size_bytes,
+                            mtime_ns,
+                            track,
+                            status,
+                            status_message,
+                            len(chunks),
+                            now,
+                        ),
+                    )
+
+                for chunk, vec in zip(chunks, embeddings, strict=True):
+                    cur = conn.execute(
+                        """
+                        INSERT INTO chunks(
+                            file_id, chunk_index, content, token_count,
+                            page_start, page_end, section_path, line_start, line_end, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            file_id,
+                            chunk.chunk_index,
+                            chunk.content,
+                            chunk.token_count,
+                            chunk.page_start,
+                            chunk.page_end,
+                            chunk.section_path,
+                            chunk.line_start,
+                            chunk.line_end,
+                            now,
+                        ),
+                    )
+                    rowid = cur.lastrowid
+                    loc = _format_chunk_location(chunk)
+                    # Phase 0e lesson: index title + page/location in both FTS5 tables
+                    searchable = f"{title} {loc}\n{chunk.content}".strip()
+                    conn.execute(
+                        "INSERT INTO chunks_fts_unicode(rowid, content_norm) VALUES (?, ?)",
+                        (rowid, norm_unicode_for_fts(searchable)),
+                    )
+                    conn.execute(
+                        "INSERT INTO chunks_fts_trigram(rowid, content) VALUES (?, ?)",
+                        (rowid, searchable),
+                    )
+                    conn.execute(
+                        "INSERT INTO chunks_vec(rowid, embedding) VALUES (?, ?)",
+                        (rowid, self._pack_vec(vec)),
+                    )
+
+                conn.commit()
+                return file_id
+            except sqlite3.Error as exc:
+                conn.rollback()
+                raise DatabaseOperationError(
+                    f"Failed to upsert vault file {rel_path}: {exc}"
+                ) from exc
+            finally:
+                conn.close()
+
+    async def upsert_vault_file_with_chunks(
+        self,
+        *,
+        rel_path: str,
+        collection: str,
+        title: str,
+        file_ext: str,
+        sha256: str,
+        size_bytes: int,
+        mtime_ns: int,
+        track: str,
+        status: str,
+        status_message: str,
+        chunks: list[ChunkSpec],
+        embeddings: list[list[float]],
+    ) -> str:
+        """Atomically replace a vault file manifest entry and all its searchable indices."""
+        return await asyncio.to_thread(
+            self._upsert_vault_file_sync,
+            rel_path=rel_path,
+            collection=collection,
+            title=title,
+            file_ext=file_ext,
+            sha256=sha256,
+            size_bytes=size_bytes,
+            mtime_ns=mtime_ns,
+            track=track,
+            status=status,
+            status_message=status_message,
+            chunks=chunks,
+            embeddings=embeddings,
+        )
+
+    def _delete_vault_file_sync(self, rel_path: str) -> bool:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT id FROM vault_files WHERE rel_path = ?", (rel_path,)
+                ).fetchone()
+                if not row:
+                    return False
+                file_id = str(row["id"])
+                self._delete_virtual_rows_for_file(conn, file_id)
+                conn.execute("DELETE FROM vault_files WHERE id = ?", (file_id,))
+                conn.commit()
+                return True
+            except sqlite3.Error as exc:
+                conn.rollback()
+                raise DatabaseOperationError(
+                    f"Failed to delete vault file {rel_path}: {exc}"
+                ) from exc
+            finally:
+                conn.close()
+
+    async def delete_vault_file(self, rel_path: str) -> bool:
+        """Delete a file manifest record and clean its chunks and virtual indices."""
+        return await asyncio.to_thread(self._delete_vault_file_sync, rel_path)
+
+    def _list_vault_files_sync(self) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT id, rel_path, collection, title, file_ext, sha256, size_bytes, "
+                "mtime_ns, track, status, status_message, chunk_count, indexed_at "
+                "FROM vault_files ORDER BY collection, rel_path"
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    async def list_vault_files(self) -> list[dict[str, Any]]:
+        """List all indexed vault file manifest entries."""
+        return await asyncio.to_thread(self._list_vault_files_sync)
+
+    def _get_vault_tree_sync(self) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT id, rel_path, collection, title, file_ext, size_bytes, track, "
+                "status, status_message, chunk_count, indexed_at "
+                "FROM vault_files ORDER BY collection, rel_path"
+            ).fetchall()
+            collections_map: dict[str, dict[str, Any]] = {}
+            total_chunks = 0
+            last_indexed_at: str | None = None
+            for row in rows:
+                item = dict(row)
+                col = item["collection"]
+                total_chunks += int(item["chunk_count"])
+                if last_indexed_at is None or item["indexed_at"] > last_indexed_at:
+                    last_indexed_at = item["indexed_at"]
+                if col not in collections_map:
+                    collections_map[col] = {
+                        "name": col,
+                        "file_count": 0,
+                        "chunk_count": 0,
+                        "files": [],
+                    }
+                collections_map[col]["file_count"] += 1
+                collections_map[col]["chunk_count"] += int(item["chunk_count"])
+                collections_map[col]["files"].append(item)
+
+            return {
+                "collections": list(collections_map.values()),
+                "total_files": len(rows),
+                "total_chunks": total_chunks,
+                "last_indexed_at": last_indexed_at,
+            }
+        finally:
+            conn.close()
+
+    async def get_vault_tree(self) -> dict[str, Any]:
+        """Return collections and files grouped for the sidebar tree."""
+        return await asyncio.to_thread(self._get_vault_tree_sync)
+
+    def _get_chunk_sync(self, chunk_id: int) -> StoredChunk | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT c.id, c.file_id, vf.rel_path, vf.title, vf.collection,
+                       c.chunk_index, c.content, c.token_count,
+                       c.page_start, c.page_end, c.section_path, c.line_start, c.line_end
+                FROM chunks c
+                JOIN vault_files vf ON vf.id = c.file_id
+                WHERE c.id = ?
+                """,
+                (chunk_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return StoredChunk(
+                id=int(row["id"]),
+                file_id=str(row["file_id"]),
+                rel_path=str(row["rel_path"]),
+                title=str(row["title"]),
+                collection=str(row["collection"]),
+                chunk_index=int(row["chunk_index"]),
+                content=str(row["content"]),
+                token_count=int(row["token_count"]),
+                page_start=row["page_start"],
+                page_end=row["page_end"],
+                section_path=str(row["section_path"] or ""),
+                line_start=row["line_start"],
+                line_end=row["line_end"],
+            )
+        finally:
+            conn.close()
+
+    async def get_chunk_by_id(self, chunk_id: int) -> StoredChunk:
+        """Fetch a single chunk and its source metadata or raise NotFoundError."""
+        chunk = await asyncio.to_thread(self._get_chunk_sync, chunk_id)
+        if chunk is None:
+            raise NotFoundError(f"Chunk {chunk_id} not found")
+        return chunk
+
+    def _hybrid_search_sync(
+        self,
+        query: str,
+        query_embedding: list[float],
+        collections: list[str] | None,
+        top_k: int,
+    ) -> list[RetrievedChunk]:
+        conn = self._connect()
+        try:
+            rrf_scores: dict[int, float] = {}
+            scoped = [c for c in (collections or []) if c]
+            scope_placeholders = ",".join("?" for _ in scoped)
+            vec_limit = max(top_k * 8 if scoped else top_k * 2, 160 if scoped else 32)
+
+            vec_rows = conn.execute(
+                "SELECT rowid FROM chunks_vec WHERE embedding MATCH ? ORDER BY distance LIMIT ?",
+                (self._pack_vec(query_embedding), vec_limit),
+            ).fetchall()
+            for rank, row in enumerate(vec_rows, 1):
+                rid = int(row["rowid"])
+                rrf_scores[rid] = rrf_scores.get(rid, 0.0) + 1.0 / (60 + rank)
+
+            fts_limit = max(top_k * 2, 30)
+            unicode_q = safe_fts_unicode_query(query)
+            if unicode_q:
+                try:
+                    if scoped:
+                        u_rows = conn.execute(
+                            f"""
+                            SELECT f.rowid AS rid
+                            FROM chunks_fts_unicode f
+                            JOIN chunks c ON c.id = f.rowid
+                            JOIN vault_files vf ON vf.id = c.file_id
+                            WHERE chunks_fts_unicode MATCH ?
+                              AND vf.collection IN ({scope_placeholders})
+                            LIMIT ?
+                            """,
+                            (unicode_q, *scoped, fts_limit),
+                        ).fetchall()
+                    else:
+                        u_rows = conn.execute(
+                            "SELECT rowid AS rid FROM chunks_fts_unicode "
+                            "WHERE chunks_fts_unicode MATCH ? LIMIT ?",
+                            (unicode_q, fts_limit),
+                        ).fetchall()
+                    for rank, row in enumerate(u_rows, 1):
+                        rid = int(row["rid"])
+                        rrf_scores[rid] = rrf_scores.get(rid, 0.0) + 1.0 / (60 + rank)
+                except sqlite3.OperationalError:
+                    pass
+
+            for term in safe_fts_trigram_terms(query):
+                try:
+                    if scoped:
+                        t_rows = conn.execute(
+                            f"""
+                            SELECT f.rowid AS rid
+                            FROM chunks_fts_trigram f
+                            JOIN chunks c ON c.id = f.rowid
+                            JOIN vault_files vf ON vf.id = c.file_id
+                            WHERE chunks_fts_trigram MATCH ?
+                              AND vf.collection IN ({scope_placeholders})
+                            LIMIT ?
+                            """,
+                            (term, *scoped, max(12, top_k)),
+                        ).fetchall()
+                    else:
+                        t_rows = conn.execute(
+                            "SELECT rowid AS rid FROM chunks_fts_trigram "
+                            "WHERE chunks_fts_trigram MATCH ? LIMIT ?",
+                            (term, max(12, top_k)),
+                        ).fetchall()
+                    for rank, row in enumerate(t_rows, 1):
+                        rid = int(row["rid"])
+                        rrf_scores[rid] = rrf_scores.get(rid, 0.0) + 1.0 / (60 + rank)
+                except sqlite3.OperationalError:
+                    pass
+
+            if not rrf_scores:
+                return []
+
+            candidate_ids = [
+                rid for rid, _ in sorted(rrf_scores.items(), key=lambda item: -item[1])
+            ]
+            id_placeholders = ",".join("?" for _ in candidate_ids)
+            sql = f"""
+                SELECT c.id, c.file_id, vf.rel_path, vf.title, vf.collection,
+                       c.content, c.page_start, c.page_end, c.section_path,
+                       c.line_start, c.line_end
+                FROM chunks c
+                JOIN vault_files vf ON vf.id = c.file_id
+                WHERE c.id IN ({id_placeholders})
+            """
+            params: list[Any] = list(candidate_ids)
+            if scoped:
+                sql += f" AND vf.collection IN ({scope_placeholders})"
+                params.extend(scoped)
+
+            rows_by_id = {
+                int(row["id"]): row for row in conn.execute(sql, tuple(params)).fetchall()
+            }
+
+            results: list[RetrievedChunk] = []
+            for rid in candidate_ids:
+                row = rows_by_id.get(rid)
+                if row is None:
+                    continue
+                results.append(
+                    RetrievedChunk(
+                        chunk_id=rid,
+                        file_id=str(row["file_id"]),
+                        rel_path=str(row["rel_path"]),
+                        title=str(row["title"]),
+                        collection=str(row["collection"]),
+                        content=str(row["content"]),
+                        page_start=row["page_start"],
+                        page_end=row["page_end"],
+                        section_path=str(row["section_path"] or ""),
+                        line_start=row["line_start"],
+                        line_end=row["line_end"],
+                        rrf_score=rrf_scores[rid],
+                    )
+                )
+                if len(results) >= top_k:
+                    break
+            return results
+        finally:
+            conn.close()
+
+    async def hybrid_search(
+        self,
+        query: str,
+        query_embedding: list[float],
+        collections: list[str] | None = None,
+        top_k: int = 20,
+    ) -> list[RetrievedChunk]:
+        """Run RRF fusion over sqlite-vec KNN + FTS5 unicode61 + FTS5 trigram."""
+        return await asyncio.to_thread(
+            self._hybrid_search_sync, query, query_embedding, collections, top_k
+        )
+
+    def _create_session_sync(
+        self, title: str, collections: list[str] | None = None
+    ) -> dict[str, Any]:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                sid = str(uuid.uuid4())
+                now = _utc_now_iso()
+                cols = collections or []
+                conn.execute(
+                    "INSERT INTO chat_sessions"
+                    "(id, title, collections_json, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (sid, title, json.dumps(cols), now, now),
+                )
+                conn.commit()
+                return {
+                    "id": sid,
+                    "title": title,
+                    "collections": cols,
+                    "created_at": now,
+                    "updated_at": now,
+                }
+            finally:
+                conn.close()
+
+    async def create_session(
+        self, title: str = "Cuộc trò chuyện mới", collections: list[str] | None = None
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(self._create_session_sync, title, collections)
+
+    def _list_sessions_sync(self) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT id, title, collections_json, created_at, updated_at "
+                "FROM chat_sessions ORDER BY updated_at DESC"
+            ).fetchall()
+            return [
+                {
+                    "id": str(row["id"]),
+                    "title": str(row["title"]),
+                    "collections": json.loads(row["collections_json"] or "[]"),
+                    "created_at": str(row["created_at"]),
+                    "updated_at": str(row["updated_at"]),
+                }
+                for row in rows
+            ]
+        finally:
+            conn.close()
+
+    async def list_sessions(self) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_sessions_sync)
+
+    def _get_session_sync(self, session_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT id, title, collections_json, created_at, updated_at "
+                "FROM chat_sessions WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "id": str(row["id"]),
+                "title": str(row["title"]),
+                "collections": json.loads(row["collections_json"] or "[]"),
+                "created_at": str(row["created_at"]),
+                "updated_at": str(row["updated_at"]),
+            }
+        finally:
+            conn.close()
+
+    async def get_session(self, session_id: str) -> dict[str, Any]:
+        session = await asyncio.to_thread(self._get_session_sync, session_id)
+        if session is None:
+            raise NotFoundError(f"Chat session {session_id} not found")
+        return session
+
+    def _delete_session_sync(self, session_id: str) -> bool:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                cur = conn.execute("DELETE FROM chat_sessions WHERE id = ?", (session_id,))
+                conn.commit()
+                return cur.rowcount > 0
+            finally:
+                conn.close()
+
+    async def delete_session(self, session_id: str) -> None:
+        deleted = await asyncio.to_thread(self._delete_session_sync, session_id)
+        if not deleted:
+            raise NotFoundError(f"Chat session {session_id} not found")
+
+    def _update_session_sync(
+        self, session_id: str, *, title: str | None = None, collections: list[str] | None = None
+    ) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                now = _utc_now_iso()
+                if title is not None and collections is not None:
+                    conn.execute(
+                        "UPDATE chat_sessions SET title = ?, collections_json = ?, updated_at = ? "
+                        "WHERE id = ?",
+                        (title, json.dumps(collections), now, session_id),
+                    )
+                elif title is not None:
+                    conn.execute(
+                        "UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?",
+                        (title, now, session_id),
+                    )
+                elif collections is not None:
+                    conn.execute(
+                        "UPDATE chat_sessions SET collections_json = ?, updated_at = ? "
+                        "WHERE id = ?",
+                        (json.dumps(collections), now, session_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE chat_sessions SET updated_at = ? WHERE id = ?",
+                        (now, session_id),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def update_session(
+        self, session_id: str, *, title: str | None = None, collections: list[str] | None = None
+    ) -> None:
+        await asyncio.to_thread(
+            self._update_session_sync, session_id, title=title, collections=collections
+        )
+
+    def _add_message_sync(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        citations: list[dict[str, Any]] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                mid = str(uuid.uuid4())
+                now = _utc_now_iso()
+                cit_list = citations or []
+                meta_dict = metadata or {}
+                conn.execute(
+                    "INSERT INTO chat_messages"
+                    "(id, session_id, role, content, citations_json, metadata_json, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        mid,
+                        session_id,
+                        role,
+                        content,
+                        json.dumps(cit_list, ensure_ascii=False),
+                        json.dumps(meta_dict, ensure_ascii=False),
+                        now,
+                    ),
+                )
+                conn.execute(
+                    "UPDATE chat_sessions SET updated_at = ? WHERE id = ?",
+                    (now, session_id),
+                )
+                conn.commit()
+                return {
+                    "id": mid,
+                    "session_id": session_id,
+                    "role": role,
+                    "content": content,
+                    "citations": cit_list,
+                    "metadata": meta_dict,
+                    "created_at": now,
+                }
+            finally:
+                conn.close()
+
+    async def add_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        citations: list[dict[str, Any]] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self._add_message_sync, session_id, role, content, citations, metadata
+        )
+
+    def _list_messages_sync(self, session_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT id, session_id, role, content, citations_json, metadata_json, created_at "
+                "FROM chat_messages WHERE session_id = ? ORDER BY created_at ASC LIMIT ?",
+                (session_id, limit),
+            ).fetchall()
+            return [
+                {
+                    "id": str(row["id"]),
+                    "session_id": str(row["session_id"]),
+                    "role": str(row["role"]),
+                    "content": str(row["content"]),
+                    "citations": json.loads(row["citations_json"] or "[]"),
+                    "metadata": json.loads(row["metadata_json"] or "{}"),
+                    "created_at": str(row["created_at"]),
+                }
+                for row in rows
+            ]
+        finally:
+            conn.close()
+
+    async def list_messages(self, session_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_messages_sync, session_id, limit)
+
+    def _get_all_settings_sync(self) -> dict[str, Any]:
+        conn = self._connect()
+        try:
+            rows = conn.execute("SELECT key, value_json FROM app_settings").fetchall()
+            out = dict(DEFAULT_APP_SETTINGS)
+            for row in rows:
+                out[str(row["key"])] = json.loads(row["value_json"])
+            return out
+        finally:
+            conn.close()
+
+    async def get_all_settings(self) -> dict[str, Any]:
+        return await asyncio.to_thread(self._get_all_settings_sync)
+
+    def _update_settings_sync(self, updates: dict[str, Any]) -> dict[str, Any]:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                now = _utc_now_iso()
+                for key, val in updates.items():
+                    conn.execute(
+                        "INSERT INTO app_settings(key, value_json, updated_at) VALUES (?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, "
+                        "updated_at = excluded.updated_at",
+                        (key, json.dumps(val), now),
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+        return self._get_all_settings_sync()
+
+    async def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        return await asyncio.to_thread(self._update_settings_sync, updates)
+
+    def _log_s1_telemetry_sync(
+        self,
+        *,
+        session_id: str | None,
+        query: str,
+        gate: str,
+        model: str,
+        candidate_count: int,
+        accepted_count: int,
+        conflicting_count: int,
+        rejected_count: int,
+        latency_ms: float,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO system_one_telemetry(
+                        id, session_id, query, gate, model,
+                        candidate_count, accepted_count, conflicting_count, rejected_count,
+                        latency_ms, metadata_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        session_id,
+                        query,
+                        gate,
+                        model,
+                        candidate_count,
+                        accepted_count,
+                        conflicting_count,
+                        rejected_count,
+                        latency_ms,
+                        json.dumps(metadata or {}, ensure_ascii=False),
+                        _utc_now_iso(),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def log_system_one_telemetry(
+        self,
+        *,
+        session_id: str | None,
+        query: str,
+        gate: str,
+        model: str,
+        candidate_count: int,
+        accepted_count: int,
+        conflicting_count: int,
+        rejected_count: int,
+        latency_ms: float,
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        await asyncio.to_thread(
+            self._log_s1_telemetry_sync,
+            session_id=session_id,
+            query=query,
+            gate=gate,
+            model=model,
+            candidate_count=candidate_count,
+            accepted_count=accepted_count,
+            conflicting_count=conflicting_count,
+            rejected_count=rejected_count,
+            latency_ms=latency_ms,
+            metadata=metadata,
+        )
+
+    def _get_stats_sync(self) -> dict[str, int]:
+        conn = self._connect()
+        try:
+            fcount = conn.execute("SELECT COUNT(*) FROM vault_files").fetchone()[0]
+            ccount = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+            scount = conn.execute("SELECT COUNT(*) FROM chat_sessions").fetchone()[0]
+            return {
+                "file_count": int(fcount),
+                "chunk_count": int(ccount),
+                "session_count": int(scount),
+            }
+        finally:
+            conn.close()
+
+    async def get_stats(self) -> dict[str, int]:
+        return await asyncio.to_thread(self._get_stats_sync)
