@@ -2,7 +2,7 @@
 
 import hashlib
 import math
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 from myrag.ai.system_one import SystemOneAdapter
@@ -94,7 +94,13 @@ class FakeLLMAdapter:
 class FakeSystemOneAdapter(SystemOneAdapter):
     """Configurable System One fake simulating noul + choice across Chốt 1/2/3 & Image Screen."""
 
-    def __init__(self, scorer=None, *, model: str = "fake/clef-flash") -> None:
+    def __init__(
+        self,
+        scorer: Callable[[dict[str, Any], dict[str, dict[str, str]]], dict[str, float]]
+        | None = None,
+        *,
+        model: str = "fake/clef-flash",
+    ) -> None:
         self.model = model
         self._scorer = scorer
         self.calls: list[dict[str, Any]] = []
@@ -106,7 +112,7 @@ class FakeSystemOneAdapter(SystemOneAdapter):
     ) -> dict[str, float]:
         self.calls.append({"state": state, "questions": questions})
         if self._scorer is not None:
-            return self._scorer(state, questions)
+            return dict(self._scorer(state, questions))
 
         if "contains_informational_visual" in questions:
             return {"contains_informational_visual": 0.90}
@@ -119,11 +125,22 @@ class FakeSystemOneAdapter(SystemOneAdapter):
                 "citation_supports_claim": 0.93,
             }
 
+        if "node_likely_contains_answer" in questions:
+            node = state.get("node") or {}
+            haystack = (
+                f"{node.get('doc_title', '')} {node.get('section_path', '')} "
+                f"{node.get('summary', '')}"
+            ).lower()
+            q_words = [w for w in str(state.get("query", "")).lower().split() if len(w) >= 3]
+            matched = any(w in haystack for w in q_words) if q_words else True
+            return {"node_likely_contains_answer": 0.90 if matched else 0.15}
+
         if "needs_retrieval" in questions:
             return {
                 "needs_retrieval": 0.92,
                 "query_ambiguous": 0.05,
                 "prefers_tabular_lookup": 0.10,
+                "prefers_structured_tree": 0.10,
                 "needs_text_chunks": 0.90,
             }
 

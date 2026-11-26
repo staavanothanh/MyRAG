@@ -118,6 +118,11 @@ class S1ThresholdsSchema(BaseModel):
     relevance: float = Field(default=0.30, ge=0.0, le=1.0)
     evidence: float = Field(default=0.30, ge=0.0, le=1.0)
     contradiction: float = Field(default=0.50, ge=0.0, le=1.0)
+    image_visual: float = Field(default=0.50, ge=0.0, le=1.0)
+    needs_retrieval: float = Field(default=0.30, ge=0.0, le=1.0)
+    query_ambiguous: float = Field(default=0.70, ge=0.0, le=1.0)
+    verification_risk_max: float = Field(default=0.35, ge=0.0, le=1.0)
+    tree_node: float = Field(default=0.30, ge=0.0, le=1.0)
 
 
 class SettingsResponse(BaseModel):
@@ -231,3 +236,54 @@ class GDriveSyncResponse(BaseModel):
     errors: list[str]
     vault_sync: SyncResponse
     duration_ms: float
+
+
+class DocumentTreeResponse(BaseModel):
+    file_id: str
+    rel_path: str
+    collection: str
+    title: str
+    node_count: int
+    max_depth: int
+    tree: dict[str, Any]
+    tree_file_rel_path: str
+    indexed_at: str
+    lifecycle_status: str = "active"
+
+
+class SecurityPostureResponse(BaseModel):
+    remote_access_mode: str
+    app_password_configured: bool
+    app_password_strong: bool
+    cf_access_enabled: bool
+    cf_access_configured: bool
+    cf_allowed_emails_count: int
+    rate_limit_rpm: int
+    chat_rate_limit_rpm: int
+    warnings: list[str]
+
+
+class TelemetryGateStats(BaseModel):
+    gate: str
+    count: int
+    p50_latency_ms: float
+    p95_latency_ms: float
+    avg_candidates: float
+    accept_rate: float
+    conflict_rate: float
+    reject_rate: float
+
+
+class TelemetrySummaryResponse(BaseModel):
+    days: int
+    total_calls: int
+    gates: list[TelemetryGateStats]
+    recent_rows: list[dict[str, Any]]
+    active_thresholds: S1ThresholdsSchema
+    recommended_thresholds: S1ThresholdsSchema
+    diagnostics: list[str]
+
+
+class CalibrationApplyResponse(BaseModel):
+    applied_thresholds: S1ThresholdsSchema
+    message: str

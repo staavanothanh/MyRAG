@@ -7,7 +7,7 @@ import struct
 import threading
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +33,11 @@ DEFAULT_APP_SETTINGS: dict[str, Any] = {
         "relevance": 0.30,
         "evidence": 0.30,
         "contradiction": 0.50,
+        "image_visual": 0.50,
+        "needs_retrieval": 0.30,
+        "query_ambiguous": 0.70,
+        "verification_risk_max": 0.35,
+        "tree_node": 0.30,
     },
 }
 
@@ -1729,3 +1734,388 @@ class LocalStore:
             start_page_token=start_page_token,
             files_synced=files_synced,
         )
+
+    # ------------------------------------------------------------------
+    # Phase 4 extensions: Hierarchical Document Trees & Range Lookup
+    # ------------------------------------------------------------------
+
+    def _upsert_document_tree_sync(
+        self,
+        *,
+        file_id: str,
+        rel_path: str,
+        collection: str,
+        title: str,
+        node_count: int,
+        max_depth: int,
+        tree_dict: dict[str, Any],
+        tree_file_rel_path: str = "",
+    ) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO document_trees(
+                        file_id, rel_path, collection, title,
+                        node_count, max_depth, tree_json, tree_file_rel_path, indexed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(file_id) DO UPDATE SET
+                        rel_path = excluded.rel_path,
+                        collection = excluded.collection,
+                        title = excluded.title,
+                        node_count = excluded.node_count,
+                        max_depth = excluded.max_depth,
+                        tree_json = excluded.tree_json,
+                        tree_file_rel_path = excluded.tree_file_rel_path,
+                        indexed_at = excluded.indexed_at
+                    """,
+                    (
+                        file_id,
+                        rel_path,
+                        collection,
+                        title,
+                        node_count,
+                        max_depth,
+                        json.dumps(tree_dict, ensure_ascii=False),
+                        tree_file_rel_path,
+                        _utc_now_iso(),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def upsert_document_tree(
+        self,
+        *,
+        file_id: str,
+        rel_path: str,
+        collection: str,
+        title: str,
+        node_count: int,
+        max_depth: int,
+        tree_dict: dict[str, Any],
+        tree_file_rel_path: str = "",
+    ) -> None:
+        """Persist or replace a document's structural navigation tree."""
+        await asyncio.to_thread(
+            self._upsert_document_tree_sync,
+            file_id=file_id,
+            rel_path=rel_path,
+            collection=collection,
+            title=title,
+            node_count=node_count,
+            max_depth=max_depth,
+            tree_dict=tree_dict,
+            tree_file_rel_path=tree_file_rel_path,
+        )
+
+    def _get_document_tree_sync(self, file_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                """
+                SELECT dt.file_id, dt.rel_path, dt.collection, dt.title,
+                       dt.node_count, dt.max_depth, dt.tree_json,
+                       dt.tree_file_rel_path, dt.indexed_at, vf.lifecycle_status
+                FROM document_trees dt
+                JOIN vault_files vf ON vf.id = dt.file_id
+                WHERE dt.file_id = ?
+                """,
+                (file_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "file_id": str(row["file_id"]),
+                "rel_path": str(row["rel_path"]),
+                "collection": str(row["collection"]),
+                "title": str(row["title"]),
+                "node_count": int(row["node_count"]),
+                "max_depth": int(row["max_depth"]),
+                "tree": json.loads(row["tree_json"] or "{}"),
+                "tree_file_rel_path": str(row["tree_file_rel_path"] or ""),
+                "indexed_at": str(row["indexed_at"]),
+                "lifecycle_status": str(row["lifecycle_status"] or "active"),
+            }
+        finally:
+            conn.close()
+
+    async def get_document_tree(self, file_id: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._get_document_tree_sync, file_id)
+
+    def _list_document_trees_sync(
+        self, collections: list[str] | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        scoped = [c.strip() for c in (collections or []) if c.strip()]
+        conn = self._connect()
+        try:
+            sql = """
+                SELECT dt.file_id, dt.rel_path, dt.collection, dt.title,
+                       dt.node_count, dt.max_depth, dt.tree_json,
+                       dt.tree_file_rel_path, dt.indexed_at
+                FROM document_trees dt
+                JOIN vault_files vf ON vf.id = dt.file_id
+                WHERE vf.lifecycle_status = 'active'
+            """
+            params: list[Any] = []
+            if scoped:
+                placeholders = ",".join("?" for _ in scoped)
+                sql += f" AND dt.collection IN ({placeholders})"
+                params.extend(scoped)
+            sql += " ORDER BY dt.node_count DESC, dt.indexed_at DESC LIMIT ?"
+            params.append(limit)
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [
+                {
+                    "file_id": str(r["file_id"]),
+                    "rel_path": str(r["rel_path"]),
+                    "collection": str(r["collection"]),
+                    "title": str(r["title"]),
+                    "node_count": int(r["node_count"]),
+                    "max_depth": int(r["max_depth"]),
+                    "tree": json.loads(r["tree_json"] or "{}"),
+                    "tree_file_rel_path": str(r["tree_file_rel_path"] or ""),
+                    "indexed_at": str(r["indexed_at"]),
+                }
+                for r in rows
+            ]
+        finally:
+            conn.close()
+
+    async def list_document_trees(
+        self, collections: list[str] | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """List active document navigation trees optionally scoped by collections."""
+        return await asyncio.to_thread(self._list_document_trees_sync, collections, limit)
+
+    def _get_chunks_in_range_sync(
+        self,
+        *,
+        file_id: str,
+        page_start: int | None,
+        page_end: int | None,
+        line_start: int | None,
+        line_end: int | None,
+        limit: int = 12,
+    ) -> list[RetrievedChunk]:
+        conn = self._connect()
+        try:
+            sql = """
+                SELECT c.id, c.file_id, vf.rel_path, vf.title, vf.collection,
+                       c.content, c.page_start, c.page_end, c.section_path,
+                       c.line_start, c.line_end, c.page_image_rel_path
+                FROM chunks c
+                JOIN vault_files vf ON vf.id = c.file_id
+                WHERE c.file_id = ?
+                  AND vf.lifecycle_status = 'active'
+            """
+            params: list[Any] = [file_id]
+            if page_start is not None:
+                pe = page_end if page_end is not None else page_start
+                sql += (
+                    " AND (COALESCE(c.page_end, c.page_start) >= ?"
+                    " AND COALESCE(c.page_start, c.page_end) <= ?)"
+                )
+                params.extend([page_start, pe])
+            elif line_start is not None:
+                le = line_end if line_end is not None else line_start
+                sql += (
+                    " AND (COALESCE(c.line_end, c.line_start) >= ?"
+                    " AND COALESCE(c.line_start, c.line_end) <= ?)"
+                )
+                params.extend([line_start, le])
+            sql += " ORDER BY c.chunk_index ASC LIMIT ?"
+            params.append(limit)
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            return [
+                RetrievedChunk(
+                    chunk_id=int(row["id"]),
+                    file_id=str(row["file_id"]),
+                    rel_path=str(row["rel_path"]),
+                    title=str(row["title"]),
+                    collection=str(row["collection"]),
+                    content=str(row["content"]),
+                    page_start=row["page_start"],
+                    page_end=row["page_end"],
+                    section_path=str(row["section_path"] or ""),
+                    line_start=row["line_start"],
+                    line_end=row["line_end"],
+                    rrf_score=0.0,
+                    page_image_rel_path=str(row["page_image_rel_path"] or ""),
+                )
+                for row in rows
+            ]
+        finally:
+            conn.close()
+
+    async def get_chunks_in_range(
+        self,
+        *,
+        file_id: str,
+        page_start: int | None = None,
+        page_end: int | None = None,
+        line_start: int | None = None,
+        line_end: int | None = None,
+        limit: int = 12,
+    ) -> list[RetrievedChunk]:
+        """Fetch ordered active chunks intersecting a tree node's page or line range."""
+        return await asyncio.to_thread(
+            self._get_chunks_in_range_sync,
+            file_id=file_id,
+            page_start=page_start,
+            page_end=page_end,
+            line_start=line_start,
+            line_end=line_end,
+            limit=limit,
+        )
+
+    def _list_s1_telemetry_sync(
+        self, *, gate: str | None = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            sql = (
+                "SELECT id, session_id, query, gate, model, candidate_count, "
+                "accepted_count, conflicting_count, rejected_count, latency_ms, "
+                "metadata_json, created_at FROM system_one_telemetry"
+            )
+            params: list[Any] = []
+            if gate:
+                sql += " WHERE gate = ?"
+                params.append(gate)
+            sql += " ORDER BY created_at DESC LIMIT ?"
+            params.append(limit)
+            rows = conn.execute(sql, tuple(params)).fetchall()
+            out: list[dict[str, Any]] = []
+            for row in rows:
+                out.append(
+                    {
+                        "id": str(row["id"]),
+                        "session_id": row["session_id"],
+                        "query": str(row["query"]),
+                        "gate": str(row["gate"]),
+                        "model": str(row["model"]),
+                        "candidate_count": int(row["candidate_count"]),
+                        "accepted_count": int(row["accepted_count"]),
+                        "conflicting_count": int(row["conflicting_count"]),
+                        "rejected_count": int(row["rejected_count"]),
+                        "latency_ms": float(row["latency_ms"]),
+                        "metadata": json.loads(row["metadata_json"] or "{}"),
+                        "created_at": str(row["created_at"]),
+                    }
+                )
+            return out
+        finally:
+            conn.close()
+
+    async def list_system_one_telemetry(
+        self, *, gate: str | None = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """List recent System One telemetry entries (newest first)."""
+        return await asyncio.to_thread(self._list_s1_telemetry_sync, gate=gate, limit=limit)
+
+    @staticmethod
+    def _percentile(sorted_vals: list[float], pct: float) -> float:
+        if not sorted_vals:
+            return 0.0
+        idx = min(len(sorted_vals) - 1, max(0, int(round((len(sorted_vals) - 1) * pct))))
+        return round(sorted_vals[idx], 2)
+
+    def _get_telemetry_summary_sync(self, days: int = 30) -> dict[str, Any]:
+        cutoff = (datetime.now(UTC) - timedelta(days=max(1, days))).isoformat()
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT id, session_id, query, gate, model, candidate_count,
+                       accepted_count, conflicting_count, rejected_count, latency_ms,
+                       metadata_json, created_at
+                FROM system_one_telemetry
+                WHERE created_at >= ?
+                ORDER BY created_at DESC
+                """,
+                (cutoff,),
+            ).fetchall()
+
+            by_gate: dict[str, list[sqlite3.Row]] = {}
+            for r in rows:
+                by_gate.setdefault(str(r["gate"]), []).append(r)
+
+            gates_stats: list[dict[str, Any]] = []
+            for gate_name, g_rows in sorted(by_gate.items()):
+                latencies = sorted(float(r["latency_ms"]) for r in g_rows)
+                total_cand = sum(int(r["candidate_count"]) for r in g_rows)
+                total_acc = sum(int(r["accepted_count"]) for r in g_rows)
+                total_conf = sum(int(r["conflicting_count"]) for r in g_rows)
+                total_rej = sum(int(r["rejected_count"]) for r in g_rows)
+                denom = max(1, total_cand)
+                gates_stats.append(
+                    {
+                        "gate": gate_name,
+                        "count": len(g_rows),
+                        "p50_latency_ms": self._percentile(latencies, 0.50),
+                        "p95_latency_ms": self._percentile(latencies, 0.95),
+                        "avg_candidates": round(total_cand / len(g_rows), 2),
+                        "accept_rate": round(total_acc / denom, 4),
+                        "conflict_rate": round(total_conf / denom, 4),
+                        "reject_rate": round(total_rej / denom, 4),
+                    }
+                )
+
+            recent = [
+                {
+                    "id": str(r["id"]),
+                    "gate": str(r["gate"]),
+                    "query": str(r["query"])[:140],
+                    "candidate_count": int(r["candidate_count"]),
+                    "accepted_count": int(r["accepted_count"]),
+                    "conflicting_count": int(r["conflicting_count"]),
+                    "rejected_count": int(r["rejected_count"]),
+                    "latency_ms": round(float(r["latency_ms"]), 2),
+                    "metadata": json.loads(r["metadata_json"] or "{}"),
+                    "created_at": str(r["created_at"]),
+                }
+                for r in rows[:25]
+            ]
+            chot3_recent = [
+                {
+                    "id": str(r["id"]),
+                    "gate": str(r["gate"]),
+                    "query": str(r["query"])[:140],
+                    "accepted_count": int(r["accepted_count"]),
+                    "rejected_count": int(r["rejected_count"]),
+                    "latency_ms": round(float(r["latency_ms"]), 2),
+                    "metadata": json.loads(r["metadata_json"] or "{}"),
+                    "created_at": str(r["created_at"]),
+                }
+                for r in rows
+                if str(r["gate"]) == "chot3_verifier"
+            ][:25]
+            return {
+                "days": days,
+                "total_calls": len(rows),
+                "gates": gates_stats,
+                "recent_rows": recent,
+                "chot3_recent": chot3_recent,
+            }
+        finally:
+            conn.close()
+
+    def _delete_document_tree_sync(self, file_id: str) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM document_trees WHERE file_id = ?", (file_id,))
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def delete_document_tree(self, file_id: str) -> None:
+        """Delete stored navigation tree for a file (e.g. when re-indexed without sections)."""
+        await asyncio.to_thread(self._delete_document_tree_sync, file_id)
+
+    async def get_telemetry_summary(self, days: int = 30) -> dict[str, Any]:
+        """Aggregate System One call volume, latency percentiles, and acceptance rates per gate."""
+        return await asyncio.to_thread(self._get_telemetry_summary_sync, days)

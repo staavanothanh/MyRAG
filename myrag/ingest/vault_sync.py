@@ -11,6 +11,12 @@ from typing import Any, Protocol
 from myrag.ai.embeddings import EmbeddingAdapter
 from myrag.db.store import LocalStore
 from myrag.db.tabular_store import TabularStore
+from myrag.ingest.doc_tree import (
+    build_document_tree,
+    delete_tree_json,
+    extract_pdf_outline,
+    write_tree_json,
+)
 from myrag.ingest.track_a_tabular import TRACK_A_EXTENSIONS, extract_track_a
 from myrag.ingest.track_c import extract_track_c
 from myrag.utils.chunking import ChunkSpec, chunk_blocks
@@ -162,6 +168,7 @@ class VaultSync:
         for old_path in existing_by_path:
             if old_path not in scanned_paths:
                 await self._cleanup_old_tabular_tables(old_path)
+                await asyncio.to_thread(delete_tree_json, self.index_dir, old_path)
                 await self.store.delete_vault_file(old_path)
                 report.deleted += 1
 
@@ -260,7 +267,7 @@ class VaultSync:
                     extracted = await asyncio.to_thread(extract_track_c, sf.file_ext, raw)
 
                 if extracted.status != "indexed":
-                    await self.store.upsert_vault_file_with_chunks(
+                    skipped_fid = await self.store.upsert_vault_file_with_chunks(
                         rel_path=sf.rel_path,
                         collection=sf.collection,
                         title=sf.title,
@@ -274,6 +281,8 @@ class VaultSync:
                         chunks=[],
                         embeddings=[],
                     )
+                    await asyncio.to_thread(delete_tree_json, self.index_dir, sf.rel_path)
+                    await self.store.delete_document_tree(skipped_fid)
                     report.skipped += 1
                     continue
 
@@ -285,7 +294,7 @@ class VaultSync:
                 )
                 embed_inputs = [_format_embed_header(sf.title, c) for c in chunks]
                 embeddings = await self.embedder.embed(embed_inputs) if embed_inputs else []
-                await self.store.upsert_vault_file_with_chunks(
+                file_id = await self.store.upsert_vault_file_with_chunks(
                     rel_path=sf.rel_path,
                     collection=sf.collection,
                     title=sf.title,
@@ -299,6 +308,42 @@ class VaultSync:
                     chunks=chunks,
                     embeddings=embeddings,
                 )
+
+                # Phase 4: Build & persist structural navigation tree ($0 outline/heading parse)
+                pdf_outline = (
+                    await asyncio.to_thread(extract_pdf_outline, raw)
+                    if sf.file_ext == ".pdf"
+                    else None
+                )
+                doc_tree = await asyncio.to_thread(
+                    build_document_tree,
+                    rel_path=sf.rel_path,
+                    title=sf.title,
+                    blocks=extracted.blocks,
+                    pdf_outline=pdf_outline,
+                )
+                if doc_tree is not None:
+                    tree_file_rel = (
+                        await asyncio.to_thread(
+                            write_tree_json, self.index_dir, sf.rel_path, doc_tree
+                        )
+                        if self.index_dir is not None
+                        else ""
+                    )
+                    await self.store.upsert_document_tree(
+                        file_id=file_id,
+                        rel_path=sf.rel_path,
+                        collection=sf.collection,
+                        title=sf.title,
+                        node_count=doc_tree.node_count,
+                        max_depth=doc_tree.max_depth,
+                        tree_dict=doc_tree.to_dict(),
+                        tree_file_rel_path=tree_file_rel,
+                    )
+                else:
+                    await asyncio.to_thread(delete_tree_json, self.index_dir, sf.rel_path)
+                    await self.store.delete_document_tree(file_id)
+
                 if is_update:
                     report.updated += 1
                 else:

@@ -12,7 +12,16 @@ from starlette.responses import Response
 
 from myrag import __version__
 from myrag.api.dependencies import AppContainer, build_default_container
-from myrag.api.routers import chat, conflicts, health, memory, settings, vault
+from myrag.api.routers import chat, conflicts, health, memory, settings, telemetry, vault
+from myrag.api.security import (
+    MIN_STRONG_PASSWORD_LEN,
+    CloudflareAccessVerifier,
+    DefaultCloudflareAccessVerifier,
+    SlidingWindowRateLimiter,
+    extract_auth_token,
+    extract_client_ip,
+    is_cloudflare_tunnel_required,
+)
 from myrag.exceptions import MyRAGError
 
 
@@ -25,7 +34,12 @@ def _parse_cors_origins(raw: str) -> list[str]:
     ]
 
 
-def create_app(container: AppContainer | None = None) -> FastAPI:
+def create_app(
+    container: AppContainer | None = None,
+    *,
+    rate_limiter: SlidingWindowRateLimiter | None = None,
+    cf_verifier: CloudflareAccessVerifier | None = None,
+) -> FastAPI:
     """Create configured MyRAG FastAPI application (supports injected test containers)."""
 
     @asynccontextmanager
@@ -42,29 +56,117 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     )
     active_container = container or build_default_container()
     app_instance.state.container = active_container
+    cfg = active_container.settings
+    app_instance.state.rate_limiter = rate_limiter or SlidingWindowRateLimiter()
+    app_instance.state.cf_verifier = cf_verifier or DefaultCloudflareAccessVerifier(
+        team_domain=cfg.myrag_cf_access_team_domain,
+        audience=cfg.myrag_cf_access_aud,
+        allowed_emails=cfg.cf_allowed_emails_list,
+    )
 
     app_instance.add_middleware(
         CORSMiddleware,
-        allow_origins=_parse_cors_origins(active_container.settings.cors_origins),
+        allow_origins=_parse_cors_origins(cfg.cors_origins),
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
+    def _with_security_headers(response: Response) -> Response:
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        response.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+        )
+        return response
+
     @app_instance.middleware("http")
-    async def optional_password_auth(
+    async def security_gate_middleware(
         request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
-        configured_pw = request.app.state.container.settings.myrag_app_password.strip()
-        if configured_pw and request.url.path != "/api/health" and request.method != "OPTIONS":
-            auth = request.headers.get("authorization", "")
-            token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-            if not token or not secrets.compare_digest(token, configured_pw):
-                return JSONResponse(
-                    status_code=401,
-                    content={"detail": "Unauthorized", "error_code": "authentication_error"},
+        cur_cfg = request.app.state.container.settings
+        is_health_or_preflight = request.url.path == "/api/health" or request.method == "OPTIONS"
+
+        if not is_health_or_preflight:
+            remote_mode, require_cf = is_cloudflare_tunnel_required(cur_cfg)
+            configured_pw = cur_cfg.myrag_app_password.strip()
+            trust_cf_ip = False
+
+            # Verify Zero Trust first in tunnel mode before trusting CF-Connecting-IP
+            if require_cf:
+                if (
+                    remote_mode == "cloudflare_tunnel"
+                    and len(configured_pw) < MIN_STRONG_PASSWORD_LEN
+                ):
+                    return _with_security_headers(
+                        JSONResponse(
+                            status_code=403,
+                            content={
+                                "detail": (
+                                    "Cloudflare Tunnel mode requires a strong MYRAG_APP_PASSWORD "
+                                    f"(>= {MIN_STRONG_PASSWORD_LEN} chars)"
+                                ),
+                                "error_code": "zero_trust_required",
+                            },
+                        )
+                    )
+                verifier: CloudflareAccessVerifier = request.app.state.cf_verifier
+                cf_jwt = request.headers.get("cf-access-jwt-assertion", "")
+                ver_res = await verifier.verify(cf_jwt)
+                if not ver_res.ok:
+                    return _with_security_headers(
+                        JSONResponse(
+                            status_code=403,
+                            content={
+                                "detail": f"Cloudflare Access required: {ver_res.reason}",
+                                "error_code": "zero_trust_required",
+                            },
+                        )
+                    )
+                trust_cf_ip = True
+
+            # Sliding-window RPM rate limit on authenticated CF IP or socket peer IP
+            client_ip = extract_client_ip(request, trust_cf_header=trust_cf_ip)
+            limiter: SlidingWindowRateLimiter = request.app.state.rate_limiter
+            is_chat_stream = request.url.path == "/api/chat/stream"
+            rpm_limit = (
+                cur_cfg.myrag_chat_rate_limit_rpm
+                if is_chat_stream
+                else cur_cfg.myrag_rate_limit_rpm
+            )
+            allowed, retry_after = limiter.check(
+                "chat_stream" if is_chat_stream else "api",
+                client_ip,
+                rpm_limit,
+            )
+            if not allowed:
+                return _with_security_headers(
+                    JSONResponse(
+                        status_code=429,
+                        headers={"Retry-After": str(retry_after)},
+                        content={
+                            "detail": "Rate limit exceeded",
+                            "error_code": "rate_limit_error",
+                        },
+                    )
                 )
-        return await call_next(request)
+
+            if configured_pw:
+                token = extract_auth_token(request)
+                if not token or not secrets.compare_digest(token, configured_pw):
+                    return _with_security_headers(
+                        JSONResponse(
+                            status_code=401,
+                            content={
+                                "detail": "Unauthorized",
+                                "error_code": "authentication_error",
+                            },
+                        )
+                    )
+
+        response = await call_next(request)
+        return _with_security_headers(response)
 
     @app_instance.exception_handler(MyRAGError)
     async def handle_myrag_error(_request: Request, exc: MyRAGError) -> JSONResponse:
@@ -79,6 +181,7 @@ def create_app(container: AppContainer | None = None) -> FastAPI:
     app_instance.include_router(memory.router)
     app_instance.include_router(conflicts.router)
     app_instance.include_router(settings.router)
+    app_instance.include_router(telemetry.router)
     return app_instance
 
 

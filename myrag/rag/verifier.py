@@ -132,7 +132,9 @@ class AnswerVerifier:
         question: str,
         answer: str,
         citations: list[dict[str, Any]],
+        risk_threshold: float | None = None,
     ) -> VerificationReport:
+        active_risk = self.risk_threshold if risk_threshold is None else risk_threshold
         code_res = check_inline_citations(answer, citations)
         tabular_cits = [c for c in citations if c.get("source_type") == "tabular"][:5]
         chunk_cits = [c for c in citations if c.get("source_type") != "tabular"][:5]
@@ -149,44 +151,42 @@ class AnswerVerifier:
             answer=answer,
         )
 
+        if code_res.unmatched_labels:
+            status = "caution"
+            final_risk = max(s1_scores.risk, 0.75)
+            reason = "Phát hiện trích dẫn chưa khớp với bằng chứng đã tìm: " + ", ".join(
+                code_res.unmatched_labels[:3]
+            )
+        elif s1_scores.risk >= active_risk:
+            status = "caution"
+            final_risk = s1_scores.risk
+            reason = "System One cảnh báo một phần khẳng định chưa đủ căn cứ vững chắc."
+        else:
+            status = "verified"
+            final_risk = s1_scores.risk
+            reason = "Đã kiểm tra trích dẫn & xác minh bằng chứng (System One)."
+
         await self.store.log_system_one_telemetry(
             session_id=session_id,
             query=question,
             gate="chot3_verifier",
             model=s1_scores.model,
-            candidate_count=len(evidence_items),
-            accepted_count=1 if s1_scores.risk < self.risk_threshold else 0,
+            candidate_count=1,
+            accepted_count=1 if status == "verified" else 0,
             conflicting_count=0,
-            rejected_count=0 if s1_scores.risk < self.risk_threshold else 1,
+            rejected_count=0 if status == "verified" else 1,
             latency_ms=s1_scores.latency_ms,
-            metadata={"risk": s1_scores.risk, "unmatched_citations": code_res.unmatched_labels},
+            metadata={
+                "status": status,
+                "risk": final_risk,
+                "unmatched_citations": code_res.unmatched_labels,
+            },
         )
 
-        if code_res.unmatched_labels:
-            return VerificationReport(
-                status="caution",
-                risk=max(s1_scores.risk, 0.75),
-                reason=(
-                    "Phát hiện trích dẫn chưa khớp với bằng chứng đã tìm: "
-                    + ", ".join(code_res.unmatched_labels[:3])
-                ),
-                code_check=code_res,
-                s1_scores=s1_scores,
-            )
-
-        if s1_scores.risk >= self.risk_threshold:
-            return VerificationReport(
-                status="caution",
-                risk=s1_scores.risk,
-                reason="System One cảnh báo một phần khẳng định chưa đủ căn cứ vững chắc.",
-                code_check=code_res,
-                s1_scores=s1_scores,
-            )
-
         return VerificationReport(
-            status="verified",
-            risk=s1_scores.risk,
-            reason="Đã kiểm tra trích dẫn & xác minh bằng chứng (System One).",
+            status=status,
+            risk=final_risk,
+            reason=reason,
             code_check=code_res,
             s1_scores=s1_scores,
         )

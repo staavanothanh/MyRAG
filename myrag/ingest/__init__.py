@@ -1,5 +1,13 @@
-"""Ingestion tracks, local vault sync, and 1-way Google Drive mirror."""
+"""Ingestion tracks, local vault sync, document trees, and 1-way Google Drive mirror."""
 
+from myrag.ingest.doc_tree import (
+    DocumentTree,
+    DocumentTreeNode,
+    build_document_tree,
+    delete_tree_json,
+    extract_pdf_outline,
+    write_tree_json,
+)
 from myrag.ingest.gdrive_mirror import (
     GDriveChange,
     GDriveMirrorReport,
@@ -21,6 +29,8 @@ from myrag.ingest.vault_sync import (
 )
 
 __all__ = [
+    "DocumentTree",
+    "DocumentTreeNode",
     "ExtractResult",
     "GDriveChange",
     "GDriveMirrorReport",
@@ -37,6 +47,10 @@ __all__ = [
     "SyncReport",
     "TabularExtractResult",
     "VaultSync",
+    "build_document_tree",
+    "delete_tree_json",
+    "extract_pdf_outline",
     "extract_track_a",
     "extract_track_c",
+    "write_tree_json",
 ]

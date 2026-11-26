@@ -1,0 +1,25 @@
+{
+  "name": "MyRAG — Trợ lý tài liệu cục bộ",
+  "short_name": "MyRAG",
+  "description": "Chatbot RAG cục bộ với System One kiểm chứng bằng chứng và trích dẫn đầy đủ",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#ffffff",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "/icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -1,12 +1,75 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { AlertTriangle, FileText, Maximize2, Minimize2, Table2, X } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
-import type { CitationItem, TabularPreviewResponse } from "@/lib/api";
+import {
+  buildAuthHeaders,
+  type CitationItem,
+  getStoredAuthToken,
+  type TabularPreviewResponse,
+} from "@/lib/api";
 import { cn } from "@/lib/utils";
+
+function AuthenticatedPageImg({ src, alt }: { src: string; alt: string }) {
+  const token = getStoredAuthToken();
+  const [blobState, setBlobState] = useState<{ src: string; url: string | null; err: boolean }>({
+    src: "",
+    url: null,
+    err: false,
+  });
+
+  useEffect(() => {
+    if (!token) return;
+    const ac = new AbortController();
+    let created: string | null = null;
+    fetch(src, { headers: buildAuthHeaders(), signal: ac.signal })
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.blob();
+      })
+      .then((blob) => {
+        created = URL.createObjectURL(blob);
+        setBlobState({ src, url: created, err: false });
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) {
+          setBlobState({ src, url: null, err: true });
+        }
+      });
+    return () => {
+      ac.abort();
+      if (created) URL.revokeObjectURL(created);
+    };
+  }, [src, token]);
+
+  if (!token) {
+    return (
+      // eslint-disable-next-line @next/next/no-img-element
+      <img src={src} alt={alt} className="w-full h-auto object-contain" />
+    );
+  }
+  const activeUrl = blobState.src === src ? blobState.url : null;
+  const hasErr = blobState.src === src && blobState.err;
+  if (hasErr) {
+    return (
+      <div className="p-4 text-center text-[11px] text-destructive">
+        Không thể tải ảnh trang PDF (kiểm tra Bearer Token trong Cài đặt).
+      </div>
+    );
+  }
+  if (!activeUrl) {
+    return (
+      <div className="p-4 text-center text-[11px] text-muted-foreground">Đang tải ảnh trang…</div>
+    );
+  }
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img src={activeUrl} alt={alt} className="w-full h-auto object-contain" />
+  );
+}
 
 interface CitationInspectorProps {
   citation: CitationItem | null;
@@ -32,8 +95,8 @@ export function CitationInspector({
   return (
     <aside
       className={cn(
-        "flex h-full shrink-0 flex-col border-l border-border bg-card transition-all",
-        expandedImage ? "w-full md:w-[540px]" : "w-80 lg:w-96"
+        "fixed inset-0 z-50 flex h-full w-full shrink-0 flex-col border-l border-border bg-card transition-all md:static md:z-auto",
+        expandedImage ? "md:w-[540px]" : "md:w-80 lg:w-96"
       )}
     >
       <div className="flex items-center justify-between px-4 py-3 border-b border-border">
@@ -128,12 +191,7 @@ export function CitationInspector({
                 </Button>
               </div>
               <div className="overflow-hidden rounded-md border border-border bg-background">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={resolvedImageUrl}
-                  alt={`Trang gốc ${citation.label}`}
-                  className="w-full h-auto object-contain"
-                />
+                <AuthenticatedPageImg src={resolvedImageUrl} alt={`Trang gốc ${citation.label}`} />
               </div>
             </div>
           </>

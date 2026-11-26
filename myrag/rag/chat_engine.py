@@ -24,12 +24,14 @@ from myrag.ai.system_one import (
     JudgedPassage,
     SystemOneJudge,
     SystemOneThresholds,
+    resolve_runtime_thresholds,
 )
 from myrag.db.store import LocalStore, RetrievedChunk
 from myrag.exceptions import ExternalServiceError, RateLimitError
 from myrag.rag.conflict_resolver import ConflictResolver
 from myrag.rag.memory_manager import MemoryManager
 from myrag.rag.tabular_query import TabularEvidence, TabularLookupBundle, TabularQueryEngine
+from myrag.rag.tree_navigator import TreeNavigator
 from myrag.rag.verifier import AnswerVerifier
 
 _DEFAULT_SESSION_TITLE = "Cuộc trò chuyện mới"
@@ -190,6 +192,7 @@ class UnifiedChatRAG:
         verifier: AnswerVerifier | None = None,
         memory_manager: MemoryManager | None = None,
         conflict_resolver: ConflictResolver | None = None,
+        tree_navigator: TreeNavigator | None = None,
         initial_top_k: int = 20,
         retry_top_k: int = 50,
     ) -> None:
@@ -201,6 +204,7 @@ class UnifiedChatRAG:
         self.verifier = verifier
         self.memory_manager = memory_manager
         self.conflict_resolver = conflict_resolver
+        self.tree_navigator = tree_navigator
         self.initial_top_k = initial_top_k
         self.retry_top_k = retry_top_k
 
@@ -209,35 +213,37 @@ class UnifiedChatRAG:
     ) -> tuple[SystemOneThresholds | None, bool | None, str]:
         settings = await self.store.get_all_settings()
         th_raw = settings.get("s1_thresholds")
-        thresholds = None
-        if isinstance(th_raw, dict):
-            thresholds = SystemOneThresholds(
-                injection=float(th_raw.get("injection", 0.65)),
-                relevance=float(th_raw.get("relevance", 0.30)),
-                evidence=float(th_raw.get("evidence", 0.30)),
-                contradiction=float(th_raw.get("contradiction", 0.50)),
-            )
+        thresholds = (
+            resolve_runtime_thresholds(th_raw, base=self.judge.thresholds)
+            if isinstance(th_raw, dict)
+            else None
+        )
         reasoning_raw = settings.get("llm_reasoning_enabled")
         reasoning_enabled = bool(reasoning_raw) if isinstance(reasoning_raw, bool) else None
         memory_mode = str(settings.get("memory_mode", "command_only"))
         return thresholds, reasoning_enabled, memory_mode
 
-    async def _retrieve_and_filter_chunks(
+    @staticmethod
+    def _telemetry_score_summary(decision: Chot2Decision, *, retry: bool) -> dict[str, Any]:
+        all_items = [*decision.accepted, *decision.conflicting, *decision.rejected]
+        return {
+            "retry_triggered": retry,
+            "max_rel": round(max((j.relevance for j in all_items), default=0.0), 4),
+            "max_evid": round(max((j.evidence for j in all_items), default=0.0), 4),
+            "max_inj": round(max((j.injection for j in all_items), default=0.0), 4),
+            "max_contra": round(max((j.contradiction for j in all_items), default=0.0), 4),
+        }
+
+    async def _classify_and_log_chunks(
         self,
         *,
         session_id: str,
         clean_query: str,
+        candidates: list[RetrievedChunk],
+        query_vec: list[float],
         collections: list[str] | None,
         thresholds: SystemOneThresholds | None,
     ) -> tuple[Chot2Decision, int, list[float]]:
-        query_vecs = await self.embedder.embed([clean_query])
-        query_vec = query_vecs[0]
-        candidates = await self.store.hybrid_search(
-            clean_query,
-            query_vec,
-            collections=collections,
-            top_k=self.initial_top_k,
-        )
         decision = Chot2Decision(
             accepted=[], conflicting=[], rejected=[], latency_ms=0.0, model=self.judge.adapter.model
         )
@@ -257,6 +263,7 @@ class UnifiedChatRAG:
             conflicting_count=len(decision.conflicting),
             rejected_count=len(decision.rejected),
             latency_ms=decision.latency_ms,
+            metadata=self._telemetry_score_summary(decision, retry=False),
         )
         if not decision.accepted and not decision.conflicting:
             wider = await self.store.hybrid_search(
@@ -281,8 +288,73 @@ class UnifiedChatRAG:
                     conflicting_count=len(decision.conflicting),
                     rejected_count=len(decision.rejected),
                     latency_ms=decision.latency_ms,
+                    metadata=self._telemetry_score_summary(decision, retry=True),
                 )
         return decision, len(candidates), query_vec
+
+    async def _retrieve_and_filter_chunks(
+        self,
+        *,
+        session_id: str,
+        clean_query: str,
+        collections: list[str] | None,
+        thresholds: SystemOneThresholds | None,
+    ) -> tuple[Chot2Decision, int, list[float]]:
+        query_vecs = await self.embedder.embed([clean_query])
+        query_vec = query_vecs[0]
+        candidates = await self.store.hybrid_search(
+            clean_query,
+            query_vec,
+            collections=collections,
+            top_k=self.initial_top_k,
+        )
+        return await self._classify_and_log_chunks(
+            session_id=session_id,
+            clean_query=clean_query,
+            candidates=candidates,
+            query_vec=query_vec,
+            collections=collections,
+            thresholds=thresholds,
+        )
+
+    async def _retrieve_tree_plus_hybrid(
+        self,
+        *,
+        session_id: str,
+        clean_query: str,
+        collections: list[str] | None,
+        thresholds: SystemOneThresholds | None,
+    ) -> tuple[Chot2Decision, int, list[float]]:
+        query_vecs = await self.embedder.embed([clean_query])
+        query_vec = query_vecs[0]
+        assert self.tree_navigator is not None
+        tree_task = self.tree_navigator.navigate(
+            clean_query,
+            session_id=session_id,
+            collections=collections,
+            thresholds=thresholds,
+        )
+        hybrid_task = self.store.hybrid_search(
+            clean_query,
+            query_vec,
+            collections=collections,
+            top_k=self.initial_top_k,
+        )
+        tree_chunks, hybrid_chunks = await asyncio.gather(tree_task, hybrid_task)
+        merged: list[RetrievedChunk] = []
+        seen: set[int] = set()
+        for ch in [*tree_chunks, *hybrid_chunks]:
+            if ch.chunk_id not in seen:
+                seen.add(ch.chunk_id)
+                merged.append(ch)
+        return await self._classify_and_log_chunks(
+            session_id=session_id,
+            clean_query=clean_query,
+            candidates=merged,
+            query_vec=query_vec,
+            collections=collections,
+            thresholds=thresholds,
+        )
 
     async def stream_answer(
         self,
@@ -426,6 +498,11 @@ class UnifiedChatRAG:
             if self.tabular_engine is not None
             else []
         )
+        trees_summary = (
+            await self.store.list_document_trees(collections=collections, limit=8)
+            if self.tree_navigator is not None
+            else []
+        )
 
         # Chốt 1: Input Gate & Router
         yield ChatStreamEvent(
@@ -439,6 +516,7 @@ class UnifiedChatRAG:
             query=clean_query,
             recent_history=recent_hist,
             tabular_summary=tabular_catalog,
+            structured_trees_summary=trees_summary,
             thresholds=thresholds,
         )
         await self.store.log_system_one_telemetry(
@@ -565,6 +643,19 @@ class UnifiedChatRAG:
             tab_bundle, (decision, candidate_count, query_vec) = await asyncio.gather(
                 tab_task, chunk_task
             )
+        elif chot1.route == "structured_doc_tree" and self.tree_navigator is not None:
+            yield ChatStreamEvent(
+                event="status",
+                data={
+                    "message": "Đang duyệt cây mục lục tài liệu dài & tìm kiếm lai (Tree + Hybrid)…"
+                },
+            )
+            decision, candidate_count, query_vec = await self._retrieve_tree_plus_hybrid(
+                session_id=session_id,
+                clean_query=clean_query,
+                collections=collections,
+                thresholds=thresholds,
+            )
         else:
             yield ChatStreamEvent(
                 event="status", data={"message": "Đang tìm kiếm & lọc bằng chứng (System One)…"}
@@ -676,6 +767,7 @@ class UnifiedChatRAG:
                     question=clean_query,
                     answer=full_answer,
                     citations=citations_payload,
+                    risk_threshold=(thresholds.verification_risk_max if thresholds else None),
                 )
                 verification_meta = vrep.to_dict()
                 yield ChatStreamEvent(event="verification", data=verification_meta)

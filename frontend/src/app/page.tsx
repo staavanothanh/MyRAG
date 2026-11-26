@@ -54,6 +54,18 @@ export default function HomePage() {
     queryFn: myragApi.getSettings,
   });
 
+  const { data: securityPosture } = useQuery({
+    queryKey: ["security-posture"],
+    queryFn: myragApi.getSecurityPosture,
+    enabled: settingsOpen,
+  });
+
+  const { data: telemetrySummary } = useQuery({
+    queryKey: ["telemetry-summary"],
+    queryFn: () => myragApi.getTelemetrySummary(30),
+    enabled: settingsOpen,
+  });
+
   const { data: memories = [] } = useQuery({
     queryKey: ["user-memories"],
     queryFn: myragApi.listMemories,
@@ -258,7 +270,7 @@ export default function HomePage() {
   const activeSession = sessions.find((s) => s.id === activeSessionId);
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+    <div className="flex h-dvh w-screen overflow-hidden bg-background text-foreground">
       <div className={mobileSidebarOpen ? "fixed inset-y-0 left-0 z-40 flex md:static" : "hidden md:flex"}>
         <VaultSidebar
           tree={tree}
@@ -377,7 +389,19 @@ export default function HomePage() {
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
         settings={settings}
+        securityPosture={securityPosture}
+        telemetrySummary={telemetrySummary}
         onSave={handleSaveSettings}
+        onApplyCalibration={async (thresholds) => {
+          const res = await myragApi.applyCalibration(thresholds);
+          await queryClient.invalidateQueries({ queryKey: ["app-settings"] });
+          await queryClient.invalidateQueries({ queryKey: ["telemetry-summary"] });
+          toast.success(res.message);
+        }}
+        onTokenSaved={() => {
+          toast.success("Đã lưu Bearer Token vào phiên trình duyệt");
+          queryClient.invalidateQueries();
+        }}
       />
     </div>
   );

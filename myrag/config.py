@@ -71,12 +71,28 @@ class MyRAGSettings(BaseSettings):
     google_drive_credentials_file: str = Field(default="", alias="GOOGLE_DRIVE_CREDENTIALS_FILE")
     google_drive_sync_folder_ids: str = Field(default="", alias="GOOGLE_DRIVE_SYNC_FOLDER_IDS")
 
-    # Security & API server
+    # Security & API server (Pre-Phase 4 Security Gate)
     open_notebook_encryption_key: str = Field(default="", alias="OPEN_NOTEBOOK_ENCRYPTION_KEY")
     myrag_app_password: str = Field(default="", alias="MYRAG_APP_PASSWORD")
     myrag_api_host: str = Field(default="127.0.0.1", alias="MYRAG_API_HOST")
     myrag_api_port: int = Field(default=5055, alias="MYRAG_API_PORT")
     cors_origins: str = Field(default="", alias="CORS_ORIGINS")
+    myrag_remote_access_mode: str = Field(default="local_only", alias="MYRAG_REMOTE_ACCESS_MODE")
+    myrag_cf_access_enabled: bool = Field(default=False, alias="MYRAG_CF_ACCESS_ENABLED")
+    myrag_cf_access_team_domain: str = Field(default="", alias="MYRAG_CF_ACCESS_TEAM_DOMAIN")
+    myrag_cf_access_aud: str = Field(default="", alias="MYRAG_CF_ACCESS_AUD")
+    myrag_cf_access_allowed_emails: str = Field(default="", alias="MYRAG_CF_ACCESS_ALLOWED_EMAILS")
+    myrag_rate_limit_rpm: int = Field(default=120, alias="MYRAG_RATE_LIMIT_RPM")
+    myrag_chat_rate_limit_rpm: int = Field(default=30, alias="MYRAG_CHAT_RATE_LIMIT_RPM")
+
+    @property
+    def cf_allowed_emails_list(self) -> list[str]:
+        """Configured lowercase allowlist of Cloudflare Access user emails."""
+        return [
+            em.strip().lower()
+            for em in self.myrag_cf_access_allowed_emails.split(",")
+            if em.strip()
+        ]
 
     @property
     def gdrive_folder_ids_list(self) -> list[str]:

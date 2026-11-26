@@ -24,6 +24,7 @@ from myrag.rag.chat_engine import UnifiedChatRAG
 from myrag.rag.conflict_resolver import ConflictResolver
 from myrag.rag.memory_manager import MemoryManager
 from myrag.rag.tabular_query import TabularQueryEngine
+from myrag.rag.tree_navigator import TreeNavigator
 from myrag.rag.verifier import AnswerVerifier
 
 
@@ -122,6 +123,7 @@ def build_default_container(settings: MyRAGSettings | None = None) -> AppContain
         vault_sync=vault_sync,
         vault_dir=cfg.myrag_vault_dir,
     )
+    tree_navigator = TreeNavigator(store=store, judge=judge)
     chat_rag = UnifiedChatRAG(
         store=store,
         embedder=embedder,
@@ -131,6 +133,7 @@ def build_default_container(settings: MyRAGSettings | None = None) -> AppContain
         verifier=verifier,
         memory_manager=memory_manager,
         conflict_resolver=conflict_resolver,
+        tree_navigator=tree_navigator,
     )
     return AppContainer(
         settings=cfg,

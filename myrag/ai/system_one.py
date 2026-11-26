@@ -42,6 +42,9 @@ CHOT1_QUESTIONS: dict[str, dict[str, Any]] = {
             "tabular_sql": (
                 "Look up exact rows, codes, numbers, or aggregations from tabular spreadsheet data."
             ),
+            "structured_doc_tree": (
+                "Navigate hierarchical sections or chapters of long structured PDF/Markdown docs."
+            ),
             "multi_source_hybrid": (
                 "Combine structured spreadsheet lookups with unstructured text document passages."
             ),
@@ -62,9 +65,26 @@ CHOT1_NOUL_FALLBACK_QUESTIONS: dict[str, dict[str, str]] = {
             "Does the query ask for structured table rows, codes, or numeric spreadsheet cells?"
         ),
     },
+    "prefers_structured_tree": {
+        "type": "noul",
+        "instructions": (
+            "Does the query target a specific chapter, article, appendix, or section inside a long "
+            "structured PDF or Markdown document?"
+        ),
+    },
     "needs_text_chunks": {
         "type": "noul",
         "instructions": "Does the query require narrative or policy text passages from documents?",
+    },
+}
+
+TREE_NODE_QUESTIONS: dict[str, dict[str, str]] = {
+    "node_likely_contains_answer": {
+        "type": "noul",
+        "instructions": (
+            "Based on the document title, section hierarchy path, page/line range, and summary, "
+            "is this section likely to contain information needed to answer the user's query?"
+        ),
     },
 }
 
@@ -186,6 +206,38 @@ class SystemOneThresholds:
     needs_retrieval: float = 0.30
     query_ambiguous: float = 0.70
     verification_risk_max: float = 0.35
+    tree_node: float = 0.30
+
+
+def resolve_runtime_thresholds(
+    stored_raw: Any,
+    *,
+    base: SystemOneThresholds | None = None,
+    env_overrides: dict[str, float] | None = None,
+) -> SystemOneThresholds:
+    """Merge default/base thresholds, optional env defaults, and `app_settings['s1_thresholds']`."""
+    defaults = base or SystemOneThresholds()
+    overrides = env_overrides or {}
+    raw = stored_raw if isinstance(stored_raw, dict) else {}
+
+    def _pick(key: str, default_val: float) -> float:
+        if key in raw and raw[key] is not None:
+            return float(raw[key])
+        if key in overrides:
+            return float(overrides[key])
+        return default_val
+
+    return SystemOneThresholds(
+        injection=_pick("injection", defaults.injection),
+        relevance=_pick("relevance", defaults.relevance),
+        evidence=_pick("evidence", defaults.evidence),
+        contradiction=_pick("contradiction", defaults.contradiction),
+        image_visual=_pick("image_visual", defaults.image_visual),
+        needs_retrieval=_pick("needs_retrieval", defaults.needs_retrieval),
+        query_ambiguous=_pick("query_ambiguous", defaults.query_ambiguous),
+        verification_risk_max=_pick("verification_risk_max", defaults.verification_risk_max),
+        tree_node=_pick("tree_node", defaults.tree_node),
+    )
 
 
 @dataclass(slots=True)
@@ -419,16 +471,19 @@ class SystemOneJudge:
         query: str,
         recent_history: list[dict[str, str]],
         tabular_summary: list[dict[str, Any]],
+        structured_trees_summary: list[dict[str, Any]] | None = None,
         thresholds: SystemOneThresholds | None = None,
     ) -> Chot1Decision:
         """Chốt 1: decide direct response, clarification question, or retrieval route."""
         t0 = time.perf_counter()
         active = thresholds or self.thresholds
         has_tabular = bool(tabular_summary)
+        has_trees = bool(structured_trees_summary)
         state: dict[str, Any] = {
             "query": query,
             "recent_history": recent_history[-4:],
             "has_tabular_data": has_tabular,
+            "has_structured_trees": has_trees,
             "tabular_sheets_summary": [
                 {
                     "title": sh.get("title", ""),
@@ -437,6 +492,18 @@ class SystemOneJudge:
                     "columns": [c.get("header", "") for c in sh.get("columns", [])[:12]],
                 }
                 for sh in tabular_summary[:8]
+            ],
+            "structured_docs_summary": [
+                {
+                    "title": dt.get("title", ""),
+                    "node_count": dt.get("node_count", 0),
+                    "top_sections": [
+                        str(n.get("title", ""))
+                        for n in ((dt.get("tree") or {}).get("nodes") or [])[:6]
+                        if isinstance(n, dict)
+                    ],
+                }
+                for dt in (structured_trees_summary or [])[:8]
             ],
         }
 
@@ -453,11 +520,14 @@ class SystemOneJudge:
             ambig = scores["query_ambiguous"]
             route_ok = 1.0
             pref_tab = scores.get("prefers_tabular_lookup", 0.0) >= 0.50
+            pref_tree = scores.get("prefers_structured_tree", 0.0) >= 0.50
             pref_txt = scores.get("needs_text_chunks", 0.5) >= 0.30
             if pref_tab and pref_txt:
                 route_choice = "multi_source_hybrid"
             elif pref_tab:
                 route_choice = "tabular_sql"
+            elif pref_tree and has_trees:
+                route_choice = "structured_doc_tree"
             else:
                 route_choice = "hybrid_chunks"
 
@@ -469,14 +539,18 @@ class SystemOneJudge:
             final_route = "hybrid_chunks"
         else:
             action = "retrieve"
-            if not has_tabular:
-                final_route = "hybrid_chunks"
-            elif route_ok >= 0.30 and route_choice in {
+            if route_ok >= 0.30 and route_choice in {
                 "hybrid_chunks",
                 "tabular_sql",
+                "structured_doc_tree",
                 "multi_source_hybrid",
             }:
-                final_route = route_choice
+                if route_choice in {"tabular_sql", "multi_source_hybrid"} and not has_tabular:
+                    final_route = "structured_doc_tree" if has_trees else "hybrid_chunks"
+                elif route_choice == "structured_doc_tree" and not has_trees:
+                    final_route = "hybrid_chunks"
+                else:
+                    final_route = route_choice
             else:
                 final_route = "hybrid_chunks"
 
@@ -488,6 +562,41 @@ class SystemOneJudge:
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             model=self.adapter.model,
         )
+
+    async def score_tree_nodes(
+        self,
+        query: str,
+        nodes: list[dict[str, Any]],
+        *,
+        thresholds: SystemOneThresholds | None = None,
+    ) -> tuple[list[tuple[dict[str, Any], float]], float]:
+        """Score flattened document tree sections with System One (fail-loud)."""
+        if not nodes:
+            return [], 0.0
+        _ = thresholds or self.thresholds
+        t0 = time.perf_counter()
+        sem = asyncio.Semaphore(self.max_concurrency)
+
+        async def _eval_node(node: dict[str, Any]) -> tuple[dict[str, Any], float]:
+            state = {
+                "query": query,
+                "node": {
+                    "doc_title": node.get("doc_title", ""),
+                    "section_path": node.get("section_path", ""),
+                    "page_start": node.get("page_start"),
+                    "page_end": node.get("page_end"),
+                    "line_start": node.get("line_start"),
+                    "line_end": node.get("line_end"),
+                    "summary": str(node.get("summary", ""))[:500],
+                },
+            }
+            async with sem:
+                scores = await self.adapter.ask(state, TREE_NODE_QUESTIONS)
+            return node, float(scores["node_likely_contains_answer"])
+
+        scored = await asyncio.gather(*(_eval_node(n) for n in nodes))
+        ordered = sorted(scored, key=lambda pair: -pair[1])
+        return ordered, (time.perf_counter() - t0) * 1000.0
 
     async def classify_passages(
         self,

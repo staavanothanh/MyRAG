@@ -1,22 +1,35 @@
 """Safe non-secret settings inspection and runtime preference updates."""
 
+from dataclasses import asdict
 from typing import Any
 
 from fastapi import APIRouter, Depends
 
+from myrag.ai.system_one import resolve_runtime_thresholds
 from myrag.api.dependencies import AppContainer, get_container
 from myrag.api.schemas import (
     S1ThresholdsSchema,
+    SecurityPostureResponse,
     SettingsResponse,
     SettingsUpdateRequest,
 )
+from myrag.api.security import build_security_posture
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 
 def _build_settings_response(container: AppContainer, stored: dict[str, Any]) -> SettingsResponse:
     cfg = container.settings
-    th = stored.get("s1_thresholds") or {}
+    resolved = resolve_runtime_thresholds(
+        stored.get("s1_thresholds"),
+        base=container.judge.thresholds,
+        env_overrides={
+            "injection": cfg.myrag_s1_injection_threshold,
+            "relevance": cfg.myrag_s1_relevance_threshold,
+            "evidence": cfg.myrag_s1_evidence_threshold,
+            "contradiction": cfg.myrag_s1_contradiction_threshold,
+        },
+    )
     return SettingsResponse(
         llm_model=cfg.myrag_llm_model,
         llm_optional_free_model=cfg.myrag_llm_optional_free_model,
@@ -43,12 +56,7 @@ def _build_settings_response(container: AppContainer, stored: dict[str, Any]) ->
             cfg.google_drive_credentials_file.strip() and cfg.gdrive_folder_ids_list
         ),
         gdrive_folder_ids=cfg.gdrive_folder_ids_list,
-        s1_thresholds=S1ThresholdsSchema(
-            injection=float(th.get("injection", cfg.myrag_s1_injection_threshold)),
-            relevance=float(th.get("relevance", cfg.myrag_s1_relevance_threshold)),
-            evidence=float(th.get("evidence", cfg.myrag_s1_evidence_threshold)),
-            contradiction=float(th.get("contradiction", cfg.myrag_s1_contradiction_threshold)),
-        ),
+        s1_thresholds=S1ThresholdsSchema(**asdict(resolved)),
     )
 
 
@@ -85,3 +93,11 @@ async def update_app_settings(
         else await container.store.get_all_settings()
     )
     return _build_settings_response(container, stored)
+
+
+@router.get("/security", response_model=SecurityPostureResponse)
+async def get_security_posture(
+    container: AppContainer = Depends(get_container),
+) -> SecurityPostureResponse:
+    """Return non-secret remote access & Zero Trust security posture audit."""
+    return SecurityPostureResponse(**build_security_posture(container.settings))

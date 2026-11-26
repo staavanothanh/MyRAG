@@ -196,6 +196,18 @@ export interface ChatMessage {
   created_at: string;
 }
 
+export interface S1Thresholds {
+  injection: number;
+  relevance: number;
+  evidence: number;
+  contradiction: number;
+  image_visual: number;
+  needs_retrieval: number;
+  query_ambiguous: number;
+  verification_risk_max: number;
+  tree_node: number;
+}
+
 export interface SettingsResponse {
   llm_model: string;
   llm_optional_free_model: string;
@@ -218,12 +230,7 @@ export interface SettingsResponse {
   openrouter_data_collection: string;
   gdrive_configured: boolean;
   gdrive_folder_ids: string[];
-  s1_thresholds: {
-    injection: number;
-    relevance: number;
-    evidence: number;
-    contradiction: number;
-  };
+  s1_thresholds: S1Thresholds;
 }
 
 export interface SettingsUpdatePayload {
@@ -231,6 +238,106 @@ export interface SettingsUpdatePayload {
   docs_update_mode?: "command_only" | "auto_detect";
   daily_budget_usd?: number;
   llm_reasoning_enabled?: boolean;
+  s1_thresholds?: S1Thresholds;
+}
+
+export interface SecurityPostureResponse {
+  remote_access_mode: string;
+  app_password_configured: boolean;
+  app_password_strong: boolean;
+  cf_access_enabled: boolean;
+  cf_access_configured: boolean;
+  cf_allowed_emails_count: number;
+  rate_limit_rpm: number;
+  chat_rate_limit_rpm: number;
+  warnings: string[];
+}
+
+export interface TelemetryGateStats {
+  gate: string;
+  count: number;
+  p50_latency_ms: number;
+  p95_latency_ms: number;
+  avg_candidates: number;
+  accept_rate: number;
+  conflict_rate: number;
+  reject_rate: number;
+}
+
+export interface TelemetrySummaryResponse {
+  days: number;
+  total_calls: number;
+  gates: TelemetryGateStats[];
+  recent_rows: Record<string, unknown>[];
+  active_thresholds: S1Thresholds;
+  recommended_thresholds: S1Thresholds;
+  diagnostics: string[];
+}
+
+export interface CalibrationApplyResponse {
+  applied_thresholds: S1Thresholds;
+  message: string;
+}
+
+export interface DocumentTreeNodeItem {
+  node_id: string;
+  title: string;
+  level: number;
+  page_start: number | null;
+  page_end: number | null;
+  line_start: number | null;
+  line_end: number | null;
+  summary: string;
+  children: DocumentTreeNodeItem[];
+}
+
+export interface DocumentTreeResponse {
+  file_id: string;
+  rel_path: string;
+  collection: string;
+  title: string;
+  node_count: number;
+  max_depth: number;
+  tree: {
+    source?: string;
+    nodes?: DocumentTreeNodeItem[];
+  };
+  tree_file_rel_path: string;
+  indexed_at: string;
+  lifecycle_status: string;
+}
+
+const AUTH_TOKEN_KEY = "myrag_auth_token";
+
+export function getStoredAuthToken(): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.sessionStorage.getItem(AUTH_TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredAuthToken(token: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    const clean = token.trim();
+    if (clean) {
+      window.sessionStorage.setItem(AUTH_TOKEN_KEY, clean);
+    } else {
+      window.sessionStorage.removeItem(AUTH_TOKEN_KEY);
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function buildAuthHeaders(extra?: HeadersInit): HeadersInit {
+  const token = getStoredAuthToken();
+  return {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(extra ?? {}),
+  };
 }
 
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -238,7 +345,7 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: {
       "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
+      ...buildAuthHeaders(init?.headers),
     },
   });
   if (!res.ok) {
@@ -309,6 +416,16 @@ export const myragApi = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  getSecurityPosture: () => apiFetch<SecurityPostureResponse>("/api/settings/security"),
+  getTelemetrySummary: (days = 30) =>
+    apiFetch<TelemetrySummaryResponse>(`/api/telemetry/summary?days=${days}`),
+  applyCalibration: (thresholds: S1Thresholds) =>
+    apiFetch<CalibrationApplyResponse>("/api/telemetry/apply-calibration", {
+      method: "POST",
+      body: JSON.stringify(thresholds),
+    }),
+  getDocumentTree: (fileId: string) =>
+    apiFetch<DocumentTreeResponse>(`/api/vault/trees/${encodeURIComponent(fileId)}`),
 };
 
 export interface StreamHandlers {
@@ -329,7 +446,11 @@ export async function streamChat(
 ): Promise<void> {
   const res = await fetch("/api/chat/stream", {
     method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+      ...buildAuthHeaders(),
+    },
     body: JSON.stringify(payload),
     signal,
   });

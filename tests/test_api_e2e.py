@@ -19,6 +19,7 @@ from myrag.rag.chat_engine import UnifiedChatRAG
 from myrag.rag.conflict_resolver import ConflictResolver
 from myrag.rag.memory_manager import MemoryManager
 from myrag.rag.tabular_query import TabularQueryEngine
+from myrag.rag.tree_navigator import TreeNavigator
 from myrag.rag.verifier import AnswerVerifier
 from tests.fakes import FakeEmbeddingAdapter, FakeLLMAdapter, FakeSystemOneAdapter
 
@@ -105,6 +106,7 @@ def _build_test_container(tmp_path: Path) -> AppContainer:
         verifier=verifier,
         memory_manager=memory_manager,
         conflict_resolver=conflict_resolver,
+        tree_navigator=TreeNavigator(store=store, judge=judge),
     )
     return AppContainer(
         settings=cfg,
@@ -242,3 +244,11 @@ def test_full_api_vertical_slice(tmp_path: Path) -> None:
         assert client.get("/api/conflicts").status_code == 200
         assert client.get("/api/conflicts/pending-diff").json()["total_changes"] == 0
         assert client.get("/api/vault/gdrive/status").json()["configured"] is False
+
+        # 6. Phase 4 endpoints: security posture & telemetry calibration summary
+        sec_res = client.get("/api/settings/security")
+        assert sec_res.status_code == 200
+        assert sec_res.json()["remote_access_mode"] == "local_only"
+        tel_res = client.get("/api/telemetry/summary")
+        assert tel_res.status_code == 200
+        assert tel_res.json()["total_calls"] >= 1

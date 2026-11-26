@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from myrag.api.dependencies import AppContainer, get_container
 from myrag.api.schemas import (
     ChunkDetailResponse,
+    DocumentTreeResponse,
     GDriveStatusResponse,
     GDriveSyncResponse,
     SyncResponse,
@@ -164,3 +165,15 @@ async def get_tabular_preview(
         columns=win.columns,
         rows=win.rows,
     )
+
+
+@router.get("/trees/{file_id}", response_model=DocumentTreeResponse)
+async def get_document_tree(
+    file_id: str,
+    container: AppContainer = Depends(get_container),
+) -> DocumentTreeResponse:
+    """Return the structured section/page navigation tree built for a Vault file."""
+    tree = await container.store.get_document_tree(file_id)
+    if tree is None:
+        raise NotFoundError(f"Document navigation tree not found for file {file_id}")
+    return DocumentTreeResponse(**tree)
