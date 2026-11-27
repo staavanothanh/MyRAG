@@ -12,6 +12,7 @@ import { VaultSidebar } from "@/components/VaultSidebar";
 import {
   type CitationItem,
   type ConflictEventPayload,
+  formatFriendlyError,
   type MemoryEventPayload,
   myragApi,
   type SettingsUpdatePayload,
@@ -149,7 +150,10 @@ export default function HomePage() {
           `Đồng bộ xong (+${rep.added} mới, ~${rep.updated} cập nhật, -${rep.deleted} xóa)`
         );
         if (rep.errors.length > 0) {
-          const preview = rep.errors.slice(0, 2).join(" • ");
+          const preview = rep.errors
+            .slice(0, 2)
+            .map((e) => formatFriendlyError(e))
+            .join(" • ");
           const suffix =
             rep.errors.length > 2 ? ` (+${rep.errors.length - 2} lỗi khác)` : "";
           toast.warning(`Có ${rep.errors.length} lỗi khi đọc tài liệu`, {
@@ -281,7 +285,7 @@ export default function HomePage() {
               queryClient.invalidateQueries({ queryKey: ["pending-diff"] });
             },
             onError: (detail) => {
-              toast.error(detail);
+              toast.error(formatFriendlyError(detail), { duration: 8000 });
             },
           }
         );

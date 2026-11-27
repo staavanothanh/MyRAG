@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 
 from fastapi import APIRouter, Depends, status
 from fastapi.responses import StreamingResponse
+from loguru import logger
 
 from myrag.api.dependencies import AppContainer, get_container
 from myrag.api.schemas import (
@@ -13,7 +14,7 @@ from myrag.api.schemas import (
     SessionCreate,
     SessionResponse,
 )
-from myrag.exceptions import MyRAGError
+from myrag.exceptions import MyRAGError, format_user_error
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -77,14 +78,25 @@ async def stream_chat(
             ):
                 yield _format_sse(evt.event, evt.data)
         except MyRAGError as exc:
+            logger.opt(exception=exc).error(
+                "Chat stream failed [{}] (session={}): {}",
+                exc.error_code,
+                payload.session_id,
+                exc,
+            )
             yield _format_sse(
                 "error",
-                {"detail": str(exc), "error_code": exc.error_code},
+                {"detail": format_user_error(exc), "error_code": exc.error_code},
             )
         except Exception as exc:
+            logger.opt(exception=exc).error(
+                "Unexpected chat stream error (session={}): {}",
+                payload.session_id,
+                exc,
+            )
             yield _format_sse(
                 "error",
-                {"detail": f"Unexpected chat stream error: {exc}", "error_code": "internal_error"},
+                {"detail": format_user_error(exc), "error_code": "internal_error"},
             )
 
     return StreamingResponse(

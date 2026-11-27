@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from typing import Any, Protocol
 
 import httpx
+from loguru import logger
 
 from myrag.exceptions import ConfigurationError, ExternalServiceError, RateLimitError
 from myrag.utils.text_utils import clean_thinking_content, extract_text_content
@@ -172,11 +173,19 @@ class OpenAICompatLLMAdapter:
                     json=payload,
                 )
             except httpx.HTTPError as exc:
+                logger.error("LLM completion request failed (model={}): {}", self.model, exc)
                 raise ExternalServiceError(f"LLM completion failed: {exc}") from exc
 
         if resp.status_code == 429:
+            logger.error("LLM HTTP 429 rate limit (model={}): {}", self.model, resp.text[:500])
             raise RateLimitError("LLM rate limit exceeded (HTTP 429)")
         if resp.status_code >= 400:
+            logger.error(
+                "LLM completion HTTP {} (model={}): {}",
+                resp.status_code,
+                self.model,
+                resp.text[:1000],
+            )
             raise ExternalServiceError(f"LLM HTTP {resp.status_code}: {resp.text[:250]}")
 
         try:
@@ -210,11 +219,24 @@ class OpenAICompatLLMAdapter:
                     json=payload,
                 ) as resp:
                     if resp.status_code == 429:
+                        body = await resp.aread()
+                        logger.error(
+                            "LLM stream HTTP 429 rate limit (model={}): {}",
+                            self.model,
+                            body.decode("utf-8", "ignore")[:500],
+                        )
                         raise RateLimitError("LLM rate limit exceeded (HTTP 429)")
                     if resp.status_code >= 400:
                         body = await resp.aread()
+                        body_text = body.decode("utf-8", "ignore")
+                        logger.error(
+                            "LLM stream HTTP {} (model={}): {}",
+                            resp.status_code,
+                            self.model,
+                            body_text[:1000],
+                        )
                         raise ExternalServiceError(
-                            f"LLM HTTP {resp.status_code}: {body.decode('utf-8', 'ignore')[:250]}"
+                            f"LLM HTTP {resp.status_code}: {body_text[:250]}"
                         )
 
                     async for line in resp.aiter_lines():
@@ -233,6 +255,7 @@ class OpenAICompatLLMAdapter:
                         if cleaned:
                             yield cleaned
             except httpx.HTTPError as exc:
+                logger.error("LLM stream request failed (model={}): {}", self.model, exc)
                 raise ExternalServiceError(f"LLM stream failed: {exc}") from exc
 
         tail = stripper.flush()
@@ -273,11 +296,21 @@ class OpenAICompatLLMAdapter:
                     json=payload,
                 )
             except httpx.HTTPError as exc:
+                logger.error("LLM Vision request failed (model={}): {}", self.model, exc)
                 raise ExternalServiceError(f"Vision completion failed: {exc}") from exc
 
         if resp.status_code == 429:
+            logger.error(
+                "LLM Vision HTTP 429 rate limit (model={}): {}", self.model, resp.text[:500]
+            )
             raise RateLimitError("LLM Vision rate limit exceeded (HTTP 429)")
         if resp.status_code >= 400:
+            logger.error(
+                "LLM Vision HTTP {} (model={}): {}",
+                resp.status_code,
+                self.model,
+                resp.text[:1000],
+            )
             raise ExternalServiceError(f"LLM Vision HTTP {resp.status_code}: {resp.text[:250]}")
 
         try:

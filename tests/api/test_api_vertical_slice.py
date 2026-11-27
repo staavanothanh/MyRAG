@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pymupdf
 from fastapi.testclient import TestClient
+from loguru import logger
 
 from myrag.ai.system_one import SystemOneJudge
 from myrag.api.dependencies import AppContainer
@@ -12,6 +13,7 @@ from myrag.api.main import create_app
 from myrag.config import MyRAGSettings
 from myrag.db.store import LocalStore
 from myrag.db.tabular_store import TabularStore
+from myrag.exceptions import ExternalServiceError, NotFoundError, RateLimitError, format_user_error
 from myrag.ingest.gdrive_mirror import GDriveChange, GDriveRemoteFile, GoogleDriveMirror
 from myrag.ingest.track_b_pdf import LayoutVisionPDFTrack
 from myrag.ingest.vault_sync import LocalFolderConnector, VaultSync
@@ -252,3 +254,66 @@ def test_full_api_vertical_slice(tmp_path: Path) -> None:
         tel_res = client.get("/api/telemetry/summary")
         assert tel_res.status_code == 200
         assert tel_res.json()["total_calls"] >= 1
+
+
+def test_chat_stream_and_api_errors_log_to_terminal_and_return_friendly_messages(
+    tmp_path: Path,
+) -> None:
+    container = _build_test_container(tmp_path)
+
+    class _FailingSystemOne:
+        model = "failing/clef-flash"
+
+        def __init__(self, err: Exception) -> None:
+            self._err = err
+
+        async def ask(self, state, questions):
+            raise self._err
+
+    failing_err = ExternalServiceError(
+        'System One HTTP 400: {"error":{"message":"Invalid input: expected record at criteria"}}'
+    )
+    broken_judge = SystemOneJudge(_FailingSystemOne(failing_err))  # type: ignore[arg-type]
+    container.judge = broken_judge
+    container.chat_rag.judge = broken_judge
+
+    app = create_app(container)
+    captured_err: list[str] = []
+    sink_id = logger.add(lambda msg: captured_err.append(str(msg)), level="ERROR")
+    try:
+        with TestClient(app) as client:
+            sess = client.post("/api/chat/sessions", json={"title": "Err test"}).json()
+            resp = client.post(
+                "/api/chat/stream",
+                json={"session_id": sess["id"], "query": "Thông tư 33/2026 ban hành khi nào?"},
+            )
+            assert resp.status_code == 200
+            events = _parse_sse(resp.text)
+            err_evt = next(d for n, d in events if n == "error")
+            assert err_evt["error_code"] == "external_service_error"
+            assert '{"error"' not in err_evt["detail"]
+            assert "expected record" not in err_evt["detail"]
+            assert "System One" in err_evt["detail"]
+            assert any(
+                sess["id"] in log_line and "expected record" in log_line
+                for log_line in captured_err
+            )
+
+            rate_judge = SystemOneJudge(
+                _FailingSystemOne(RateLimitError("System One rate limit exceeded (HTTP 429)"))
+            )  # type: ignore[arg-type]
+            container.chat_rag.judge = rate_judge
+            resp_429 = client.post(
+                "/api/chat/stream",
+                json={"session_id": sess["id"], "query": "Test rate limit"},
+            )
+            assert resp_429.status_code == 200
+            err_429 = next(d for n, d in _parse_sse(resp_429.text) if n == "error")
+            assert err_429["error_code"] == "rate_limit_error"
+            assert "429" in err_429["detail"]
+            assert '{"error"' not in err_429["detail"]
+            assert any("HTTP 429" in log_line for log_line in captured_err)
+    finally:
+        logger.remove(sink_id)
+
+    assert format_user_error(NotFoundError("Session xyz not found")) == "Session xyz not found"

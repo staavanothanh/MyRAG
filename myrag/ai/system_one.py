@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 import httpx
+from loguru import logger
 
 from myrag.db.store import RetrievedChunk
 from myrag.exceptions import ConfigurationError, ExternalServiceError, RateLimitError
@@ -36,7 +37,7 @@ CHOT1_QUESTIONS: dict[str, dict[str, Any]] = {
     "retrieval_route": {
         "type": "choice",
         "instructions": "Which retrieval strategy best matches the query given available data?",
-        "options": {
+        "criteria": {
             "hybrid_chunks": "Search prose, legal, or PDF/Markdown/DOCX document passages.",
             "tabular_sql": (
                 "Look up exact rows, codes, numbers, or aggregations from tabular spreadsheet data."
@@ -383,11 +384,21 @@ class OpenRouterClefAdapter:
                     json=payload,
                 )
             except httpx.HTTPError as exc:
+                logger.error("System One request failed (model={}): {}", self.model, exc)
                 raise ExternalServiceError(f"System One request failed: {exc}") from exc
 
         if resp.status_code == 429:
+            logger.error(
+                "System One HTTP 429 rate limit (model={}): {}", self.model, resp.text[:500]
+            )
             raise RateLimitError("System One rate limit exceeded (HTTP 429)")
         if resp.status_code >= 400:
+            logger.error(
+                "System One HTTP {} (model={}): {}",
+                resp.status_code,
+                self.model,
+                resp.text[:1000],
+            )
             raise ExternalServiceError(f"System One HTTP {resp.status_code}: {resp.text[:250]}")
 
         try:

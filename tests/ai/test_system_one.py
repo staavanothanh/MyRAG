@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from myrag.ai.system_one import SystemOneJudge, SystemOneThresholds
+from myrag.ai.system_one import CHOT1_QUESTIONS, SystemOneJudge, SystemOneThresholds
 from myrag.db.store import RetrievedChunk
 from myrag.exceptions import ExternalServiceError, RateLimitError
 from tests.fakes import FakeSystemOneAdapter
@@ -173,3 +173,53 @@ async def test_screen_image_sends_compact_layout_state_without_base64_and_fails_
             title="Market Guide.pdf",
             image_metrics=[{"width_px": 1200, "height_px": 800, "coverage_ratio": 0.42}],
         )
+
+
+@pytest.mark.asyncio
+async def test_chot1_choice_question_uses_criteria_schema_with_ask_raw() -> None:
+    class StrictChoiceS1Adapter:
+        model = "strict/clef-flash"
+
+        async def ask(self, state, questions):
+            raise AssertionError("Expected judge_input_gate to prefer ask_raw")
+
+        async def ask_raw(self, state, questions):
+            assert questions is CHOT1_QUESTIONS or set(questions) == set(CHOT1_QUESTIONS)
+            for qid, q in questions.items():
+                assert "type" in q
+                assert "instructions" in q
+                if q["type"] == "choice":
+                    assert "options" not in q, f"{qid} must use 'criteria', not 'options'"
+                    assert isinstance(q.get("criteria"), dict) and len(q["criteria"]) >= 2
+            return {
+                "needs_retrieval": {"type": "noul", "noul": 0.94},
+                "query_ambiguous": {"type": "noul", "noul": 0.04},
+                "retrieval_route": {
+                    "type": "choice",
+                    "choice": "tabular_sql",
+                    "probabilities": {
+                        "hybrid_chunks": 0.05,
+                        "tabular_sql": 0.90,
+                        "structured_doc_tree": 0.03,
+                        "multi_source_hybrid": 0.02,
+                    },
+                    "confidence": 0.91,
+                },
+                "route_applicable": {"type": "noul", "noul": 0.92},
+            }
+
+    judge = SystemOneJudge(StrictChoiceS1Adapter())  # type: ignore[arg-type]
+    decision = await judge.judge_input_gate(
+        query="Tra thuế suất mã HS 5208.22.00",
+        recent_history=[],
+        tabular_summary=[
+            {
+                "title": "BIEU THUE.xlsx",
+                "sheet_name": "BT2026",
+                "banner": "",
+                "columns": [{"header": "Mã hàng"}],
+            }
+        ],
+    )
+    assert decision.action == "retrieve"
+    assert decision.route == "tabular_sql"

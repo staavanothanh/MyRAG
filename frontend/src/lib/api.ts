@@ -323,6 +323,25 @@ export interface DocumentTreeResponse {
 
 const AUTH_TOKEN_KEY = "myrag_auth_token";
 
+export function formatFriendlyError(
+  raw: string | undefined | null,
+  fallback = "Đã xảy ra lỗi khi xử lý yêu cầu."
+): string {
+  const text = (raw ?? "").trim();
+  if (!text) return fallback;
+  if (text.includes('{"error"') || text.includes('\\"code\\"') || text.includes('"error_code"')) {
+    const httpMatch = text.match(/^(.+?HTTP\s+\d{3})\s*[:\-–]?/i);
+    if (httpMatch?.[1]) {
+      return `${httpMatch[1].trim()} — Xem chi tiết kỹ thuật trên terminal backend.`;
+    }
+    const stripped = text.replace(/\s*[:\-–]?\s*[\{\[].*$/, "").trim();
+    return stripped
+      ? `${stripped} — Xem chi tiết kỹ thuật trên terminal backend.`
+      : fallback;
+  }
+  return text;
+}
+
 export function getStoredAuthToken(): string {
   if (typeof window === "undefined") return "";
   try {

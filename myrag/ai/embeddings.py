@@ -3,6 +3,7 @@
 from typing import Any, Protocol
 
 import httpx
+from loguru import logger
 
 from myrag.exceptions import ConfigurationError, ExternalServiceError, RateLimitError
 
@@ -15,10 +16,18 @@ class EmbeddingAdapter(Protocol):
         ...
 
 
-def _raise_for_status(resp: httpx.Response, service_label: str) -> None:
+def _raise_for_status(resp: httpx.Response, service_label: str, model: str) -> None:
     if resp.status_code == 429:
+        logger.error("{} HTTP 429 rate limit (model={}): {}", service_label, model, resp.text[:500])
         raise RateLimitError(f"{service_label} rate limit exceeded (HTTP 429)")
     if resp.status_code >= 400:
+        logger.error(
+            "{} HTTP {} (model={}): {}",
+            service_label,
+            resp.status_code,
+            model,
+            resp.text[:1000],
+        )
         raise ExternalServiceError(f"{service_label} HTTP {resp.status_code}: {resp.text[:250]}")
 
 
@@ -62,8 +71,9 @@ class OpenAICompatEmbeddingAdapter:
                         json=payload,
                     )
                 except httpx.HTTPError as exc:
+                    logger.error("Embedding request failed (model={}): {}", self.model, exc)
                     raise ExternalServiceError(f"Embedding request failed: {exc}") from exc
-                _raise_for_status(resp, "Embedding API")
+                _raise_for_status(resp, "Embedding API", self.model)
                 try:
                     body = resp.json()
                     items = sorted(body["data"], key=lambda item: int(item["index"]))

@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from loguru import logger
 from starlette.middleware.base import RequestResponseEndpoint
 from starlette.responses import Response
 
@@ -22,7 +23,7 @@ from myrag.api.security import (
     extract_client_ip,
     is_cloudflare_tunnel_required,
 )
-from myrag.exceptions import MyRAGError
+from myrag.exceptions import MyRAGError, format_user_error
 
 
 def _parse_cors_origins(raw: str) -> list[str]:
@@ -174,10 +175,32 @@ def create_app(
         return _with_security_headers(response)
 
     @app_instance.exception_handler(MyRAGError)
-    async def handle_myrag_error(_request: Request, exc: MyRAGError) -> JSONResponse:
+    async def handle_myrag_error(request: Request, exc: MyRAGError) -> JSONResponse:
+        if exc.status_code >= 500 or exc.error_code in {
+            "external_service_error",
+            "rate_limit_error",
+            "configuration_error",
+        }:
+            logger.opt(exception=exc).error(
+                "API error [{} / HTTP {}] on {} {}: {}",
+                exc.error_code,
+                exc.status_code,
+                request.method,
+                request.url.path,
+                exc,
+            )
+        else:
+            logger.warning(
+                "API client error [{} / HTTP {}] on {} {}: {}",
+                exc.error_code,
+                exc.status_code,
+                request.method,
+                request.url.path,
+                exc,
+            )
         return JSONResponse(
             status_code=exc.status_code,
-            content={"detail": str(exc), "error_code": exc.error_code},
+            content={"detail": format_user_error(exc), "error_code": exc.error_code},
         )
 
     app_instance.include_router(health.router)
