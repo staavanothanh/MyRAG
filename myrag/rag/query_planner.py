@@ -17,7 +17,7 @@ from loguru import logger
 
 from myrag.ai.llm import LLMAdapter
 
-_VALID_INTENTS = frozenset({"lookup", "enumerate", "compare", "summarize"})
+_VALID_INTENTS = frozenset({"lookup", "count", "enumerate", "compare", "summarize"})
 _MAX_SEARCHES = 4
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
@@ -48,7 +48,7 @@ _ENTRY_SYSTEM_PROMPT = (
     "{\n"
     '  "standalone_query": "<self-contained question resolving pronouns or references>",\n'
     '  "reasoning": "<1-2 concise sentences explaining the intent and search plan>",\n'
-    '  "intent": "lookup" | "enumerate" | "compare" | "summarize",\n'
+    '  "intent": "lookup" | "count" | "enumerate" | "compare" | "summarize",\n'
     '  "target_files": ["<exact title from ACTIVE_FILES if clearly scoped, else empty list>"],\n'
     '  "searches": [\n'
     '    {"term": "<sharp search query 1>", "instructions": "<what to extract>"}\n'
@@ -57,9 +57,13 @@ _ENTRY_SYSTEM_PROMPT = (
     "RULES:\n"
     "1. Preserve exact identifiers, numbers, codes, and document numbers verbatim in both "
     "`standalone_query` and `searches`.\n"
-    "2. Use `intent: \"enumerate\"` when the user asks to list all items, chapters, groups, "
-    "or overview contents of a document/appendix; use `\"compare\"` for differences/conflicts; "
-    "`\"summarize\"` for broad summaries; otherwise `\"lookup\"`.\n"
+    '2. Intent selection:\n'
+    '   - Use `"count"` when the user asks for a total count or how many items, entries, '
+    "articles, sections, rows, or categories exist.\n"
+    '   - Use `"enumerate"` when the user asks to list all items, chapters, groups, or full '
+    "overview contents of a document/appendix.\n"
+    '   - Use `"compare"` for differences/conflicts; `"summarize"` for broad summaries; '
+    'otherwise `"lookup"`.\n'
     "3. Only put filenames into `target_files` that appear verbatim in ACTIVE_FILES when the "
     "user's question or conversation clearly targets specific document(s); leave `[]` when unsure "
     "or when multiple files across the vault could apply.\n"

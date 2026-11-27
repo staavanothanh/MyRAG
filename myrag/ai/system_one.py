@@ -126,6 +126,10 @@ CHOT2_QUESTIONS: dict[str, dict[str, str]] = {
     },
 }
 
+INJECTION_ONLY_QUESTIONS: dict[str, dict[str, str]] = {
+    "contains_prompt_injection": CHOT2_QUESTIONS["contains_prompt_injection"],
+}
+
 CHOT3_QUESTIONS: dict[str, dict[str, str]] = {
     "answerable": {
         "type": "noul",
@@ -735,6 +739,78 @@ class SystemOneJudge:
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             model=self.adapter.model,
         )
+
+    async def scan_injections_batched(
+        self,
+        chunks: list[RetrievedChunk],
+        *,
+        batch_chars: int = 12_000,
+        thresholds: SystemOneThresholds | None = None,
+    ) -> tuple[list[RetrievedChunk], list[RetrievedChunk], float]:
+        """Screen full-document chunks for prompt injection in contiguous character batches."""
+        if not chunks:
+            return [], [], 0.0
+
+        t0 = time.perf_counter()
+        active = thresholds or self.thresholds
+        sem = asyncio.Semaphore(self.max_concurrency)
+
+        batches: list[list[RetrievedChunk]] = []
+        current: list[RetrievedChunk] = []
+        cur_chars = 0
+        for ch in chunks:
+            ch_len = len(ch.content)
+            if current and cur_chars + ch_len > batch_chars:
+                batches.append(current)
+                current = [ch]
+                cur_chars = ch_len
+            else:
+                current.append(ch)
+                cur_chars += ch_len
+        if current:
+            batches.append(current)
+
+        async def _scan_single(ch: RetrievedChunk) -> bool:
+            state = {
+                "query": "security_scan",
+                "passage": {
+                    "title": ch.title,
+                    "page": ch.page_start,
+                    "text": ch.content[:batch_chars],
+                },
+            }
+            async with sem:
+                scores = await self.adapter.ask(state, INJECTION_ONLY_QUESTIONS)
+            return scores["contains_prompt_injection"] >= active.injection
+
+        async def _scan_batch(
+            batch: list[RetrievedChunk],
+        ) -> tuple[list[RetrievedChunk], list[RetrievedChunk]]:
+            combined = "\n\n".join(ch.content for ch in batch)[:batch_chars]
+            state = {
+                "query": "security_scan",
+                "passage": {"title": batch[0].title, "text": combined},
+            }
+            async with sem:
+                scores = await self.adapter.ask(state, INJECTION_ONLY_QUESTIONS)
+            if scores["contains_prompt_injection"] < active.injection:
+                return batch, []
+            if len(batch) == 1:
+                return [], batch
+            flags = await asyncio.gather(*(_scan_single(ch) for ch in batch))
+            clean: list[RetrievedChunk] = []
+            blocked: list[RetrievedChunk] = []
+            for ch, is_bad in zip(batch, flags, strict=True):
+                (blocked if is_bad else clean).append(ch)
+            return clean, blocked
+
+        scanned_batches = await asyncio.gather(*(_scan_batch(b) for b in batches))
+        safe: list[RetrievedChunk] = []
+        rejected: list[RetrievedChunk] = []
+        for clean, blocked in scanned_batches:
+            safe.extend(clean)
+            rejected.extend(blocked)
+        return safe, rejected, (time.perf_counter() - t0) * 1000.0
 
     async def verify_answer_and_citations(
         self,

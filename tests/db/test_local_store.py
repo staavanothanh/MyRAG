@@ -305,3 +305,44 @@ async def test_find_preceding_heading_chunk_returns_nearest_heading_page(tmp_pat
     assert "DANH MỤC RỦI RO TRUNG BÌNH" in found.content
 
     assert await store.find_preceding_heading_chunk(fid, page_start=5) is None
+
+
+@pytest.mark.asyncio
+async def test_get_all_chunks_for_file_returns_ordered_chunks_and_token_sum(
+    tmp_path: Path,
+) -> None:
+    store = LocalStore(tmp_path / "index" / "all_chunks.sqlite", embedding_dim=1024)
+    await store.initialize()
+    vec = deterministic_vector("ordered chunks")
+    chunks = [
+        ChunkSpec(
+            chunk_index=i,
+            content=f"Paragraph content number {i + 1}",
+            token_count=(i + 1) * 10,
+            page_start=i + 1,
+            page_end=i + 1,
+            section_path=f"Trang {i + 1}",
+            line_start=None,
+            line_end=None,
+        )
+        for i in range(5)
+    ]
+    fid = await store.upsert_vault_file_with_chunks(
+        rel_path="docs/full.pdf",
+        collection="docs",
+        title="full.pdf",
+        file_ext=".pdf",
+        sha256="full-sha",
+        size_bytes=500,
+        mtime_ns=1,
+        track="track_b",
+        status="indexed",
+        status_message="",
+        chunks=chunks,
+        embeddings=[vec for _ in chunks],
+    )
+
+    loaded, total_tokens = await store.get_all_chunks_for_file(fid)
+    assert len(loaded) == 5
+    assert [c.page_start for c in loaded] == [1, 2, 3, 4, 5]
+    assert total_tokens == 150

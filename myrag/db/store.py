@@ -744,6 +744,53 @@ class LocalStore:
         """Find nearest earlier page chunk in `file_id` containing a Markdown/bold heading."""
         return await asyncio.to_thread(self._find_preceding_heading_chunk_sync, file_id, page_start)
 
+    def _get_all_chunks_for_file_sync(self, file_id: str) -> tuple[list[RetrievedChunk], int]:
+        if not file_id:
+            return [], 0
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT c.id, c.file_id, vf.rel_path, vf.title, vf.collection,
+                       c.content, c.token_count, c.page_start, c.page_end,
+                       c.section_path, c.line_start, c.line_end, c.page_image_rel_path
+                FROM chunks c
+                JOIN vault_files vf ON vf.id = c.file_id
+                WHERE c.file_id = ?
+                  AND vf.lifecycle_status = 'active'
+                ORDER BY c.chunk_index ASC
+                """,
+                (file_id,),
+            ).fetchall()
+            chunks: list[RetrievedChunk] = []
+            total_tokens = 0
+            for row in rows:
+                total_tokens += int(row["token_count"] or 0)
+                chunks.append(
+                    RetrievedChunk(
+                        chunk_id=int(row["id"]),
+                        file_id=str(row["file_id"]),
+                        rel_path=str(row["rel_path"]),
+                        title=str(row["title"]),
+                        collection=str(row["collection"]),
+                        content=str(row["content"]),
+                        page_start=row["page_start"],
+                        page_end=row["page_end"],
+                        section_path=str(row["section_path"] or ""),
+                        line_start=row["line_start"],
+                        line_end=row["line_end"],
+                        rrf_score=0.02,
+                        page_image_rel_path=str(row["page_image_rel_path"] or ""),
+                    )
+                )
+            return chunks, total_tokens
+        finally:
+            conn.close()
+
+    async def get_all_chunks_for_file(self, file_id: str) -> tuple[list[RetrievedChunk], int]:
+        """Return all ordered active chunks for `file_id` alongside summed `token_count`."""
+        return await asyncio.to_thread(self._get_all_chunks_for_file_sync, file_id)
+
     def _create_session_sync(
         self, title: str, collections: list[str] | None = None
     ) -> dict[str, Any]:
