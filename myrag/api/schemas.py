@@ -95,12 +95,18 @@ class TabularPreviewResponse(BaseModel):
     table_name: str
     highlight_row: int | None = None
     columns: list[str]
+    column_headers: dict[str, str] = Field(default_factory=dict)
     rows: list[dict[str, Any]]
 
 
 class SessionCreate(BaseModel):
     title: str = Field(default="Cuộc trò chuyện mới", min_length=1, max_length=200)
     collections: list[str] = Field(default_factory=list)
+
+
+class SessionUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=200)
+    collections: list[str] | None = None
 
 
 class SessionResponse(BaseModel):
@@ -125,6 +131,7 @@ class ChatStreamRequest(BaseModel):
     session_id: str = Field(min_length=1)
     query: str = Field(min_length=1, max_length=8000)
     collections: list[str] | None = None
+    file_ids: list[str] | None = None
 
 
 class S1ThresholdsSchema(BaseModel):

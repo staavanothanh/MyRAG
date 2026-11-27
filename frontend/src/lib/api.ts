@@ -75,6 +75,7 @@ export interface TabularPreviewResponse {
   table_name: string;
   highlight_row: number | null;
   columns: string[];
+  column_headers?: Record<string, string>;
   rows: Record<string, unknown>[];
 }
 
@@ -444,6 +445,11 @@ export const myragApi = {
     }),
   deleteSession: (sessionId: string) =>
     apiFetch<void>(`/api/chat/sessions/${sessionId}`, { method: "DELETE" }),
+  renameSession: (sessionId: string, title: string) =>
+    apiFetch<ChatSession>(`/api/chat/sessions/${sessionId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    }),
   listMessages: (sessionId: string) =>
     apiFetch<ChatMessage[]>(`/api/chat/sessions/${sessionId}/messages`),
   getSettings: () => apiFetch<SettingsResponse>("/api/settings"),
@@ -476,7 +482,12 @@ export interface StreamHandlers {
 }
 
 export async function streamChat(
-  payload: { session_id: string; query: string; collections: string[] | null },
+  payload: {
+    session_id: string;
+    query: string;
+    collections: string[] | null;
+    file_ids?: string[] | null;
+  },
   handlers: StreamHandlers,
   signal?: AbortSignal
 ): Promise<void> {

@@ -13,8 +13,9 @@ from myrag.api.schemas import (
     MessageResponse,
     SessionCreate,
     SessionResponse,
+    SessionUpdate,
 )
-from myrag.exceptions import MyRAGError, format_user_error
+from myrag.exceptions import InvalidInputError, MyRAGError, format_user_error
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -51,6 +52,25 @@ async def delete_session(
     await container.store.delete_session(session_id)
 
 
+@router.patch("/sessions/{session_id}", response_model=SessionResponse)
+async def update_session(
+    session_id: str,
+    payload: SessionUpdate,
+    container: AppContainer = Depends(get_container),
+) -> SessionResponse:
+    await container.store.get_session(session_id)
+    clean_title = payload.title.strip() if payload.title is not None else None
+    if clean_title is not None and not clean_title:
+        raise InvalidInputError("Session title must not be empty")
+    await container.store.update_session(
+        session_id,
+        title=clean_title,
+        collections=payload.collections,
+    )
+    updated = await container.store.get_session(session_id)
+    return SessionResponse(**updated)
+
+
 @router.get("/sessions/{session_id}/messages", response_model=list[MessageResponse])
 async def list_session_messages(
     session_id: str,
@@ -75,6 +95,7 @@ async def stream_chat(
                 session_id=payload.session_id,
                 user_query=payload.query,
                 collections=payload.collections,
+                file_ids=payload.file_ids,
             ):
                 yield _format_sse(evt.event, evt.data)
         except MyRAGError as exc:

@@ -235,9 +235,10 @@ class TabularQueryEngine:
         user_query: str,
         *,
         collections: list[str] | None = None,
+        file_ids: list[str] | None = None,
         target_sheets: list[str] | None = None,
     ) -> TabularLookupBundle:
-        catalog = await self.store.list_tabular_catalog(collections=collections)
+        catalog = await self.store.list_tabular_catalog(collections=collections, file_ids=file_ids)
         if not catalog:
             return TabularLookupBundle()
 

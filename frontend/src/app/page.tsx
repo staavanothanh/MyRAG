@@ -23,8 +23,11 @@ import {
 export default function HomePage() {
   const queryClient = useQueryClient();
   const [manualSessionId, setManualSessionId] = useState<string | null>(null);
-  const [selectedCollections, setSelectedCollections] = useState<string[]>([]);
-  const [selectedCitation, setSelectedCitation] = useState<CitationItem | null>(null);
+  const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
+  const [inspectorState, setInspectorState] = useState<{
+    citations: CitationItem[];
+    index: number;
+  } | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [memoriesOpen, setMemoriesOpen] = useState(false);
   const [conflictsOpen, setConflictsOpen] = useState(false);
@@ -89,6 +92,9 @@ export default function HomePage() {
     queryFn: () => myragApi.listMessages(activeSessionId!),
     enabled: Boolean(activeSessionId),
   });
+
+  const selectedCitation =
+    inspectorState !== null ? (inspectorState.citations[inspectorState.index] ?? null) : null;
 
   const isChunkCitation =
     Boolean(selectedCitation) &&
@@ -210,11 +216,20 @@ export default function HomePage() {
   });
 
   const createSessionMutation = useMutation({
-    mutationFn: () => myragApi.createSession(selectedCollections),
+    mutationFn: () => myragApi.createSession([]),
     onSuccess: (session) => {
       queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       setManualSessionId(session.id);
-      setSelectedCitation(null);
+      setInspectorState(null);
+    },
+    onError: (err: Error) => toast.error(err.message),
+  });
+
+  const renameSessionMutation = useMutation({
+    mutationFn: ({ id, title }: { id: string; title: string }) => myragApi.renameSession(id, title),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      toast.success("Đã đổi tên cuộc trò chuyện");
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -225,16 +240,30 @@ export default function HomePage() {
       queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       if (activeSessionId === deletedId) {
         setManualSessionId(null);
-        setSelectedCitation(null);
+        setInspectorState(null);
       }
     },
     onError: (err: Error) => toast.error(err.message),
   });
 
-  const handleToggleCollection = useCallback((name: string) => {
-    setSelectedCollections((prev) =>
-      prev.includes(name) ? prev.filter((item) => item !== name) : [...prev, name]
+  const handleToggleFile = useCallback((fileId: string) => {
+    setSelectedFileIds((prev) =>
+      prev.includes(fileId) ? prev.filter((item) => item !== fileId) : [...prev, fileId]
     );
+  }, []);
+
+  const handleToggleCollectionFiles = useCallback((fileIds: string[]) => {
+    if (fileIds.length === 0) return;
+    setSelectedFileIds((prev) => {
+      const allIn = fileIds.every((id) => prev.includes(id));
+      if (allIn) {
+        const drop = new Set(fileIds);
+        return prev.filter((id) => !drop.has(id));
+      }
+      const next = new Set(prev);
+      for (const id of fileIds) next.add(id);
+      return Array.from(next);
+    });
   }, []);
 
   const handleSendMessage = useCallback(
@@ -242,7 +271,7 @@ export default function HomePage() {
       if (isStreaming) return;
       let sid = activeSessionId;
       if (!sid) {
-        const created = await myragApi.createSession(selectedCollections);
+        const created = await myragApi.createSession([]);
         sid = created.id;
         setManualSessionId(sid);
         await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
@@ -264,7 +293,8 @@ export default function HomePage() {
           {
             session_id: sid,
             query,
-            collections: selectedCollections.length > 0 ? selectedCollections : null,
+            collections: null,
+            file_ids: selectedFileIds.length > 0 ? selectedFileIds : null,
           },
           {
             onStatus: (msg, phase) => {
@@ -311,7 +341,7 @@ export default function HomePage() {
         await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       }
     },
-    [activeSessionId, isStreaming, queryClient, selectedCollections]
+    [activeSessionId, isStreaming, queryClient, selectedFileIds]
   );
 
   const handleStopStreaming = useCallback(() => {
@@ -326,15 +356,22 @@ export default function HomePage() {
 
   const pendingConflictsCount = conflicts.filter((c) => c.resolution_status === "pending").length;
   const activeSession = sessions.find((s) => s.id === activeSessionId);
+  const vaultFiles = (tree?.collections ?? []).flatMap((col) =>
+    col.files.filter((f) => !f.lifecycle_status || f.lifecycle_status === "active")
+  );
+  const selectedFiles = vaultFiles
+    .filter((f) => selectedFileIds.includes(f.id))
+    .map((f) => ({ id: f.id, title: f.title }));
 
   return (
     <div className="flex h-dvh w-screen overflow-hidden bg-background text-foreground">
       <div className={mobileSidebarOpen ? "fixed inset-y-0 left-0 z-40 flex md:static" : "hidden md:flex"}>
         <VaultSidebar
           tree={tree}
-          selectedCollections={selectedCollections}
-          onToggleCollection={handleToggleCollection}
-          onSelectAllCollections={() => setSelectedCollections([])}
+          selectedFileIds={selectedFileIds}
+          onToggleFile={handleToggleFile}
+          onToggleCollectionFiles={handleToggleCollectionFiles}
+          onSelectAllScope={() => setSelectedFileIds([])}
           onSyncVault={() => syncMutation.mutate()}
           isSyncing={syncMutation.isPending || syncStatus?.status === "running"}
           syncProgress={syncStatus?.status === "running" ? syncStatus : null}
@@ -356,6 +393,9 @@ export default function HomePage() {
             createSessionMutation.mutate();
             setMobileSidebarOpen(false);
           }}
+          onRenameSession={async (id, title) => {
+            await renameSessionMutation.mutateAsync({ id, title });
+          }}
           onDeleteSession={(id) => deleteSessionMutation.mutate(id)}
           onOpenSettings={() => setSettingsOpen(true)}
         />
@@ -371,7 +411,9 @@ export default function HomePage() {
       <ChatWorkspace
         session={activeSession}
         messages={messages}
-        selectedCollections={selectedCollections}
+        vaultFiles={vaultFiles}
+        selectedFiles={selectedFiles}
+        onClearScope={() => setSelectedFileIds([])}
         pendingUserQuery={pendingUserQuery}
         streamingText={streamingText}
         streamingStatus={streamingStatus}
@@ -395,17 +437,21 @@ export default function HomePage() {
         isStreaming={isStreaming}
         onSendMessage={handleSendMessage}
         onStopStreaming={handleStopStreaming}
-        onSelectCitation={(cit) => setSelectedCitation(cit)}
+        onSelectCitation={(cits, idx) => setInspectorState({ citations: cits, index: idx })}
         selectedChunkId={selectedCitation?.chunk_id ?? null}
         onToggleSidebar={() => setMobileSidebarOpen((v) => !v)}
       />
 
       <CitationInspector
-        citation={selectedCitation}
+        citations={inspectorState?.citations ?? []}
+        activeIndex={inspectorState?.index ?? 0}
+        onNavigate={(idx) =>
+          setInspectorState((prev) => (prev ? { ...prev, index: idx } : null))
+        }
         fullContent={chunkDetail?.content}
         pageImageUrl={chunkDetail?.page_image_url}
         tabularPreview={tabularPreview}
-        onClose={() => setSelectedCitation(null)}
+        onClose={() => setInspectorState(null)}
       />
 
       <MemoryDialog

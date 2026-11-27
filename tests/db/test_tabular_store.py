@@ -134,6 +134,8 @@ async def test_local_store_tabular_catalog_and_page_cache(tmp_path: Path) -> Non
     cat = await store.list_tabular_catalog(collections=["sheets"])
     assert len(cat) == 1
     assert cat[0]["table_name"] == "tb_sample_rates"
+    assert len(await store.list_tabular_catalog(file_ids=[file_id])) == 1
+    assert await store.list_tabular_catalog(file_ids=["nonexistent-file-id"]) == []
     assert await store.get_tabular_table_names_for_file("sheets/sample.xlsx") == ["tb_sample_rates"]
 
     sheet_meta = await store.get_tabular_sheet(file_id, "Rates")

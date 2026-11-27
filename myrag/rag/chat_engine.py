@@ -460,6 +460,7 @@ class UnifiedChatRAG:
         clean_query: str,
         collections: list[str] | None,
         thresholds: SystemOneThresholds | None,
+        file_ids: list[str] | None = None,
     ) -> tuple[Chot2Decision, int, list[float]]:
         query_vecs = await self.embedder.embed([clean_query])
         query_vec = query_vecs[0]
@@ -467,6 +468,7 @@ class UnifiedChatRAG:
             clean_query,
             query_vec,
             collections=collections,
+            file_ids=file_ids or None,
             top_k=self.initial_top_k,
         )
         return await self._classify_and_log_chunks(
@@ -476,6 +478,7 @@ class UnifiedChatRAG:
             query_vec=query_vec,
             collections=collections,
             thresholds=thresholds,
+            file_ids=file_ids,
         )
 
     async def _retrieve_with_plan(
@@ -486,12 +489,14 @@ class UnifiedChatRAG:
         target_file_ids: list[str],
         collections: list[str] | None,
         thresholds: SystemOneThresholds | None,
+        strict_file_ids: list[str] | None = None,
     ) -> tuple[Chot2Decision, int, list[float]]:
         terms_to_embed = [plan.standalone_query, *(s.term for s in plan.searches)]
         vecs = await self.embedder.embed(terms_to_embed)
         main_vec = vecs[0]
         search_vecs = vecs[1:]
 
+        effective_ids = target_file_ids or (strict_file_ids or [])
         is_enum = plan.intent == "enumerate"
         per_search_k = max(10, self.initial_top_k) if not is_enum else max(16, self.initial_top_k)
         search_tasks = [
@@ -499,7 +504,7 @@ class UnifiedChatRAG:
                 search.term,
                 vec,
                 collections=collections,
-                file_ids=target_file_ids or None,
+                file_ids=effective_ids or None,
                 top_k=per_search_k,
             )
             for search, vec in zip(plan.searches, search_vecs, strict=True)
@@ -513,7 +518,7 @@ class UnifiedChatRAG:
                 if prev is None or ch.rrf_score > prev.rrf_score:
                     merged_by_id[ch.chunk_id] = ch
 
-        if target_file_ids and len(merged_by_id) < 4:
+        if effective_ids and len(merged_by_id) < 4 and not strict_file_ids:
             fallback_hits = await self.store.hybrid_search(
                 plan.standalone_query,
                 main_vec,
@@ -523,8 +528,8 @@ class UnifiedChatRAG:
             for ch in fallback_hits:
                 merged_by_id.setdefault(ch.chunk_id, ch)
 
-        if is_enum and target_file_ids:
-            sampled = await self.store.sample_chunks_for_files(target_file_ids, limit=24)
+        if is_enum and effective_ids:
+            sampled = await self.store.sample_chunks_for_files(effective_ids, limit=24)
             for ch in sampled:
                 merged_by_id.setdefault(ch.chunk_id, ch)
 
@@ -538,7 +543,7 @@ class UnifiedChatRAG:
             query_vec=main_vec,
             collections=collections,
             thresholds=thresholds,
-            file_ids=target_file_ids or None,
+            file_ids=effective_ids or None,
             max_accepted_override=accepted_cap,
         )
 
@@ -632,6 +637,7 @@ class UnifiedChatRAG:
         clean_query: str,
         collections: list[str] | None,
         thresholds: SystemOneThresholds | None,
+        file_ids: list[str] | None = None,
     ) -> tuple[Chot2Decision, int, list[float]]:
         query_vecs = await self.embedder.embed([clean_query])
         query_vec = query_vecs[0]
@@ -646,12 +652,16 @@ class UnifiedChatRAG:
             clean_query,
             query_vec,
             collections=collections,
+            file_ids=file_ids or None,
             top_k=self.initial_top_k,
         )
         tree_chunks, hybrid_chunks = await asyncio.gather(tree_task, hybrid_task)
+        allowed_set = set(file_ids) if file_ids else None
         merged: list[RetrievedChunk] = []
         seen: set[int] = set()
         for ch in [*tree_chunks, *hybrid_chunks]:
+            if allowed_set is not None and ch.file_id not in allowed_set:
+                continue
             if ch.chunk_id not in seen:
                 seen.add(ch.chunk_id)
                 merged.append(ch)
@@ -662,6 +672,7 @@ class UnifiedChatRAG:
             query_vec=query_vec,
             collections=collections,
             thresholds=thresholds,
+            file_ids=file_ids,
         )
 
     async def _run_map_reduce_extract(
@@ -890,6 +901,7 @@ class UnifiedChatRAG:
         session_id: str,
         user_query: str,
         collections: list[str] | None = None,
+        file_ids: list[str] | None = None,
     ) -> AsyncIterator[ChatStreamEvent]:
         clean_query = user_query.strip()
         if not clean_query:
@@ -1021,16 +1033,24 @@ class UnifiedChatRAG:
             return
 
         thresholds, reasoning_enabled, memory_mode = await self._load_runtime_overrides()
+        scoped_file_ids = list(dict.fromkeys(f for f in (file_ids or []) if f)) or None
+        scoped_file_set = set(scoped_file_ids) if scoped_file_ids else None
         tabular_catalog = (
-            await self.store.list_tabular_catalog(collections=collections)
+            await self.store.list_tabular_catalog(collections=collections, file_ids=scoped_file_ids)
             if self.tabular_engine is not None
             else []
         )
         trees_summary = (
-            await self.store.list_document_trees(collections=collections, limit=8)
+            await self.store.list_document_trees(
+                collections=collections, limit=24 if scoped_file_set else 8
+            )
             if self.tree_navigator is not None
             else []
         )
+        if scoped_file_set is not None:
+            trees_summary = [
+                t for t in trees_summary if str(t.get("file_id", "")) in scoped_file_set
+            ]
 
         # Chốt 1: Input Gate & Router
         yield ChatStreamEvent(event="status", data={"message": "Đang đọc hiểu câu hỏi…"})
@@ -1130,7 +1150,7 @@ class UnifiedChatRAG:
 
         # Query Strategy Planner (`ask/entry` unified brain) before Retrieval
         query_plan: QueryPlan | None = None
-        target_file_ids: list[str] = []
+        target_file_ids: list[str] = list(scoped_file_ids or [])
         non_tabular_target_ids: list[str] = []
         effective_route = chot1.route
         effective_query = clean_query
@@ -1143,6 +1163,14 @@ class UnifiedChatRAG:
             if collections:
                 allowed_cols = set(collections)
                 vault_files = [f for f in vault_files if f.get("collection") in allowed_cols]
+            if scoped_file_set is not None:
+                vault_files = [f for f in vault_files if str(f.get("id", "")) in scoped_file_set]
+                non_tabular_target_ids = [
+                    str(f["id"])
+                    for f in vault_files
+                    if f.get("track") != "track_a"
+                    and f.get("lifecycle_status", "active") == "active"
+                ]
             query_plan = await self.query_planner.plan(
                 query=clean_query,
                 recent_history=recent_hist,
@@ -1158,10 +1186,11 @@ class UnifiedChatRAG:
                     if f.get("title") in target_set
                     and f.get("lifecycle_status", "active") == "active"
                 ]
-                target_file_ids = [str(f["id"]) for f in matched_files]
-                non_tabular_target_ids = [
-                    str(f["id"]) for f in matched_files if f.get("track") != "track_a"
-                ]
+                if matched_files:
+                    target_file_ids = [str(f["id"]) for f in matched_files]
+                    non_tabular_target_ids = [
+                        str(f["id"]) for f in matched_files if f.get("track") != "track_a"
+                    ]
 
             if query_plan.mode == "full_doc" and len(non_tabular_target_ids) == 1:
                 async for evt in self._stream_full_doc_answer(
@@ -1204,6 +1233,7 @@ class UnifiedChatRAG:
             tab_bundle = await self.tabular_engine.query(
                 effective_query,
                 collections=collections,
+                file_ids=scoped_file_ids,
                 target_sheets=planned_sheets or None,
             )
             if not tab_bundle.evidences and not planned_sheets:
@@ -1218,6 +1248,7 @@ class UnifiedChatRAG:
                         target_file_ids=target_file_ids,
                         collections=collections,
                         thresholds=thresholds,
+                        strict_file_ids=scoped_file_ids,
                     )
                 else:
                     decision, candidate_count, query_vec = await self._retrieve_and_filter_chunks(
@@ -1225,6 +1256,7 @@ class UnifiedChatRAG:
                         clean_query=effective_query,
                         collections=collections,
                         thresholds=thresholds,
+                        file_ids=scoped_file_ids,
                     )
         elif effective_route == "multi_source_hybrid" and self.tabular_engine is not None:
             yield ChatStreamEvent(
@@ -1234,6 +1266,7 @@ class UnifiedChatRAG:
             tab_task = self.tabular_engine.query(
                 effective_query,
                 collections=collections,
+                file_ids=scoped_file_ids,
                 target_sheets=planned_sheets or None,
             )
             text_target_ids = non_tabular_target_ids if non_tabular_target_ids else target_file_ids
@@ -1244,6 +1277,7 @@ class UnifiedChatRAG:
                     target_file_ids=text_target_ids,
                     collections=collections,
                     thresholds=thresholds,
+                    strict_file_ids=scoped_file_ids,
                 )
                 if query_plan is not None
                 else self._retrieve_and_filter_chunks(
@@ -1251,6 +1285,7 @@ class UnifiedChatRAG:
                     clean_query=effective_query,
                     collections=collections,
                     thresholds=thresholds,
+                    file_ids=scoped_file_ids,
                 )
             )
             tab_bundle, (decision, candidate_count, query_vec) = await asyncio.gather(
@@ -1266,6 +1301,7 @@ class UnifiedChatRAG:
                 clean_query=effective_query,
                 collections=collections,
                 thresholds=thresholds,
+                file_ids=scoped_file_ids,
             )
         else:
             yield ChatStreamEvent(
@@ -1279,6 +1315,7 @@ class UnifiedChatRAG:
                     target_file_ids=non_tabular_target_ids or target_file_ids,
                     collections=collections,
                     thresholds=thresholds,
+                    strict_file_ids=scoped_file_ids,
                 )
             else:
                 decision, candidate_count, query_vec = await self._retrieve_and_filter_chunks(
@@ -1286,6 +1323,7 @@ class UnifiedChatRAG:
                     clean_query=effective_query,
                     collections=collections,
                     thresholds=thresholds,
+                    file_ids=scoped_file_ids,
                 )
 
         # Mark any evidence belonging to a pending doc conflict as Conflicting Evidence

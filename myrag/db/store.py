@@ -1234,45 +1234,49 @@ class LocalStore:
             "sample_rows": json.loads(row["sample_rows_json"] or "[]"),
         }
 
-    def _list_tabular_catalog_sync(self, collections: list[str] | None) -> list[dict[str, Any]]:
+    def _list_tabular_catalog_sync(
+        self,
+        collections: list[str] | None,
+        file_ids: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
         conn = self._connect()
         try:
-            scoped = [c for c in (collections or []) if c]
-            if scoped:
-                ph = ",".join("?" for _ in scoped)
-                rows = conn.execute(
-                    f"""
-                    SELECT ts.file_id, ts.rel_path, ts.collection, ts.title, ts.sheet_name,
-                           ts.table_name, ts.row_count, ts.data_start_row, ts.banner,
-                           ts.columns_json, ts.sample_rows_json
-                    FROM tabular_sheets ts
-                    JOIN vault_files vf ON vf.id = ts.file_id
-                    WHERE vf.lifecycle_status = 'active' AND ts.collection IN ({ph})
-                    ORDER BY ts.collection, ts.title, ts.sheet_name
-                    """,
-                    tuple(scoped),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT ts.file_id, ts.rel_path, ts.collection, ts.title, ts.sheet_name,
-                           ts.table_name, ts.row_count, ts.data_start_row, ts.banner,
-                           ts.columns_json, ts.sample_rows_json
-                    FROM tabular_sheets ts
-                    JOIN vault_files vf ON vf.id = ts.file_id
-                    WHERE vf.lifecycle_status = 'active'
-                    ORDER BY ts.collection, ts.title, ts.sheet_name
-                    """
-                ).fetchall()
+            where = ["vf.lifecycle_status = 'active'"]
+            params: list[Any] = []
+            scoped_cols = [c for c in (collections or []) if c]
+            if scoped_cols:
+                ph = ",".join("?" for _ in scoped_cols)
+                where.append(f"ts.collection IN ({ph})")
+                params.extend(scoped_cols)
+            scoped_files = [f for f in (file_ids or []) if f]
+            if scoped_files:
+                ph_f = ",".join("?" for _ in scoped_files)
+                where.append(f"ts.file_id IN ({ph_f})")
+                params.extend(scoped_files)
+
+            rows = conn.execute(
+                f"""
+                SELECT ts.file_id, ts.rel_path, ts.collection, ts.title, ts.sheet_name,
+                       ts.table_name, ts.row_count, ts.data_start_row, ts.banner,
+                       ts.columns_json, ts.sample_rows_json
+                FROM tabular_sheets ts
+                JOIN vault_files vf ON vf.id = ts.file_id
+                WHERE {" AND ".join(where)}
+                ORDER BY ts.collection, ts.title, ts.sheet_name
+                """,
+                tuple(params),
+            ).fetchall()
             return [self._row_to_tabular_sheet(r) for r in rows]
         finally:
             conn.close()
 
     async def list_tabular_catalog(
-        self, collections: list[str] | None = None
+        self,
+        collections: list[str] | None = None,
+        file_ids: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """List indexed tabular sheets scoped optionally by collections."""
-        return await asyncio.to_thread(self._list_tabular_catalog_sync, collections)
+        """List indexed tabular sheets scoped optionally by collections and/or file_ids."""
+        return await asyncio.to_thread(self._list_tabular_catalog_sync, collections, file_ids)
 
     def _get_tabular_sheet_sync(self, file_id: str, sheet_name: str) -> dict[str, Any] | None:
         conn = self._connect()

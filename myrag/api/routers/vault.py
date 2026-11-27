@@ -223,12 +223,20 @@ async def get_tabular_preview(
     win = await container.tabular_store.fetch_row_window(
         sheet["table_name"], row_center=row_index, radius=radius
     )
+    column_headers: dict[str, str] = {"row_index": "Dòng"}
+    for col_meta in sheet.get("columns", []):
+        if isinstance(col_meta, dict):
+            sql_name = str(col_meta.get("sql_name") or "").strip()
+            header = str(col_meta.get("header") or "").strip()
+            if sql_name and header:
+                column_headers[sql_name] = header
     return TabularPreviewResponse(
         file_id=file_id,
         sheet_name=sheet_name,
         table_name=sheet["table_name"],
         highlight_row=row_index,
         columns=win.columns,
+        column_headers=column_headers,
         rows=win.rows,
     )
 

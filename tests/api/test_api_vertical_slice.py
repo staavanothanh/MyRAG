@@ -165,9 +165,32 @@ def test_full_api_vertical_slice(tmp_path: Path) -> None:
         tab_resp = client.get(f"/api/vault/tabular/{csv_file['id']}/CSV?row_index=2")
         assert tab_resp.status_code == 200
         assert tab_resp.json()["rows"][0]["item_code"] == "HS-8471"
+        assert tab_resp.json()["column_headers"]["row_index"] == "Dòng"
+        assert tab_resp.json()["column_headers"]["item_code"] == "item_code"
 
-        # 3. Create chat session & stream SSE response (including Chốt 3 verification)
+        # 3. Create, rename, and stream SSE response scoped by collections & explicit file_ids
         sess = client.post("/api/chat/sessions", json={"title": "Cuộc trò chuyện mới"}).json()
+        renamed = client.patch(
+            f"/api/chat/sessions/{sess['id']}",
+            json={"title": "Phiên kiểm toán"},
+        )
+        assert renamed.status_code == 200
+        assert renamed.json()["title"] == "Phiên kiểm toán"
+
+        md_file = next(f for f in tree["collections"][0]["files"] if f["title"].endswith(".md"))
+        scoped_resp = client.post(
+            "/api/chat/stream",
+            json={
+                "session_id": sess["id"],
+                "query": "Audit logs retained 365 days?",
+                "file_ids": [pdf_file["id"]],
+            },
+        )
+        assert scoped_resp.status_code == 200
+        scoped_evts = _parse_sse(scoped_resp.text)
+        scoped_cits = next(d["citations"] for n, d in scoped_evts if n == "citations")
+        assert all(c["file_id"] == pdf_file["id"] for c in scoped_cits)
+        assert all(c["file_id"] != md_file["id"] for c in scoped_cits)
         stream_resp = client.post(
             "/api/chat/stream",
             json={

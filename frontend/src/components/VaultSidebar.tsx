@@ -4,20 +4,24 @@ import { useState } from "react";
 import {
   AlertTriangle,
   Brain,
+  Check,
   ChevronDown,
   ChevronRight,
   CloudDownload,
   FolderOpen,
   MessageSquarePlus,
   Moon,
+  Pencil,
   RefreshCw,
   Settings,
   Sun,
   Trash2,
+  X,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
+import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import type { ChatSession, SyncJobStatusResponse, VaultTreeResponse } from "@/lib/api";
 import { useTheme } from "@/lib/stores/theme-store";
@@ -25,9 +29,10 @@ import { cn } from "@/lib/utils";
 
 interface VaultSidebarProps {
   tree: VaultTreeResponse | undefined;
-  selectedCollections: string[];
-  onToggleCollection: (name: string) => void;
-  onSelectAllCollections: () => void;
+  selectedFileIds: string[];
+  onToggleFile: (fileId: string) => void;
+  onToggleCollectionFiles: (fileIds: string[]) => void;
+  onSelectAllScope: () => void;
   onSyncVault: () => void;
   isSyncing: boolean;
   syncProgress?: SyncJobStatusResponse | null;
@@ -43,6 +48,7 @@ interface VaultSidebarProps {
   activeSessionId: string | null;
   onSelectSession: (id: string) => void;
   onNewSession: () => void;
+  onRenameSession: (id: string, title: string) => Promise<void>;
   onDeleteSession: (id: string) => void;
   onOpenSettings: () => void;
 }
@@ -62,9 +68,10 @@ function formatVaultFileStatus(f: { lifecycle_status?: string; status: string })
 
 export function VaultSidebar({
   tree,
-  selectedCollections,
-  onToggleCollection,
-  onSelectAllCollections,
+  selectedFileIds,
+  onToggleFile,
+  onToggleCollectionFiles,
+  onSelectAllScope,
   onSyncVault,
   isSyncing,
   syncProgress,
@@ -80,12 +87,33 @@ export function VaultSidebar({
   activeSessionId,
   onSelectSession,
   onNewSession,
+  onRenameSession,
   onDeleteSession,
   onOpenSettings,
 }: VaultSidebarProps) {
   const { isDark, setTheme } = useTheme();
-  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const allSelected = selectedCollections.length === 0;
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editTitleDraft, setEditTitleDraft] = useState("");
+  const [renamingBusy, setRenamingBusy] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+
+  const allSelected = selectedFileIds.length === 0;
+
+  const commitRename = async (id: string) => {
+    const clean = editTitleDraft.trim();
+    if (!clean || renamingBusy) {
+      setEditingSessionId(null);
+      return;
+    }
+    setRenamingBusy(true);
+    try {
+      await onRenameSession(id, clean);
+      setEditingSessionId(null);
+    } finally {
+      setRenamingBusy(false);
+    }
+  };
 
   return (
     <aside className="flex h-full w-72 shrink-0 flex-col border-r border-border bg-sidebar text-sidebar-foreground">
@@ -175,35 +203,124 @@ export function VaultSidebar({
         <div className="text-xs font-medium text-muted-foreground mb-1.5">
           Phiên trò chuyện ({sessions.length})
         </div>
-        <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
+        <div className="max-h-[34vh] overflow-y-auto space-y-1 pr-1">
           {sessions.length === 0 ? (
             <p className="text-xs text-muted-foreground py-2 px-1">Chưa có cuộc trò chuyện nào.</p>
           ) : (
-            sessions.map((s) => (
-              <div
-                key={s.id}
-                className={cn(
-                  "group flex items-center justify-between rounded-md px-2.5 py-1.5 text-xs cursor-pointer transition-colors",
-                  s.id === activeSessionId
-                    ? "bg-accent text-accent-foreground font-medium"
-                    : "hover:bg-accent/50 text-foreground"
-                )}
-                onClick={() => onSelectSession(s.id)}
-              >
-                <span className="truncate pr-2">{s.title}</span>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onDeleteSession(s.id);
-                  }}
-                  className="opacity-0 group-hover:opacity-100 text-muted-foreground hover:text-destructive transition-opacity"
-                  title="Xóa cuộc trò chuyện"
+            sessions.map((s) => {
+              const isEditing = editingSessionId === s.id;
+              const isConfirmingDelete = confirmDeleteId === s.id;
+              return (
+                <div
+                  key={s.id}
+                  className={cn(
+                    "group flex items-center justify-between gap-1 rounded-md px-2.5 py-1.5 text-xs transition-colors",
+                    s.id === activeSessionId
+                      ? "bg-accent text-accent-foreground font-medium"
+                      : "hover:bg-accent/50 text-foreground"
+                  )}
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            ))
+                  {isEditing ? (
+                    <div className="flex flex-1 items-center gap-1 min-w-0">
+                      <Input
+                        value={editTitleDraft}
+                        onChange={(e) => setEditTitleDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void commitRename(s.id);
+                          } else if (e.key === "Escape") {
+                            setEditingSessionId(null);
+                          }
+                        }}
+                        className="h-6 text-xs px-1.5 bg-background"
+                        autoFocus
+                      />
+                      <button
+                        type="button"
+                        onClick={() => void commitRename(s.id)}
+                        disabled={renamingBusy}
+                        className="p-1 text-primary hover:text-primary/80 shrink-0"
+                        aria-label="Lưu tên cuộc trò chuyện"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingSessionId(null)}
+                        className="p-1 text-muted-foreground hover:text-foreground shrink-0"
+                        aria-label="Hủy đổi tên"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ) : isConfirmingDelete ? (
+                    <div className="flex flex-1 items-center justify-between gap-1.5 min-w-0">
+                      <span className="text-xs text-destructive truncate">Xóa phiên này?</span>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmDeleteId(null);
+                            onDeleteSession(s.id);
+                          }}
+                          className="rounded bg-destructive px-2 py-0.5 text-[11px] font-medium text-white hover:opacity-90"
+                        >
+                          Xóa
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="rounded border border-border bg-background px-2 py-0.5 text-[11px] hover:bg-accent"
+                        >
+                          Hủy
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onSelectSession(s.id)}
+                        className="flex-1 truncate text-left pr-1 cursor-pointer"
+                        title={s.title}
+                      >
+                        {s.title}
+                      </button>
+                      <div className="flex items-center gap-0.5 shrink-0 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeleteId(null);
+                            setEditingSessionId(s.id);
+                            setEditTitleDraft(s.title);
+                          }}
+                          className="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-background/60"
+                          title="Đổi tên cuộc trò chuyện"
+                          aria-label="Đổi tên cuộc trò chuyện"
+                        >
+                          <Pencil className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setEditingSessionId(null);
+                            setConfirmDeleteId(s.id);
+                          }}
+                          className="p-1 rounded text-muted-foreground hover:text-destructive hover:bg-background/60"
+                          title="Xóa cuộc trò chuyện"
+                          aria-label="Xóa cuộc trò chuyện"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })
           )}
         </div>
       </div>
@@ -274,27 +391,42 @@ export function VaultSidebar({
 
       <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-1.5">
         <label className="flex items-center gap-2 rounded-md px-2 py-1 text-xs cursor-pointer hover:bg-accent/50">
-          <Checkbox checked={allSelected} onCheckedChange={onSelectAllCollections} />
-          <span className="font-medium">Tất cả thư mục</span>
+          <Checkbox checked={allSelected} onCheckedChange={onSelectAllScope} />
+          <span className="font-medium">Tất cả tài liệu</span>
           <span className="ml-auto text-xs text-muted-foreground">
             {tree?.total_files ?? 0} tệp
           </span>
         </label>
 
         {tree?.collections.map((col) => {
-          const isOpen = !!expanded[col.name];
-          const isChecked = !allSelected && selectedCollections.includes(col.name);
+          const isOpen = !collapsed[col.name];
           const colLabel = col.name === "root" ? "Thư mục gốc" : col.name;
+          const activeFiles = col.files.filter(
+            (f) => !f.lifecycle_status || f.lifecycle_status === "active"
+          );
+          const activeIds = activeFiles.map((f) => f.id);
+          const checkedCount = activeIds.filter((fid) => selectedFileIds.includes(fid)).length;
+          const folderChecked: boolean | "indeterminate" =
+            activeIds.length > 0 && checkedCount === activeIds.length
+              ? true
+              : checkedCount > 0
+                ? "indeterminate"
+                : false;
+
           return (
             <div key={col.name} className="space-y-0.5">
               <div className="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs hover:bg-accent/50">
                 <Checkbox
-                  checked={isChecked}
-                  onCheckedChange={() => onToggleCollection(col.name)}
+                  checked={folderChecked}
+                  disabled={activeIds.length === 0}
+                  onCheckedChange={() => onToggleCollectionFiles(activeIds)}
+                  aria-label={`Chọn thư mục ${colLabel}`}
                 />
                 <button
                   type="button"
-                  onClick={() => setExpanded((prev) => ({ ...prev, [col.name]: !prev[col.name] }))}
+                  onClick={() =>
+                    setCollapsed((prev) => ({ ...prev, [col.name]: !prev[col.name] }))
+                  }
                   className="flex flex-1 items-center gap-1 text-left truncate"
                 >
                   {isOpen ? (
@@ -309,22 +441,32 @@ export function VaultSidebar({
                 </button>
               </div>
               {isOpen && (
-                <div className="pl-7 space-y-1">
-                  {col.files.map((f) => (
-                    <div
-                      key={f.id}
-                      className={cn(
-                        "flex items-center justify-between text-xs py-0.5 gap-2",
-                        f.lifecycle_status && f.lifecycle_status !== "active"
-                          ? "text-muted-foreground/50 line-through"
-                          : "text-muted-foreground"
-                      )}
-                      title={f.effective_note || f.status_message || f.rel_path}
-                    >
-                      <span className="truncate">{f.title}</span>
-                      <span className="shrink-0 text-[11px]">{formatVaultFileStatus(f)}</span>
-                    </div>
-                  ))}
+                <div className="pl-5 space-y-0.5">
+                  {col.files.map((f) => {
+                    const isActive = !f.lifecycle_status || f.lifecycle_status === "active";
+                    const isFileChecked = selectedFileIds.includes(f.id);
+                    return (
+                      <label
+                        key={f.id}
+                        className={cn(
+                          "flex items-center gap-2 rounded-md px-2 py-1 text-xs cursor-pointer hover:bg-accent/40",
+                          !isActive ? "text-muted-foreground/50 line-through" : "text-foreground/90"
+                        )}
+                        title={f.effective_note || f.status_message || f.rel_path}
+                      >
+                        <Checkbox
+                          checked={isFileChecked}
+                          disabled={!isActive}
+                          onCheckedChange={() => onToggleFile(f.id)}
+                          aria-label={`Chọn tệp ${f.title}`}
+                        />
+                        <span className="truncate flex-1">{f.title}</span>
+                        <span className="shrink-0 text-[11px] text-muted-foreground">
+                          {formatVaultFileStatus(f)}
+                        </span>
+                      </label>
+                    );
+                  })}
                 </div>
               )}
             </div>

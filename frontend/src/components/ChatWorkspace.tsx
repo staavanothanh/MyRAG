@@ -7,9 +7,12 @@ import {
   ArrowDown,
   BookOpen,
   Brain,
+  Check,
+  Copy,
   List,
   Menu,
   RefreshCw,
+  RotateCw,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -18,9 +21,11 @@ import {
   Table2,
   Trash2,
   Undo2,
+  X,
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -30,6 +35,7 @@ import type {
   CitationItem,
   ConflictEventPayload,
   MemoryEventPayload,
+  VaultFileItem,
   VerificationResult,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -37,7 +43,9 @@ import { cn } from "@/lib/utils";
 interface ChatWorkspaceProps {
   session: ChatSession | undefined;
   messages: ChatMessage[];
-  selectedCollections: string[];
+  vaultFiles: VaultFileItem[];
+  selectedFiles: { id: string; title: string }[];
+  onClearScope: () => void;
   pendingUserQuery: string | null;
   streamingText: string;
   streamingStatus: string;
@@ -51,7 +59,7 @@ interface ChatWorkspaceProps {
   isStreaming: boolean;
   onSendMessage: (query: string) => void;
   onStopStreaming: () => void;
-  onSelectCitation: (citation: CitationItem) => void;
+  onSelectCitation: (citations: CitationItem[], index: number) => void;
   selectedChunkId: number | null;
   onToggleSidebar: () => void;
 }
@@ -128,6 +136,172 @@ const MARKDOWN_COMPONENTS: Components = {
   ),
 };
 
+function formatCitationLocation(c: CitationItem): string {
+  if (c.source_type === "tabular") {
+    if (c.sheet_name && c.row_index !== null && c.row_index !== undefined) {
+      return `${c.sheet_name} · Dòng ${c.row_index}`;
+    }
+    if (c.sheet_name) return c.sheet_name;
+    if (c.row_index !== null && c.row_index !== undefined) return `Dòng ${c.row_index}`;
+    return c.label;
+  }
+  if (c.page_start !== null && c.page_start !== undefined) {
+    if (c.page_end && c.page_end !== c.page_start) {
+      return `Trang ${c.page_start}–${c.page_end}`;
+    }
+    return `Trang ${c.page_start}`;
+  }
+  if (c.line_start !== null && c.line_start !== undefined) {
+    if (c.line_end && c.line_end !== c.line_start) {
+      return `Dòng ${c.line_start}–${c.line_end}`;
+    }
+    return `Dòng ${c.line_start}`;
+  }
+  return c.section_path || c.label;
+}
+
+function findMatchingCitationIndex(
+  rawFile: string,
+  rawLoc: string,
+  citations: CitationItem[]
+): number {
+  if (citations.length === 0) return -1;
+  const fNorm = rawFile.trim().toLowerCase();
+  const lNorm = rawLoc.trim().toLowerCase();
+  const pageMatch = lNorm.match(/trang\s*(\d+)/i);
+  const rowMatch = lNorm.match(/dòng\s*(\d+)/i);
+
+  for (let i = 0; i < citations.length; i++) {
+    const c = citations[i];
+    const lbl = c.label.toLowerCase();
+    const titleLow = c.title.toLowerCase();
+    const fileMatch =
+      titleLow === fNorm || titleLow.includes(fNorm) || fNorm.includes(titleLow) || lbl.includes(fNorm);
+    if (!fileMatch) continue;
+    if (lbl.includes(lNorm)) return i;
+    if (pageMatch && c.page_start === Number(pageMatch[1])) return i;
+    if (rowMatch && c.row_index === Number(rowMatch[1])) return i;
+  }
+
+  for (let i = 0; i < citations.length; i++) {
+    const c = citations[i];
+    if (pageMatch && c.page_start === Number(pageMatch[1])) return i;
+    if (rowMatch && c.row_index === Number(rowMatch[1])) return i;
+  }
+  return -1;
+}
+
+function linkifyInlineCitations(markdown: string, citations: CitationItem[]): string {
+  if (!citations.length || !markdown.includes("[")) return markdown;
+  const codeSegments = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  return codeSegments
+    .map((seg, idx) => {
+      if (idx % 2 === 1) return seg;
+      return seg.replace(
+        /\[([^\]\n|]{2,120})\|([^\]\n]{1,80})\](?!\()/g,
+        (full, rawFile: string, rawLoc: string) => {
+          const matchedIdx = findMatchingCitationIndex(rawFile, rawLoc, citations);
+          if (matchedIdx < 0) return full;
+          return `[${rawLoc.trim()}](#cite-${matchedIdx})`;
+        }
+      );
+    })
+    .join("");
+}
+
+function buildStarterPrompts(
+  vaultFiles: VaultFileItem[]
+): { title: string; subtitle: string; query: string }[] {
+  const active = vaultFiles.filter((f) => !f.lifecycle_status || f.lifecycle_status === "active");
+  if (active.length === 0) return [];
+
+  const spreadsheets = active.filter(
+    (f) => f.track === "track_a" || f.file_ext === ".xlsx" || f.file_ext === ".csv"
+  );
+  const documents = active.filter(
+    (f) => f.track !== "track_a" && f.file_ext !== ".xlsx" && f.file_ext !== ".csv"
+  );
+
+  const prompts: { title: string; subtitle: string; query: string }[] = [];
+  if (spreadsheets.length > 0) {
+    const tab = spreadsheets[0];
+    prompts.push({
+      title: `Tra cứu bảng ${tab.title}`,
+      subtitle: "Liệt kê các trang tính hoặc nội dung chính trong bảng",
+      query: `Trong file ${tab.title}, liệt kê các trang tính chính và tóm tắt nội dung từng bảng.`,
+    });
+  }
+  if (documents.length > 0) {
+    const doc = documents[0];
+    prompts.push({
+      title: `Tóm tắt ${doc.title}`,
+      subtitle: "Cơ quan ban hành, ngày hiệu lực và đối tượng áp dụng",
+      query: `Tóm tắt nội dung chính, cơ quan ban hành và đối tượng áp dụng của tài liệu ${doc.title}.`,
+    });
+    if (doc.file_ext === ".pdf") {
+      prompts.push({
+        title: `Đếm danh mục trong ${doc.title}`,
+        subtitle: "Quét toàn bộ tài liệu để thống kê phụ lục hoặc danh mục",
+        query: `Trong phần phụ lục hoặc danh mục của ${doc.title} có bao nhiêu mục/mặt hàng?`,
+      });
+    }
+  }
+  if (spreadsheets.length > 0 && documents.length > 0) {
+    prompts.push({
+      title: "Đối chiếu đa nguồn",
+      subtitle: `Kết hợp ${documents[0].title} và ${spreadsheets[0].title}`,
+      query: `Tìm các nội dung liên quan giữa ${documents[0].title} và bảng ${spreadsheets[0].title}.`,
+    });
+  }
+  return prompts.slice(0, 4);
+}
+
+function MarkdownContent({
+  content,
+  citations,
+  onOpenCitation,
+}: {
+  content: string;
+  citations: CitationItem[];
+  onOpenCitation?: (index: number) => void;
+}) {
+  const rendered = citations.length > 0 ? linkifyInlineCitations(content, citations) : content;
+  return (
+    <div className="prose prose-sm dark:prose-invert max-w-none break-words text-[15px] leading-[1.68]">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          ...MARKDOWN_COMPONENTS,
+          a: ({ href, children, ...props }) => {
+            if (href && href.startsWith("#cite-") && onOpenCitation) {
+              const idx = Number.parseInt(href.slice(6), 10);
+              if (Number.isFinite(idx) && idx >= 0 && idx < citations.length) {
+                return (
+                  <button
+                    type="button"
+                    onClick={() => onOpenCitation(idx)}
+                    title={citations[idx]?.label}
+                    className="inline-flex items-center rounded border border-teal/35 bg-teal-tint/70 px-1.5 py-0 mx-0.5 text-xs font-medium text-teal-deep hover:bg-teal-tint hover:underline cursor-pointer align-baseline"
+                  >
+                    {children}
+                  </button>
+                );
+              }
+            }
+            return (
+              <a href={href} target="_blank" rel="noreferrer" {...props}>
+                {children}
+              </a>
+            );
+          },
+        }}
+      >
+        {rendered}
+      </ReactMarkdown>
+    </div>
+  );
+}
+
 function SlashCommandIcon({ kind }: { kind: SlashCommandOption["icon"] }) {
   if (kind === "memory") return <Brain className="h-4 w-4 text-primary shrink-0" />;
   if (kind === "list") return <List className="h-4 w-4 text-teal shrink-0" />;
@@ -183,7 +357,9 @@ function VerificationBadge({ verification }: { verification: VerificationResult 
 export function ChatWorkspace({
   session,
   messages,
-  selectedCollections,
+  vaultFiles,
+  selectedFiles,
+  onClearScope,
   pendingUserQuery,
   streamingText,
   streamingStatus,
@@ -206,6 +382,23 @@ export function ChatWorkspace({
   const [dismissedSlashDraft, setDismissedSlashDraft] = useState<string | null>(null);
   const [selectedSlashIdx, setSelectedSlashIdx] = useState(0);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [expandedCitations, setExpandedCitations] = useState<Record<string, boolean>>({});
+
+  const starterPrompts = buildStarterPrompts(vaultFiles);
+
+  const handleCopyAnswer = async (msgId: string, content: string) => {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedMsgId(msgId);
+      toast.success("Đã sao chép câu trả lời");
+      window.setTimeout(() => {
+        setCopiedMsgId((cur) => (cur === msgId ? null : cur));
+      }, 1800);
+    } catch {
+      toast.error("Không thể sao chép tự động");
+    }
+  };
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
@@ -332,18 +525,38 @@ export function ChatWorkspace({
             <h1 className="truncate text-sm font-semibold text-foreground">
               {session?.title ?? "MyRAG — Trợ lý tra cứu tài liệu"}
             </h1>
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
               <span>Phạm vi:</span>
-              {selectedCollections.length === 0 ? (
+              {selectedFiles.length === 0 ? (
                 <Badge variant="secondary" className="text-xs font-normal">
-                  Tất cả kho
+                  Tất cả tài liệu
                 </Badge>
               ) : (
-                selectedCollections.map((col) => (
-                  <Badge key={col} variant="secondary" className="text-xs font-normal">
-                    {col === "root" ? "Thư mục gốc" : col}
-                  </Badge>
-                ))
+                <>
+                  {selectedFiles.slice(0, 2).map((f) => (
+                    <Badge
+                      key={f.id}
+                      variant="secondary"
+                      className="text-xs font-normal max-w-[180px]"
+                      title={f.title}
+                    >
+                      <span className="truncate">{f.title}</span>
+                    </Badge>
+                  ))}
+                  {selectedFiles.length > 2 && (
+                    <Badge variant="secondary" className="text-xs font-normal">
+                      +{selectedFiles.length - 2} tệp khác
+                    </Badge>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onClearScope}
+                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+                    title="Quay lại tìm trên tất cả tài liệu"
+                  >
+                    <X className="h-3 w-3" /> Bỏ lọc
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -356,72 +569,167 @@ export function ChatWorkspace({
         className="flex-1 overflow-y-auto px-4 py-6 space-y-6"
       >
         {messages.length === 0 && !pendingUserQuery && !isStreaming && (
-          <div className="mx-auto max-w-xl rounded-lg border border-border bg-card p-6 text-center space-y-2.5 mt-8">
-            <Sparkles className="mx-auto h-6 w-6 text-primary" />
-            <h2 className="font-display text-base font-semibold text-foreground">
-              Hỏi đáp trực tiếp trên tài liệu của bạn
-            </h2>
-            <p className="text-sm text-muted-foreground leading-relaxed">
-              Đặt câu hỏi về văn bản, PDF scan hoặc bảng tính Excel trên máy. Mọi câu trả lời
-              đều kèm trích dẫn nguồn và trang/dòng gốc để bạn đối chiếu ngay.
-            </p>
-          </div>
-        )}
+          <div className="mx-auto max-w-2xl space-y-4 mt-6">
+            <div className="rounded-lg border border-border bg-card p-6 text-center space-y-2.5">
+              <Sparkles className="mx-auto h-6 w-6 text-primary" />
+              <h2 className="font-display text-base font-semibold text-foreground">
+                Hỏi đáp trực tiếp trên tài liệu của bạn
+              </h2>
+              <p className="text-sm text-muted-foreground leading-relaxed">
+                Đặt câu hỏi về văn bản, PDF scan hoặc bảng tính Excel trên máy. Mọi câu trả lời
+                đều kèm trích dẫn nguồn và trang/dòng gốc để bạn đối chiếu ngay.
+              </p>
+            </div>
 
-        {messages.map((m) => (
-          <div
-            key={m.id}
-            className={cn(
-              "mx-auto max-w-3xl flex flex-col gap-2.5",
-              m.role === "user" ? "items-end" : "items-start border-b border-border/50 pb-5 last:border-b-0"
-            )}
-          >
-            {m.role === "user" ? (
-              <div className="rounded-lg bg-primary px-4 py-2.5 text-[15px] leading-relaxed text-primary-foreground max-w-[82%]">
-                <p className="whitespace-pre-wrap">{m.content}</p>
-              </div>
-            ) : (
-              <div className="w-full text-[15px] leading-[1.68] text-foreground">
-                <div className="prose prose-sm dark:prose-invert max-w-none break-words text-[15px] leading-[1.68]">
-                  <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
-                    {m.content}
-                  </ReactMarkdown>
-                </div>
-              </div>
-            )}
-
-            {m.role === "assistant" && (m.citations?.length > 0 || m.metadata?.verification) && (
-              <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                {m.metadata?.verification && (
-                  <VerificationBadge verification={m.metadata.verification} />
-                )}
-                {m.citations?.map((c, idx) => (
+            {starterPrompts.length > 0 && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {starterPrompts.map((item) => (
                   <button
-                    key={`${m.id}-${c.chunk_id}-${idx}`}
+                    key={item.title}
                     type="button"
-                    onClick={() => onSelectCitation(c)}
-                    title={c.label}
-                    className={cn(
-                      "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors",
-                      selectedChunkId === c.chunk_id
-                        ? "border-teal/45 bg-teal-tint text-teal-deep font-medium"
-                        : "border-border bg-card hover:bg-accent text-muted-foreground hover:text-foreground"
-                    )}
+                    onClick={() => onSendMessage(item.query)}
+                    className="group rounded-lg border border-border bg-card p-3.5 text-left transition-colors hover:bg-accent/60 hover:border-fern/40 cursor-pointer"
                   >
-                    {c.is_conflict ? (
-                      <AlertTriangle className="h-3.5 w-3.5 text-warn shrink-0" />
-                    ) : c.source_type === "tabular" ? (
-                      <Table2 className="h-3.5 w-3.5 text-teal shrink-0" />
-                    ) : (
-                      <BookOpen className="h-3.5 w-3.5 text-teal shrink-0" />
-                    )}
-                    <span className="truncate max-w-[260px]">{c.label}</span>
+                    <div className="text-xs font-semibold text-foreground truncate">
+                      {item.title}
+                    </div>
+                    <p className="mt-1 text-xs text-muted-foreground line-clamp-2">
+                      {item.subtitle}
+                    </p>
                   </button>
                 ))}
               </div>
             )}
           </div>
-        ))}
+        )}
+
+        {messages.map((m, msgIdx) => {
+          const isLastAssistant =
+            m.role === "assistant" && msgIdx === messages.length - 1;
+          const prevUserMsg =
+            msgIdx > 0 && messages[msgIdx - 1]?.role === "user"
+              ? messages[msgIdx - 1]
+              : null;
+          const isCitExpanded = Boolean(expandedCitations[m.id]);
+          const allCits = m.citations ?? [];
+          const visibleCits = isCitExpanded ? allCits : allCits.slice(0, 5);
+          const hiddenCitCount = Math.max(0, allCits.length - visibleCits.length);
+
+          return (
+            <div
+              key={m.id}
+              className={cn(
+                "mx-auto max-w-3xl flex flex-col gap-2.5",
+                m.role === "user"
+                  ? "items-end"
+                  : "items-start border-b border-border/50 pb-5 last:border-b-0"
+              )}
+            >
+              {m.role === "user" ? (
+                <div className="rounded-lg bg-primary px-4 py-2.5 text-[15px] leading-relaxed text-primary-foreground max-w-[82%]">
+                  <p className="whitespace-pre-wrap">{m.content}</p>
+                </div>
+              ) : (
+                <>
+                  <div className="w-full text-[15px] leading-[1.68] text-foreground">
+                    <MarkdownContent
+                      content={m.content}
+                      citations={allCits}
+                      onOpenCitation={(citIdx) => onSelectCitation(allCits, citIdx)}
+                    />
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5 w-full">
+                    {m.metadata?.verification && (
+                      <VerificationBadge verification={m.metadata.verification} />
+                    )}
+
+                    {visibleCits.map((c, idx) => {
+                      const loc = formatCitationLocation(c);
+                      const isActiveCit = selectedChunkId === c.chunk_id;
+                      return (
+                        <button
+                          key={`${m.id}-${c.chunk_id}-${idx}`}
+                          type="button"
+                          onClick={() => onSelectCitation(allCits, idx)}
+                          title={c.label}
+                          className={cn(
+                            "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors",
+                            isActiveCit
+                              ? "border-teal/45 bg-teal-tint text-teal-deep font-medium"
+                              : "border-border bg-card hover:bg-accent text-muted-foreground hover:text-foreground"
+                          )}
+                        >
+                          {c.is_conflict ? (
+                            <AlertTriangle className="h-3.5 w-3.5 text-warn shrink-0" />
+                          ) : c.source_type === "tabular" ? (
+                            <Table2 className="h-3.5 w-3.5 text-teal shrink-0" />
+                          ) : (
+                            <BookOpen className="h-3.5 w-3.5 text-teal shrink-0" />
+                          )}
+                          <span className="truncate max-w-[145px]">{c.title}</span>
+                          {loc && loc !== c.title && (
+                            <span className="shrink-0 font-medium text-foreground/90">
+                              · {loc}
+                            </span>
+                          )}
+                        </button>
+                      );
+                    })}
+
+                    {allCits.length > 5 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedCitations((prev) => ({
+                            ...prev,
+                            [m.id]: !prev[m.id],
+                          }))
+                        }
+                        className="inline-flex items-center rounded-md border border-border bg-muted/40 px-2.5 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
+                      >
+                        {isCitExpanded ? "Thu gọn" : `Xem thêm ${hiddenCitCount} nguồn`}
+                      </button>
+                    )}
+
+                    <div className="ml-auto flex items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs gap-1 text-muted-foreground hover:text-foreground"
+                        onClick={() => void handleCopyAnswer(m.id, m.content)}
+                        title="Sao chép câu trả lời"
+                      >
+                        {copiedMsgId === m.id ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-primary" /> Đã chép
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3.5 w-3.5" /> Sao chép
+                          </>
+                        )}
+                      </Button>
+                      {isLastAssistant && prevUserMsg && !isStreaming && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-7 px-2 text-xs gap-1 text-muted-foreground hover:text-foreground"
+                          onClick={() => onSendMessage(prevUserMsg.content)}
+                          title="Hỏi lại câu hỏi này"
+                        >
+                          <RotateCw className="h-3.5 w-3.5" /> Hỏi lại
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          );
+        })}
 
         {pendingUserQuery && (
           <div className="mx-auto max-w-3xl flex flex-col items-end">
