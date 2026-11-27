@@ -60,19 +60,34 @@ def norm_unicode_for_fts(text: str) -> str:
     return stripped.lower()
 
 
-def safe_fts_unicode_query(query: str, max_terms: int = 12) -> str | None:
+def safe_fts_unicode_query(query: str, max_terms: int = 16) -> str | None:
     """Convert raw user query into a safe `OR`-joined FTS5 unicode61 query string."""
     norm = norm_unicode_for_fts(query)
     terms = [tok for tok in _TOKEN_RE.findall(norm) if len(tok) >= 2]
-    deduped = list(dict.fromkeys(terms))[:max_terms]
+    deduped = list(dict.fromkeys(terms))
     if not deduped:
         return None
-    return " OR ".join(f'"{t}"' for t in deduped)
+    digit_terms = [t for t in deduped if any(ch.isdigit() for ch in t)]
+    other_terms = [t for t in deduped if not any(ch.isdigit() for ch in t)]
+    prioritized = (digit_terms + other_terms)[:max_terms]
+    return " OR ".join(f'"{t}"' for t in prioritized)
 
 
-def safe_fts_trigram_terms(query: str, max_terms: int = 6) -> list[str]:
-    """Extract quoted trigram terms (>= 3 chars) safe for SQLite FTS5 trigram MATCH."""
+def safe_fts_trigram_terms(query: str, max_terms: int = 8) -> list[str]:
+    """Extract quoted trigram terms (>= 3 chars) prioritizing numeric/code identifiers."""
     cleaned = re.sub(r'["\'\(\)\*\:\^\{\}\[\]]', " ", query)
-    candidates = [part.strip() for part in cleaned.split() if len(part.strip()) >= 3]
-    deduped = list(dict.fromkeys(candidates))[:max_terms]
-    return [f'"{term.replace(chr(34), "")}"' for term in deduped]
+    candidates: list[str] = []
+    for raw_part in cleaned.split():
+        part = raw_part.strip(".,;:!?")
+        if len(part) >= 3:
+            candidates.append(part)
+    deduped = list(dict.fromkeys(candidates))
+    digit_terms = [t for t in deduped if any(ch.isdigit() for ch in t)]
+    longer_terms = [
+        t for t in deduped if not any(ch.isdigit() for ch in t) and len(t) >= 4
+    ]
+    short_terms = [
+        t for t in deduped if not any(ch.isdigit() for ch in t) and len(t) < 4
+    ]
+    prioritized = (digit_terms + longer_terms + short_terms)[:max_terms]
+    return [f'"{term.replace(chr(34), "")}"' for term in prioritized]

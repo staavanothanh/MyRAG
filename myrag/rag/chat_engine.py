@@ -30,6 +30,7 @@ from myrag.db.store import LocalStore, RetrievedChunk
 from myrag.exceptions import ExternalServiceError, RateLimitError
 from myrag.rag.conflict_resolver import ConflictResolver
 from myrag.rag.memory_manager import MemoryManager
+from myrag.rag.query_planner import QueryPlan, QueryPlanner
 from myrag.rag.tabular_query import TabularEvidence, TabularLookupBundle, TabularQueryEngine
 from myrag.rag.tree_navigator import TreeNavigator
 from myrag.rag.verifier import AnswerVerifier
@@ -130,6 +131,7 @@ def _build_rag_messages(
     conflicting: list[JudgedPassage],
     tabular_evidences: list[TabularEvidence],
     user_memories: list[dict[str, Any]] | None = None,
+    query_plan: QueryPlan | None = None,
 ) -> list[dict[str, str]]:
     ctx_parts: list[str] = []
     if user_memories:
@@ -138,6 +140,17 @@ def _build_rag_messages(
             "[USER_MEMORY — Ngữ cảnh/sở thích cá nhân, KHÔNG dùng để ghi đè số liệu tài liệu]\n"
             + "\n".join(mem_lines)
         )
+    if query_plan is not None:
+        strategy_lines = [
+            f"- Ý định truy vấn (`intent`): {query_plan.intent}",
+            f"- Câu hỏi đầy đủ ngữ cảnh: {query_plan.standalone_query}",
+        ]
+        if query_plan.reasoning:
+            strategy_lines.append(f"- Chiến lược tìm kiếm: {query_plan.reasoning}")
+        if query_plan.target_files:
+            strategy_lines.append(f"- Tài liệu mục tiêu: {', '.join(query_plan.target_files)}")
+        ctx_parts.append("[SEARCH_STRATEGY]\n" + "\n".join(strategy_lines))
+
     if tabular_evidences:
         tab_lines = [ev.summary_line for ev in tabular_evidences[:25]]
         ctx_parts.append("[TABULAR_RESULTS]\n" + "\n".join(tab_lines))
@@ -151,6 +164,21 @@ def _build_rag_messages(
         ]
         ctx_parts.append("[CONFLICTING_EVIDENCE]\n" + "\n\n---\n\n".join(conf_blocks))
 
+    allowed_labels = list(
+        dict.fromkeys(
+            [
+                *[ev.label for ev in tabular_evidences[:25]],
+                *[_citation_label(j.chunk) for j in accepted],
+                *[_citation_label(j.chunk) for j in conflicting],
+            ]
+        )
+    )
+    if allowed_labels:
+        ctx_parts.append(
+            "[ALLOWED_CITATIONS — Chỉ sử dụng đúng các nhãn dưới đây khi trích dẫn]\n"
+            + "\n".join(f"- [{lbl}]" for lbl in allowed_labels)
+        )
+
     system_prompt = (
         "Bạn là trợ lý MyRAG trả lời chính xác dựa trên bằng chứng cục bộ.\n"
         "QUY TẮC BẮT BUỘC:\n"
@@ -162,10 +190,12 @@ def _build_rag_messages(
         "không bao giờ dùng nó để thay đổi số liệu hoặc quy định trong tài liệu gốc.\n"
         "4. Mọi luận điểm hoặc số liệu quan trọng phải gắn trích dẫn inline dạng "
         "`[Tên file | Trang X]`, `[Tên file | Sheet S, Dòng R]`, hoặc `[Tên file | Dòng L1-L2]` "
-        "khớp chính xác với nhãn nguồn.\n"
+        "khớp CHÍNH XÁC với danh sách trong [ALLOWED_CITATIONS].\n"
         "5. Nếu [CONFLICTING_EVIDENCE] có điểm mâu thuẫn với giả định trong câu hỏi "
         "hoặc giữa các nguồn, hãy nêu rõ sự khác biệt kèm trích dẫn từng nguồn.\n"
-        "6. Trả lời bằng ngôn ngữ của câu hỏi."
+        "6. Khi [SEARCH_STRATEGY] có intent = `enumerate`, hãy tổng hợp theo nhóm/mục "
+        "có hệ thống từ toàn bộ các trang bằng chứng và nêu rõ phạm vi trang đã tổng hợp.\n"
+        "7. Trả lời bằng ngôn ngữ của câu hỏi."
     )
 
     messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
@@ -193,6 +223,7 @@ class UnifiedChatRAG:
         memory_manager: MemoryManager | None = None,
         conflict_resolver: ConflictResolver | None = None,
         tree_navigator: TreeNavigator | None = None,
+        query_planner: QueryPlanner | None = None,
         initial_top_k: int = 20,
         retry_top_k: int = 50,
     ) -> None:
@@ -205,6 +236,7 @@ class UnifiedChatRAG:
         self.memory_manager = memory_manager
         self.conflict_resolver = conflict_resolver
         self.tree_navigator = tree_navigator
+        self.query_planner = query_planner
         self.initial_top_k = initial_top_k
         self.retry_top_k = retry_top_k
 
@@ -243,6 +275,8 @@ class UnifiedChatRAG:
         query_vec: list[float],
         collections: list[str] | None,
         thresholds: SystemOneThresholds | None,
+        file_ids: list[str] | None = None,
+        max_accepted_override: int | None = None,
     ) -> tuple[Chot2Decision, int, list[float]]:
         decision = Chot2Decision(
             accepted=[], conflicting=[], rejected=[], latency_ms=0.0, model=self.judge.adapter.model
@@ -251,7 +285,10 @@ class UnifiedChatRAG:
             return decision, 0, query_vec
 
         decision = await self.judge.classify_passages(
-            clean_query, candidates, thresholds=thresholds
+            clean_query,
+            candidates,
+            thresholds=thresholds,
+            max_accepted_override=max_accepted_override,
         )
         await self.store.log_system_one_telemetry(
             session_id=session_id,
@@ -270,13 +307,17 @@ class UnifiedChatRAG:
                 clean_query,
                 query_vec,
                 collections=collections,
+                file_ids=file_ids or None,
                 top_k=self.retry_top_k,
             )
             seen_ids = {c.chunk_id for c in candidates}
             unseen = [c for c in wider if c.chunk_id not in seen_ids]
             if unseen:
                 decision = await self.judge.classify_passages(
-                    clean_query, unseen, thresholds=thresholds
+                    clean_query,
+                    unseen,
+                    thresholds=thresholds,
+                    max_accepted_override=max_accepted_override,
                 )
                 await self.store.log_system_one_telemetry(
                     session_id=session_id,
@@ -316,6 +357,155 @@ class UnifiedChatRAG:
             collections=collections,
             thresholds=thresholds,
         )
+
+    async def _retrieve_with_plan(
+        self,
+        *,
+        session_id: str,
+        plan: QueryPlan,
+        target_file_ids: list[str],
+        collections: list[str] | None,
+        thresholds: SystemOneThresholds | None,
+    ) -> tuple[Chot2Decision, int, list[float]]:
+        terms_to_embed = [plan.standalone_query, *(s.term for s in plan.searches)]
+        vecs = await self.embedder.embed(terms_to_embed)
+        main_vec = vecs[0]
+        search_vecs = vecs[1:]
+
+        is_enum = plan.intent == "enumerate"
+        per_search_k = max(10, self.initial_top_k) if not is_enum else max(16, self.initial_top_k)
+        search_tasks = [
+            self.store.hybrid_search(
+                search.term,
+                vec,
+                collections=collections,
+                file_ids=target_file_ids or None,
+                top_k=per_search_k,
+            )
+            for search, vec in zip(plan.searches, search_vecs, strict=True)
+        ]
+        per_search_results = await asyncio.gather(*search_tasks)
+
+        merged_by_id: dict[int, RetrievedChunk] = {}
+        for batch in per_search_results:
+            for ch in batch:
+                prev = merged_by_id.get(ch.chunk_id)
+                if prev is None or ch.rrf_score > prev.rrf_score:
+                    merged_by_id[ch.chunk_id] = ch
+
+        if target_file_ids and len(merged_by_id) < 4:
+            fallback_hits = await self.store.hybrid_search(
+                plan.standalone_query,
+                main_vec,
+                collections=collections,
+                top_k=self.initial_top_k,
+            )
+            for ch in fallback_hits:
+                merged_by_id.setdefault(ch.chunk_id, ch)
+
+        if is_enum and target_file_ids:
+            sampled = await self.store.sample_chunks_for_files(target_file_ids, limit=24)
+            for ch in sampled:
+                merged_by_id.setdefault(ch.chunk_id, ch)
+
+        max_cand = 32 if is_enum else 24
+        accepted_cap = 16 if is_enum else 10
+        candidates = sorted(merged_by_id.values(), key=lambda c: -c.rrf_score)[:max_cand]
+        decision, cand_count, main_vec = await self._classify_and_log_chunks(
+            session_id=session_id,
+            clean_query=plan.standalone_query,
+            candidates=candidates,
+            query_vec=main_vec,
+            collections=collections,
+            thresholds=thresholds,
+            file_ids=target_file_ids or None,
+            max_accepted_override=accepted_cap,
+        )
+
+        # Atomic per-sub-search Chốt 2 fallback when combined multi-part query splits evidence
+        if not decision.accepted and not decision.conflicting and len(plan.searches) >= 2:
+            sub_acc: dict[int, JudgedPassage] = {}
+            sub_conf: dict[int, JudgedPassage] = {}
+            for search, batch in zip(plan.searches, per_search_results, strict=True):
+                sub_cands = batch[:8]
+                if not sub_cands:
+                    continue
+                sub_q = (
+                    f"{search.term} — {search.instructions}"
+                    if search.instructions
+                    else search.term
+                )
+                sub_dec = await self.judge.classify_passages(
+                    sub_q,
+                    sub_cands,
+                    thresholds=thresholds,
+                    max_accepted_override=6,
+                )
+                await self.store.log_system_one_telemetry(
+                    session_id=session_id,
+                    query=sub_q,
+                    gate="chot2_subquery",
+                    model=sub_dec.model,
+                    candidate_count=len(sub_cands),
+                    accepted_count=len(sub_dec.accepted),
+                    conflicting_count=len(sub_dec.conflicting),
+                    rejected_count=len(sub_dec.rejected),
+                    latency_ms=sub_dec.latency_ms,
+                    metadata=self._telemetry_score_summary(sub_dec, retry=False),
+                )
+                for j in sub_dec.accepted:
+                    prev_acc = sub_acc.get(j.chunk.chunk_id)
+                    if prev_acc is None or j.evidence > prev_acc.evidence:
+                        sub_acc[j.chunk.chunk_id] = j
+                for j in sub_dec.conflicting:
+                    prev_conf = sub_conf.get(j.chunk.chunk_id)
+                    if prev_conf is None or j.evidence > prev_conf.evidence:
+                        sub_conf[j.chunk.chunk_id] = j
+
+            if sub_acc or sub_conf:
+                decision = Chot2Decision(
+                    accepted=sorted(sub_acc.values(), key=lambda x: -x.evidence)[:accepted_cap],
+                    conflicting=sorted(sub_conf.values(), key=lambda x: -x.evidence)[:3],
+                    rejected=decision.rejected,
+                    latency_ms=decision.latency_ms,
+                    model=decision.model,
+                )
+
+        # Enrich headingless continuation pages (tables spanning multiple pages) with parent heading
+        if decision.accepted:
+            existing_ids = {j.chunk.chunk_id for j in [*decision.accepted, *decision.conflicting]}
+            added_parents = 0
+            for j in list(decision.accepted):
+                if added_parents >= 2 or len(decision.accepted) >= accepted_cap:
+                    break
+                page_start = j.chunk.page_start
+                if page_start is None or page_start <= 1:
+                    continue
+                first_lines = [ln.strip() for ln in j.chunk.content.splitlines()[:6] if ln.strip()]
+                has_heading = any(
+                    ln.startswith("#")
+                    or (ln.startswith("**") and ln.endswith("**") and len(ln) >= 6)
+                    for ln in first_lines
+                )
+                if has_heading:
+                    continue
+                parent = await self.store.find_preceding_heading_chunk(j.chunk.file_id, page_start)
+                if parent is not None and parent.chunk_id not in existing_ids:
+                    existing_ids.add(parent.chunk_id)
+                    decision.accepted.append(
+                        JudgedPassage(
+                            chunk=parent,
+                            relevance=j.relevance,
+                            evidence=j.evidence,
+                            contradiction=0.0,
+                            injection=0.0,
+                            verdict="accepted",
+                            reason="parent_section_context",
+                        )
+                    )
+                    added_parents += 1
+
+        return decision, cand_count, main_vec
 
     async def _retrieve_tree_plus_hybrid(
         self,
@@ -604,7 +794,44 @@ class UnifiedChatRAG:
             )
             return
 
-        # Retrieval stage according to Chốt 1 route
+        # Query Strategy Planner (`ask/entry` inspired) before Retrieval
+        query_plan: QueryPlan | None = None
+        target_file_ids: list[str] = []
+        effective_route = chot1.route
+        effective_query = clean_query
+        if self.query_planner is not None:
+            yield ChatStreamEvent(
+                event="status",
+                data={"message": "Đang phân tích ý định & lập chiến lược tìm kiếm…"},
+            )
+            vault_files = await self.store.list_vault_files()
+            if collections:
+                allowed_cols = set(collections)
+                vault_files = [f for f in vault_files if f.get("collection") in allowed_cols]
+            query_plan = await self.query_planner.plan(
+                query=clean_query,
+                recent_history=recent_hist,
+                vault_files=vault_files,
+            )
+            effective_query = query_plan.standalone_query
+            if query_plan.target_files:
+                target_set = set(query_plan.target_files)
+                matched_files = [
+                    f
+                    for f in vault_files
+                    if f.get("title") in target_set
+                    and f.get("lifecycle_status", "active") == "active"
+                ]
+                target_file_ids = [str(f["id"]) for f in matched_files]
+                target_tracks = {str(f.get("track", "")) for f in matched_files}
+                if (
+                    effective_route == "tabular_sql"
+                    and target_file_ids
+                    and "track_a" not in target_tracks
+                ):
+                    effective_route = "hybrid_chunks"
+
+        # Retrieval stage according to Chốt 1 route + QueryPlan
         decision = Chot2Decision(
             accepted=[], conflicting=[], rejected=[], latency_ms=0.0, model=self.judge.adapter.model
         )
@@ -612,38 +839,57 @@ class UnifiedChatRAG:
         candidate_count = 0
         query_vec: list[float] | None = None
 
-        if chot1.route == "tabular_sql" and self.tabular_engine is not None:
+        if effective_route == "tabular_sql" and self.tabular_engine is not None:
             yield ChatStreamEvent(
                 event="status", data={"message": "Đang truy vấn dữ liệu bảng biểu (DuckDB)…"}
             )
-            tab_bundle = await self.tabular_engine.query(clean_query, collections=collections)
+            tab_bundle = await self.tabular_engine.query(effective_query, collections=collections)
             if not tab_bundle.evidences:
                 yield ChatStreamEvent(
                     event="status",
                     data={"message": "Không thấy dòng bảng khớp, chuyển sang tìm kiếm văn bản…"},
                 )
-                decision, candidate_count, query_vec = await self._retrieve_and_filter_chunks(
-                    session_id=session_id,
-                    clean_query=clean_query,
-                    collections=collections,
-                    thresholds=thresholds,
-                )
-        elif chot1.route == "multi_source_hybrid" and self.tabular_engine is not None:
+                if query_plan is not None:
+                    decision, candidate_count, query_vec = await self._retrieve_with_plan(
+                        session_id=session_id,
+                        plan=query_plan,
+                        target_file_ids=target_file_ids,
+                        collections=collections,
+                        thresholds=thresholds,
+                    )
+                else:
+                    decision, candidate_count, query_vec = await self._retrieve_and_filter_chunks(
+                        session_id=session_id,
+                        clean_query=effective_query,
+                        collections=collections,
+                        thresholds=thresholds,
+                    )
+        elif effective_route == "multi_source_hybrid" and self.tabular_engine is not None:
             yield ChatStreamEvent(
                 event="status",
                 data={"message": "Đang truy xuất song song DuckDB & Hybrid Search + Chốt 2…"},
             )
-            tab_task = self.tabular_engine.query(clean_query, collections=collections)
-            chunk_task = self._retrieve_and_filter_chunks(
-                session_id=session_id,
-                clean_query=clean_query,
-                collections=collections,
-                thresholds=thresholds,
+            tab_task = self.tabular_engine.query(effective_query, collections=collections)
+            chunk_task = (
+                self._retrieve_with_plan(
+                    session_id=session_id,
+                    plan=query_plan,
+                    target_file_ids=target_file_ids,
+                    collections=collections,
+                    thresholds=thresholds,
+                )
+                if query_plan is not None
+                else self._retrieve_and_filter_chunks(
+                    session_id=session_id,
+                    clean_query=effective_query,
+                    collections=collections,
+                    thresholds=thresholds,
+                )
             )
             tab_bundle, (decision, candidate_count, query_vec) = await asyncio.gather(
                 tab_task, chunk_task
             )
-        elif chot1.route == "structured_doc_tree" and self.tree_navigator is not None:
+        elif effective_route == "structured_doc_tree" and self.tree_navigator is not None:
             yield ChatStreamEvent(
                 event="status",
                 data={
@@ -652,7 +898,7 @@ class UnifiedChatRAG:
             )
             decision, candidate_count, query_vec = await self._retrieve_tree_plus_hybrid(
                 session_id=session_id,
-                clean_query=clean_query,
+                clean_query=effective_query,
                 collections=collections,
                 thresholds=thresholds,
             )
@@ -660,12 +906,21 @@ class UnifiedChatRAG:
             yield ChatStreamEvent(
                 event="status", data={"message": "Đang tìm kiếm & lọc bằng chứng (System One)…"}
             )
-            decision, candidate_count, query_vec = await self._retrieve_and_filter_chunks(
-                session_id=session_id,
-                clean_query=clean_query,
-                collections=collections,
-                thresholds=thresholds,
-            )
+            if query_plan is not None:
+                decision, candidate_count, query_vec = await self._retrieve_with_plan(
+                    session_id=session_id,
+                    plan=query_plan,
+                    target_file_ids=target_file_ids,
+                    collections=collections,
+                    thresholds=thresholds,
+                )
+            else:
+                decision, candidate_count, query_vec = await self._retrieve_and_filter_chunks(
+                    session_id=session_id,
+                    clean_query=effective_query,
+                    collections=collections,
+                    thresholds=thresholds,
+                )
 
         # Mark any evidence belonging to a pending doc conflict as Conflicting Evidence
         pending_fids = await self.store.list_pending_conflict_file_ids()
@@ -725,19 +980,21 @@ class UnifiedChatRAG:
         )
 
         rag_messages = _build_rag_messages(
-            user_query=clean_query,
+            user_query=effective_query,
             history=prior_messages,
             accepted=decision.accepted,
             conflicting=decision.conflicting,
             tabular_evidences=tab_bundle.evidences,
             user_memories=recalled_memories,
+            query_plan=query_plan,
         )
 
+        synth_max_tokens = 2400 if (query_plan and query_plan.intent == "enumerate") else 1536
         tokens = []
         async for piece in self.llm.stream_complete(
             rag_messages,
             temperature=0.0,
-            max_tokens=1536,
+            max_tokens=synth_max_tokens,
             reasoning_enabled=reasoning_enabled,
         ):
             tokens.append(piece)
@@ -764,7 +1021,7 @@ class UnifiedChatRAG:
             try:
                 vrep = await self.verifier.verify(
                     session_id=session_id,
-                    question=clean_query,
+                    question=effective_query,
                     answer=full_answer,
                     citations=citations_payload,
                     risk_threshold=(thresholds.verification_risk_max if thresholds else None),

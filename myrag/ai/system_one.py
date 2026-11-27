@@ -133,7 +133,11 @@ CHOT3_QUESTIONS: dict[str, dict[str, str]] = {
     },
     "declines": {
         "type": "noul",
-        "instructions": "Does `answer` decline or state that the evidence is insufficient?",
+        "instructions": (
+            "Does `answer` refuse to answer or explicitly state that the documents lack enough "
+            "information to answer `question` (as opposed to providing factual answers or "
+            "quoting rules from `evidence`)?"
+        ),
     },
     "supported": {
         "type": "noul",
@@ -636,6 +640,7 @@ class SystemOneJudge:
         candidates: list[RetrievedChunk],
         *,
         thresholds: SystemOneThresholds | None = None,
+        max_accepted_override: int | None = None,
     ) -> Chot2Decision:
         if not candidates:
             return Chot2Decision(
@@ -708,10 +713,15 @@ class SystemOneJudge:
             )
 
         judged = await asyncio.gather(*(_eval_one(c) for c in candidates))
+        accepted_cap = (
+            max(1, max_accepted_override)
+            if max_accepted_override is not None
+            else self.max_accepted
+        )
         accepted = sorted(
             [j for j in judged if j.verdict == "accepted"],
             key=lambda item: -item.evidence,
-        )[: self.max_accepted]
+        )[:accepted_cap]
         conflicting = sorted(
             [j for j in judged if j.verdict == "conflicting"],
             key=lambda item: -item.evidence,
@@ -732,12 +742,13 @@ class SystemOneJudge:
         question: str,
         evidence_items: list[dict[str, str]],
         answer: str,
+        has_matched_citations: bool = False,
     ) -> Chot3JudgeScores:
         """Chốt 3: measure groundedness and citation accuracy against accepted evidence."""
         t0 = time.perf_counter()
         state = {
             "question": question,
-            "evidence": evidence_items[:8],
+            "evidence": evidence_items[:16],
             "answer": answer[:4000],
         }
         scores = await self.adapter.ask(state, CHOT3_QUESTIONS)
@@ -746,7 +757,10 @@ class SystemOneJudge:
         supported = scores["supported"]
         cit_sup = scores["citation_supports_claim"]
 
-        if declines >= 0.50:
+        effective_decline = declines >= 0.70 and not (
+            has_matched_citations and supported >= 0.70 and cit_sup >= 0.70
+        )
+        if effective_decline:
             risk = answerable
         else:
             risk = max(1.0 - supported, 1.0 - cit_sup)

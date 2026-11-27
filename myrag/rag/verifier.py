@@ -136,11 +136,15 @@ class AnswerVerifier:
     ) -> VerificationReport:
         active_risk = self.risk_threshold if risk_threshold is None else risk_threshold
         code_res = check_inline_citations(answer, citations)
-        tabular_cits = [c for c in citations if c.get("source_type") == "tabular"][:5]
-        chunk_cits = [c for c in citations if c.get("source_type") != "tabular"][:5]
-        balanced_cits = [*tabular_cits, *chunk_cits]
+        tabular_cits = [c for c in citations if c.get("source_type") == "tabular"][:8]
+        chunk_cits = [c for c in citations if c.get("source_type") != "tabular"][:16]
+        balanced_cits = [*tabular_cits, *chunk_cits][:16]
+        excerpt_limit = 750 if len(balanced_cits) > 8 else 1200
         evidence_items = [
-            {"label": str(c.get("label", "")), "excerpt": str(c.get("content", ""))[:1200]}
+            {
+                "label": str(c.get("label", "")),
+                "excerpt": str(c.get("content", ""))[:excerpt_limit],
+            }
             for c in balanced_cits
         ]
 
@@ -149,6 +153,7 @@ class AnswerVerifier:
             question=question,
             evidence_items=evidence_items,
             answer=answer,
+            has_matched_citations=(code_res.matched_count > 0 and not code_res.unmatched_labels),
         )
 
         if code_res.unmatched_labels:

@@ -487,13 +487,17 @@ class LocalStore:
         query_embedding: list[float],
         collections: list[str] | None,
         top_k: int,
+        file_ids: list[str] | None = None,
     ) -> list[RetrievedChunk]:
         conn = self._connect()
         try:
             rrf_scores: dict[int, float] = {}
             scoped = [c for c in (collections or []) if c]
+            scoped_fids = [fid for fid in (file_ids or []) if fid]
             scope_placeholders = ",".join("?" for _ in scoped)
-            vec_limit = max(top_k * 8 if scoped else top_k * 2, 160 if scoped else 32)
+            fid_placeholders = ",".join("?" for _ in scoped_fids)
+            is_narrowed = bool(scoped or scoped_fids)
+            vec_limit = max(top_k * 8 if is_narrowed else top_k * 2, 160 if is_narrowed else 32)
 
             vec_rows = conn.execute(
                 "SELECT rowid FROM chunks_vec WHERE embedding MATCH ? ORDER BY distance LIMIT ?",
@@ -503,29 +507,33 @@ class LocalStore:
                 rid = int(row["rowid"])
                 rrf_scores[rid] = rrf_scores.get(rid, 0.0) + 1.0 / (60 + rank)
 
+            filter_clauses: list[str] = ["vf.lifecycle_status = 'active'"]
+            filter_params: list[Any] = []
+            if scoped:
+                filter_clauses.append(f"vf.collection IN ({scope_placeholders})")
+                filter_params.extend(scoped)
+            if scoped_fids:
+                filter_clauses.append(f"vf.id IN ({fid_placeholders})")
+                filter_params.extend(scoped_fids)
+            join_where = " AND ".join(filter_clauses)
+
             fts_limit = max(top_k * 2, 30)
             unicode_q = safe_fts_unicode_query(query)
             if unicode_q:
                 try:
-                    if scoped:
-                        u_rows = conn.execute(
-                            f"""
-                            SELECT f.rowid AS rid
-                            FROM chunks_fts_unicode f
-                            JOIN chunks c ON c.id = f.rowid
-                            JOIN vault_files vf ON vf.id = c.file_id
-                            WHERE chunks_fts_unicode MATCH ?
-                              AND vf.collection IN ({scope_placeholders})
-                            LIMIT ?
-                            """,
-                            (unicode_q, *scoped, fts_limit),
-                        ).fetchall()
-                    else:
-                        u_rows = conn.execute(
-                            "SELECT rowid AS rid FROM chunks_fts_unicode "
-                            "WHERE chunks_fts_unicode MATCH ? LIMIT ?",
-                            (unicode_q, fts_limit),
-                        ).fetchall()
+                    u_rows = conn.execute(
+                        f"""
+                        SELECT f.rowid AS rid
+                        FROM chunks_fts_unicode f
+                        JOIN chunks c ON c.id = f.rowid
+                        JOIN vault_files vf ON vf.id = c.file_id
+                        WHERE chunks_fts_unicode MATCH ?
+                          AND {join_where}
+                        ORDER BY f.rank
+                        LIMIT ?
+                        """,
+                        (unicode_q, *filter_params, fts_limit),
+                    ).fetchall()
                     for rank, row in enumerate(u_rows, 1):
                         rid = int(row["rid"])
                         rrf_scores[rid] = rrf_scores.get(rid, 0.0) + 1.0 / (60 + rank)
@@ -534,28 +542,23 @@ class LocalStore:
 
             for term in safe_fts_trigram_terms(query):
                 try:
-                    if scoped:
-                        t_rows = conn.execute(
-                            f"""
-                            SELECT f.rowid AS rid
-                            FROM chunks_fts_trigram f
-                            JOIN chunks c ON c.id = f.rowid
-                            JOIN vault_files vf ON vf.id = c.file_id
-                            WHERE chunks_fts_trigram MATCH ?
-                              AND vf.collection IN ({scope_placeholders})
-                            LIMIT ?
-                            """,
-                            (term, *scoped, max(12, top_k)),
-                        ).fetchall()
-                    else:
-                        t_rows = conn.execute(
-                            "SELECT rowid AS rid FROM chunks_fts_trigram "
-                            "WHERE chunks_fts_trigram MATCH ? LIMIT ?",
-                            (term, max(12, top_k)),
-                        ).fetchall()
+                    t_rows = conn.execute(
+                        f"""
+                        SELECT f.rowid AS rid
+                        FROM chunks_fts_trigram f
+                        JOIN chunks c ON c.id = f.rowid
+                        JOIN vault_files vf ON vf.id = c.file_id
+                        WHERE chunks_fts_trigram MATCH ?
+                          AND {join_where}
+                        ORDER BY f.rank
+                        LIMIT ?
+                        """,
+                        (term, *filter_params, max(12, top_k)),
+                    ).fetchall()
+                    term_weight = 4.0 if any(ch.isdigit() for ch in term) else 1.0
                     for rank, row in enumerate(t_rows, 1):
                         rid = int(row["rid"])
-                        rrf_scores[rid] = rrf_scores.get(rid, 0.0) + 1.0 / (60 + rank)
+                        rrf_scores[rid] = rrf_scores.get(rid, 0.0) + term_weight / (60 + rank)
                 except sqlite3.OperationalError:
                     pass
 
@@ -573,12 +576,9 @@ class LocalStore:
                 FROM chunks c
                 JOIN vault_files vf ON vf.id = c.file_id
                 WHERE c.id IN ({id_placeholders})
-                  AND vf.lifecycle_status = 'active'
+                  AND {join_where}
             """
-            params: list[Any] = list(candidate_ids)
-            if scoped:
-                sql += f" AND vf.collection IN ({scope_placeholders})"
-                params.extend(scoped)
+            params: list[Any] = [*candidate_ids, *filter_params]
 
             rows_by_id = {
                 int(row["id"]): row for row in conn.execute(sql, tuple(params)).fetchall()
@@ -618,11 +618,131 @@ class LocalStore:
         query_embedding: list[float],
         collections: list[str] | None = None,
         top_k: int = 20,
+        file_ids: list[str] | None = None,
     ) -> list[RetrievedChunk]:
         """Run RRF fusion over sqlite-vec KNN + FTS5 unicode61 + FTS5 trigram."""
         return await asyncio.to_thread(
-            self._hybrid_search_sync, query, query_embedding, collections, top_k
+            self._hybrid_search_sync, query, query_embedding, collections, top_k, file_ids
         )
+
+    def _sample_chunks_for_files_sync(
+        self, file_ids: list[str], limit: int
+    ) -> list[RetrievedChunk]:
+        clean_ids = [fid for fid in file_ids if fid]
+        if not clean_ids or limit <= 0:
+            return []
+        conn = self._connect()
+        try:
+            placeholders = ",".join("?" for _ in clean_ids)
+            rows = conn.execute(
+                f"""
+                SELECT c.id, c.file_id, vf.rel_path, vf.title, vf.collection,
+                       c.content, c.page_start, c.page_end, c.section_path,
+                       c.line_start, c.line_end, c.page_image_rel_path, c.chunk_index
+                FROM chunks c
+                JOIN vault_files vf ON vf.id = c.file_id
+                WHERE vf.id IN ({placeholders})
+                  AND vf.lifecycle_status = 'active'
+                ORDER BY vf.title, c.chunk_index
+                """,
+                tuple(clean_ids),
+            ).fetchall()
+            if not rows:
+                return []
+
+            total = len(rows)
+            if total <= limit:
+                picked = rows
+            else:
+                indices: set[int] = {0, total - 1}
+                for pos in range(limit):
+                    idx = round(pos * (total - 1) / max(limit - 1, 1))
+                    indices.add(idx)
+                picked = [rows[idx] for idx in sorted(indices)[:limit]]
+
+            return [
+                RetrievedChunk(
+                    chunk_id=int(row["id"]),
+                    file_id=str(row["file_id"]),
+                    rel_path=str(row["rel_path"]),
+                    title=str(row["title"]),
+                    collection=str(row["collection"]),
+                    content=str(row["content"]),
+                    page_start=row["page_start"],
+                    page_end=row["page_end"],
+                    section_path=str(row["section_path"] or ""),
+                    line_start=row["line_start"],
+                    line_end=row["line_end"],
+                    rrf_score=0.015,
+                    page_image_rel_path=str(row["page_image_rel_path"] or ""),
+                )
+                for row in picked
+            ]
+        finally:
+            conn.close()
+
+    async def sample_chunks_for_files(
+        self, file_ids: list[str], *, limit: int = 24
+    ) -> list[RetrievedChunk]:
+        """Return evenly spaced representative chunks spanning full documents for enumeration."""
+        return await asyncio.to_thread(self._sample_chunks_for_files_sync, file_ids, limit)
+
+    def _find_preceding_heading_chunk_sync(
+        self, file_id: str, page_start: int
+    ) -> RetrievedChunk | None:
+        if not file_id or page_start <= 1:
+            return None
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT c.id, c.file_id, vf.rel_path, vf.title, vf.collection,
+                       c.content, c.page_start, c.page_end, c.section_path,
+                       c.line_start, c.line_end, c.page_image_rel_path
+                FROM chunks c
+                JOIN vault_files vf ON vf.id = c.file_id
+                WHERE c.file_id = ?
+                  AND vf.lifecycle_status = 'active'
+                  AND c.page_start IS NOT NULL
+                  AND c.page_start < ?
+                ORDER BY c.page_start DESC, c.chunk_index DESC
+                LIMIT 30
+                """,
+                (file_id, page_start),
+            ).fetchall()
+            for row in rows:
+                content = str(row["content"])
+                lines = [ln.strip() for ln in content.splitlines()[:12] if ln.strip()]
+                has_heading = any(
+                    ln.startswith("#")
+                    or (ln.startswith("**") and ln.endswith("**") and len(ln) >= 6)
+                    for ln in lines
+                )
+                if has_heading:
+                    return RetrievedChunk(
+                        chunk_id=int(row["id"]),
+                        file_id=str(row["file_id"]),
+                        rel_path=str(row["rel_path"]),
+                        title=str(row["title"]),
+                        collection=str(row["collection"]),
+                        content=content,
+                        page_start=row["page_start"],
+                        page_end=row["page_end"],
+                        section_path=str(row["section_path"] or ""),
+                        line_start=row["line_start"],
+                        line_end=row["line_end"],
+                        rrf_score=0.015,
+                        page_image_rel_path=str(row["page_image_rel_path"] or ""),
+                    )
+            return None
+        finally:
+            conn.close()
+
+    async def find_preceding_heading_chunk(
+        self, file_id: str, page_start: int
+    ) -> RetrievedChunk | None:
+        """Find nearest earlier page chunk in `file_id` containing a Markdown/bold heading."""
+        return await asyncio.to_thread(self._find_preceding_heading_chunk_sync, file_id, page_start)
 
     def _create_session_sync(
         self, title: str, collections: list[str] | None = None

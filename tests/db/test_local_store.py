@@ -151,3 +151,157 @@ async def test_legacy_migration_aliases_upgrade_seamlessly(tmp_path: Path) -> No
         "003_memory_conflicts_and_gdrive",
         "004_document_trees",
     }
+
+
+@pytest.mark.asyncio
+async def test_hybrid_search_ranks_fts_by_bm25_supports_file_ids_and_sampling(
+    tmp_path: Path,
+) -> None:
+    store = LocalStore(tmp_path / "index" / "bm25.sqlite", embedding_dim=1024)
+    await store.initialize()
+
+    generic_vec = deterministic_vector("phu luc hang hoa thong tu")
+    chunks_a = [
+        ChunkSpec(
+            chunk_index=i,
+            content=(
+                f"Mục lục tổng hợp phụ lục hàng hóa thông tư trang {i + 1}."
+                if i != 14
+                else "Biểu phụ lục: | 5208.22.00 | Vải dệt thoi từ bông trên 85% |"
+            ),
+            token_count=12,
+            page_start=i + 1,
+            page_end=i + 1,
+            section_path=f"Trang {i + 1}",
+            line_start=None,
+            line_end=None,
+        )
+        for i in range(15)
+    ]
+    fid_a = await store.upsert_vault_file_with_chunks(
+        rel_path="reg/tt33.pdf",
+        collection="reg",
+        title="tt33.pdf",
+        file_ext=".pdf",
+        sha256="h-a",
+        size_bytes=2000,
+        mtime_ns=1,
+        track="track_b",
+        status="indexed",
+        status_message="",
+        chunks=chunks_a,
+        embeddings=[generic_vec for _ in chunks_a],
+    )
+
+    chunks_b = [
+        ChunkSpec(
+            chunk_index=i,
+            content=f"Bảng phụ lục hàng hóa biểu thuế sheet {i + 1}.",
+            token_count=10,
+            page_start=None,
+            page_end=None,
+            section_path=f"Sheet {i + 1}",
+            line_start=None,
+            line_end=None,
+        )
+        for i in range(5)
+    ]
+    await store.upsert_vault_file_with_chunks(
+        rel_path="reg/bieu_thue.xlsx",
+        collection="reg",
+        title="bieu_thue.xlsx",
+        file_ext=".xlsx",
+        sha256="h-b",
+        size_bytes=1000,
+        mtime_ns=2,
+        track="track_a",
+        status="indexed",
+        status_message="",
+        chunks=chunks_b,
+        embeddings=[generic_vec for _ in chunks_b],
+    )
+
+    # 1. Exact code inside long query must hit top 3 via BM25 + code trigram priority
+    hits = await store.hybrid_search(
+        "theo phụ lục của thông tư đó, mã HS 5208.22.00 là mặt hàng gì?",
+        generic_vec,
+        top_k=3,
+    )
+    assert any("5208.22.00" in h.content for h in hits)
+
+    # 2. Scoped file_ids must exclude other files
+    scoped_hits = await store.hybrid_search(
+        "phụ lục hàng hóa",
+        generic_vec,
+        file_ids=[fid_a],
+        top_k=5,
+    )
+    assert scoped_hits
+    assert all(h.file_id == fid_a for h in scoped_hits)
+
+    # 3. Document sampling covers start through end chunks cleanly
+    sampled = await store.sample_chunks_for_files([fid_a], limit=6)
+    pages = [h.page_start for h in sampled]
+    assert len(sampled) == 6
+    assert 1 in pages
+    assert 15 in pages
+
+
+@pytest.mark.asyncio
+async def test_find_preceding_heading_chunk_returns_nearest_heading_page(tmp_path: Path) -> None:
+    store = LocalStore(tmp_path / "index" / "heading.sqlite", embedding_dim=1024)
+    await store.initialize()
+    vec = deterministic_vector("appendix table")
+    chunks = [
+        ChunkSpec(
+            chunk_index=0,
+            content="1\n**Phụ lục**\n**DANH MỤC RỦI RO TRUNG BÌNH**\n| STT | Tên |",
+            token_count=12,
+            page_start=5,
+            page_end=5,
+            section_path="Trang 5",
+            line_start=None,
+            line_end=None,
+        ),
+        ChunkSpec(
+            chunk_index=1,
+            content="2\n|---|---|\n| 5208.10.00 | Vải khác |",
+            token_count=10,
+            page_start=8,
+            page_end=8,
+            section_path="Trang 8",
+            line_start=None,
+            line_end=None,
+        ),
+        ChunkSpec(
+            chunk_index=2,
+            content="6\n|---|---|\n| 5208.22.00 | Vải dệt thoi |",
+            token_count=10,
+            page_start=10,
+            page_end=10,
+            section_path="Trang 10",
+            line_start=None,
+            line_end=None,
+        ),
+    ]
+    fid = await store.upsert_vault_file_with_chunks(
+        rel_path="reg/tt33.pdf",
+        collection="reg",
+        title="tt33.pdf",
+        file_ext=".pdf",
+        sha256="hd-1",
+        size_bytes=1200,
+        mtime_ns=1,
+        track="track_b",
+        status="indexed",
+        status_message="",
+        chunks=chunks,
+        embeddings=[vec for _ in chunks],
+    )
+
+    found = await store.find_preceding_heading_chunk(fid, page_start=10)
+    assert found is not None
+    assert found.page_start == 5
+    assert "DANH MỤC RỦI RO TRUNG BÌNH" in found.content
+
+    assert await store.find_preceding_heading_chunk(fid, page_start=5) is None
