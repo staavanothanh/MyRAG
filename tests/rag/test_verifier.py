@@ -203,3 +203,51 @@ async def test_answer_verifier_passes_up_to_16_cited_evidences_to_chot3(tmp_path
     assert rep.status == "verified"
     assert len(captured_evidence) == 12
     assert any(item["label"] == "doc.pdf | Trang 12" for item in captured_evidence)
+
+
+@pytest.mark.asyncio
+async def test_answer_verifier_preserves_full_wide_tabular_row_within_budget(
+    tmp_path: Path,
+) -> None:
+    store = LocalStore(tmp_path / "chot3_wide_row.sqlite", embedding_dim=1024)
+    await store.initialize()
+    sess = await store.create_session()
+
+    captured_evidence: list[dict[str, str]] = []
+
+    def capture_scorer(state, _q):
+        captured_evidence.extend(state.get("evidence") or [])
+        return {
+            "answerable": 0.95,
+            "declines": 0.02,
+            "supported": 0.94,
+            "citation_supports_claim": 0.92,
+        }
+
+    wide_content = (
+        "[BIEU_THUE.xlsx | Sheet BT2026, Dòng 8118] Mã hàng=52082200, "
+        + ("thuế_suất=0%, " * 120)
+        + "Chính sách mặt hàng=Kiểm tra chuyên ngành"
+    )
+    assert len(wide_content) > 1500
+    citations = [
+        {
+            "source_type": "tabular",
+            "title": "BIEU_THUE.xlsx",
+            "label": "BIEU_THUE.xlsx | Sheet BT2026, Dòng 8118",
+            "content": wide_content,
+            "row_index": 8118,
+        }
+    ]
+    rep = await AnswerVerifier(
+        judge=SystemOneJudge(FakeSystemOneAdapter(capture_scorer)),
+        store=store,
+    ).verify(
+        session_id=sess["id"],
+        question="Thuế suất và chính sách mã 52082200?",
+        answer="Áp dụng kiểm tra chuyên ngành [BIEU_THUE.xlsx | Sheet BT2026, Dòng 8118].",
+        citations=citations,
+    )
+    assert rep.status == "verified"
+    assert len(captured_evidence) == 1
+    assert "Kiểm tra chuyên ngành" in captured_evidence[0]["excerpt"]

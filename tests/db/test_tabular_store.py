@@ -56,9 +56,17 @@ async def test_tabular_store_load_readonly_query_and_safety_guard(tmp_path: Path
     win = await tstore.fetch_row_window("tb_test_rates", row_center=6, radius=1)
     assert [r["row_index"] for r in win.rows] == [5, 6, 7]
 
+    res_norm = await tstore.query_readonly(
+        'SELECT row_index, "code", "rate" FROM "tb_test_rates" '
+        "WHERE REPLACE(\"code\", '.', '') = '851713';"
+    )
+    assert res_norm.row_count == 1
+    assert res_norm.rows[0]["row_index"] == 6
+
     for unsafe in [
         'DROP TABLE "tb_test_rates"',
         'DELETE FROM "tb_test_rates"',
+        "REPLACE INTO \"tb_test_rates\" VALUES (1, 'x', 'y', 'z', '1%')",
         "SELECT 1; DROP TABLE tb_test_rates",
         "COPY (SELECT 1) TO 'evil.csv'",
         "PRAGMA database_list",

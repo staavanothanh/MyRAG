@@ -139,7 +139,8 @@ class AnswerVerifier:
         tabular_cits = [c for c in citations if c.get("source_type") == "tabular"][:8]
         chunk_cits = [c for c in citations if c.get("source_type") != "tabular"][:16]
         balanced_cits = [*tabular_cits, *chunk_cits][:16]
-        excerpt_limit = 750 if len(balanced_cits) > 8 else 1200
+        total_budget = 12_800
+        excerpt_limit = min(3600, max(750, total_budget // max(1, len(balanced_cits))))
         evidence_items = [
             {
                 "label": str(c.get("label", "")),

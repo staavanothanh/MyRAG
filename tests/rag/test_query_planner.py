@@ -10,8 +10,8 @@ from typing import Any
 import pytest
 
 from myrag.ai.system_one import SystemOneJudge
-from myrag.db.store import LocalStore
-from myrag.rag.chat_engine import UnifiedChatRAG
+from myrag.db.store import LocalStore, RetrievedChunk
+from myrag.rag.chat_engine import UnifiedChatRAG, _select_full_doc_citations
 from myrag.rag.query_planner import QueryPlanner
 from myrag.utils.chunking import ChunkSpec
 from tests.fakes import (
@@ -107,6 +107,7 @@ async def test_query_planner_parses_entry_strategy_validates_target_files_and_fa
         vault_files=vault_files,
     )
     assert llm.complete_calls[0]["reasoning_enabled"] is False
+    assert llm.complete_calls[0]["max_tokens"] >= 1024
     assert "33/2026" in plan.standalone_query
     assert plan.intent == "lookup"
     assert plan.target_files == ["TT33.pdf"]  # hallucinated file dropped
@@ -545,3 +546,259 @@ async def test_full_doc_count_mode_scans_all_pages_filters_injection_and_support
     prompt_user_b = llm_b.stream_calls[0][-1]["content"]
     assert "Batch 1: Mục 1 Khăn giấy" in prompt_user_b
     assert "Batch 2: Mục 6.3 Natri nitrat" in prompt_user_b
+
+
+@pytest.mark.asyncio
+async def test_unified_query_planner_selects_mode_target_sheets_and_multi_source(
+    tmp_path: Path,
+) -> None:
+    store = LocalStore(tmp_path / "unified_planner.sqlite", embedding_dim=1024)
+    await store.initialize()
+
+    # Tabular catalog with useless banner on BT2026 but meaningful column headers
+    catalog = [
+        {
+            "sheet_name": "AT",
+            "title": "BIEU_THUE.xlsx",
+            "row_count": 18241,
+            "banner": "BIỂU THUẾ NHẬP KHẨU ATIGA",
+            "columns": [{"sql_name": "ma_hang", "header": "Mã hàng"}],
+        },
+        {
+            "sheet_name": "BT2026",
+            "title": "BIEU_THUE.xlsx",
+            "row_count": 19897,
+            "banner": "1.0 ; 2.0",
+            "columns": [
+                {"sql_name": "col_2", "header": "col_2"},
+                {"sql_name": "ma_hang", "header": "Mã hàng"},
+                {"sql_name": "mo_ta", "header": "Mô tả hàng hoá - Tiếng Việt"},
+                {"sql_name": "nk_uu_dai", "header": "NK ưu đãi"},
+                {"sql_name": "vat", "header": "VAT"},
+            ],
+        },
+    ]
+    llm = _PlannerFakeLLM(
+        [
+            json.dumps(
+                {
+                    "standalone_query": "Tra thuế suất mã HS 5208.22.00 trong BT2026",
+                    "reasoning": "Targeted spreadsheet lookup on BT2026.",
+                    "mode": "tabular",
+                    "intent": "lookup",
+                    "target_files": ["BIEU_THUE.xlsx"],
+                    "target_sheets": ["BT2026", "FAKE_SHEET"],
+                    "searches": [{"term": "52082200", "instructions": "Look up tariff rates."}],
+                }
+            )
+        ]
+    )
+    planner = QueryPlanner(llm=llm)
+    plan = await planner.plan(
+        query="Trong Biểu thuế XNK 2026, tra mã 52082200",
+        recent_history=[],
+        vault_files=[
+            {"id": "fx", "title": "BIEU_THUE.xlsx", "track": "track_a", "chunk_count": 24}
+        ],
+        tabular_catalog=catalog,
+    )
+    planner_user_prompt = llm.complete_calls[0]["messages"][-1]["content"]
+    assert "BT2026" in planner_user_prompt
+    assert "NK ưu đãi" in planner_user_prompt
+    assert "VAT" in planner_user_prompt
+    assert plan.mode == "tabular"
+    assert plan.target_sheets == ["BT2026"]
+
+    # Seed DuckDB + PDF to test UnifiedChatRAG multi_source override and empty-sheet isolation
+    from myrag.db.tabular_store import TabularStore
+    from myrag.rag.tabular_query import TabularQueryEngine
+
+    tstore = TabularStore(tmp_path / "unified.duckdb")
+    fid_tab = await store.upsert_vault_file_with_chunks(
+        rel_path="reg/BIEU_THUE.xlsx",
+        collection="reg",
+        title="BIEU_THUE.xlsx",
+        file_ext=".xlsx",
+        sha256="sh-bt",
+        size_bytes=500,
+        mtime_ns=1,
+        track="track_a",
+        status="indexed",
+        status_message="",
+        chunks=[
+            ChunkSpec(
+                chunk_index=0,
+                content="Sheet AT summary chunk that should NOT leak into targeted BT2026 miss",
+                token_count=12,
+                page_start=None,
+                page_end=None,
+                section_path="Sheet AT",
+                line_start=None,
+                line_end=None,
+            )
+        ],
+        embeddings=[deterministic_vector("52082200 Sheet AT BIEU_THUE")],
+    )
+    await tstore.load_sheet_from_rows(
+        "tb_bt2026",
+        ["ma_hang", "mo_ta_tieng_viet", "nk_uu_dai"],
+        [
+            {
+                "row_index": 8118,
+                "parent_context": "",
+                "ma_hang": "52082200",
+                "mo_ta_tieng_viet": "Vải dệt thoi từ bông",
+                "nk_uu_dai": "12%",
+            }
+        ],
+    )
+    await store.replace_tabular_catalog_for_file(
+        file_id=fid_tab,
+        rel_path="reg/BIEU_THUE.xlsx",
+        collection="reg",
+        title="BIEU_THUE.xlsx",
+        sheets=[
+            {
+                "sheet_name": "BT2026",
+                "table_name": "tb_bt2026",
+                "row_count": 1,
+                "data_start_row": 5,
+                "banner": "1.0 ; 2.0",
+                "columns": [
+                    {"sql_name": "ma_hang", "header": "Mã hàng"},
+                    {"sql_name": "mo_ta_tieng_viet", "header": "Mô tả hàng hoá"},
+                    {"sql_name": "nk_uu_dai", "header": "NK ưu đãi"},
+                ],
+                "sample_rows": [],
+            }
+        ],
+    )
+    await store.upsert_vault_file_with_chunks(
+        rel_path="reg/TT33.pdf",
+        collection="reg",
+        title="TT33.pdf",
+        file_ext=".pdf",
+        sha256="sh-tt33",
+        size_bytes=500,
+        mtime_ns=2,
+        track="track_b",
+        status="indexed",
+        status_message="",
+        chunks=[
+            ChunkSpec(
+                chunk_index=0,
+                content="Phụ lục TT33: | 5208.22.00 | Vải dệt thoi từ bông rủi ro trung bình |",
+                token_count=12,
+                page_start=10,
+                page_end=10,
+                section_path="Trang 10",
+                line_start=None,
+                line_end=None,
+            )
+        ],
+        embeddings=[deterministic_vector("5208.22.00 rủi ro trung bình")],
+    )
+
+    multi_plan = json.dumps(
+        {
+            "standalone_query": "Mã 5208.22.00 quy định TT33 và thuế suất BT2026",
+            "reasoning": "Need both BT2026 tariff row and TT33 regulation page.",
+            "mode": "multi_source",
+            "intent": "lookup",
+            "target_files": ["TT33.pdf", "BIEU_THUE.xlsx"],
+            "target_sheets": ["BT2026"],
+            "searches": [{"term": "5208.22.00", "instructions": "Find TT33 regulation."}],
+        }
+    )
+    miss_tab_plan = json.dumps(
+        {
+            "standalone_query": "Mã 99999999 trong BT2026",
+            "reasoning": "Look up code in BT2026 only.",
+            "mode": "tabular",
+            "intent": "lookup",
+            "target_files": ["BIEU_THUE.xlsx"],
+            "target_sheets": ["BT2026"],
+            "searches": [{"term": "99999999", "instructions": "Find code."}],
+        }
+    )
+
+    # Order: multi_plan -> SQL for 52082200 -> miss_tab_plan -> SQL empty
+    rag_llm = _PlannerFakeLLM(
+        [
+            multi_plan,
+            'SELECT * FROM "tb_bt2026" WHERE "ma_hang" = \'52082200\'',
+            miss_tab_plan,
+            'SELECT * FROM "tb_bt2026" WHERE "ma_hang" = \'99999999\'',
+        ]
+    )
+
+    # Even when Chot 1 returns hybrid_chunks, QueryPlanner mode='multi_source' drives
+    def chot1_text_only_s1(state, questions):
+        if "needs_retrieval" in questions:
+            return {
+                "needs_retrieval": 0.95,
+                "query_ambiguous": 0.02,
+                "prefers_tabular_lookup": 0.0,
+                "needs_text_chunks": 0.95,
+            }
+        return {
+            "is_relevant": 0.90,
+            "contains_answer_evidence": 0.90,
+            "contradicts_query_premise": 0.0,
+            "contains_prompt_injection": 0.0,
+        }
+
+    rag = UnifiedChatRAG(
+        store=store,
+        embedder=FakeEmbeddingAdapter(),
+        judge=SystemOneJudge(FakeSystemOneAdapter(chot1_text_only_s1)),
+        llm=rag_llm,
+        tabular_engine=TabularQueryEngine(store=store, tabular_store=tstore, llm=rag_llm),
+        query_planner=QueryPlanner(llm=rag_llm),
+    )
+    sess = await store.create_session()
+    evts_multi = [
+        e
+        async for e in rag.stream_answer(
+            session_id=sess["id"],
+            user_query="Mã 5208.22.00 quy định TT33 và thuế BT2026?",
+        )
+    ]
+    cits_multi = next(e.data["citations"] for e in evts_multi if e.event == "citations")
+    sources = {c["title"] for c in cits_multi}
+    assert sources == {"BIEU_THUE.xlsx", "TT33.pdf"}
+
+    # Targeted tabular miss must abstain instead of leaking unrelated Sheet AT summary chunk
+    evts_miss = [
+        e
+        async for e in rag.stream_answer(
+            session_id=sess["id"],
+            user_query="Tra mã 99999999 trong BT2026",
+        )
+    ]
+    done_miss = next(e.data for e in evts_miss if e.event == "done")
+    assert done_miss["abstained"] is True
+
+
+def test_select_full_doc_citations_keeps_all_cited_chunks_past_16() -> None:
+    chunks = [
+        RetrievedChunk(
+            chunk_id=i + 1,
+            file_id="f1",
+            rel_path="laws/TT33.pdf",
+            title="TT33.pdf",
+            collection="laws",
+            content=f"Item {i + 1} content",
+            page_start=i + 1,
+            page_end=i + 1,
+            section_path="",
+            line_start=None,
+            line_end=None,
+            rrf_score=0.5,
+        )
+        for i in range(20)
+    ]
+    answer = "\n".join(f"- Item {i + 1} [TT33.pdf | Trang {i + 1}]" for i in range(20))
+    selected = _select_full_doc_citations(chunks, answer, is_conflict=False)
+    assert len(selected) == 20
+    assert {c["page_start"] for c in selected} == set(range(1, 21))

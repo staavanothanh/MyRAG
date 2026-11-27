@@ -1,8 +1,8 @@
-"""Open Notebook-inspired Query Strategy Planner (`ask/entry`) for MyRAG.
+"""Open Notebook-inspired Unified Query Strategy Planner (`ask/entry`) for MyRAG.
 
-Derives a self-contained `standalone_query` from recent chat turns, classifies user intent
-(`lookup` / `enumerate` / `compare` / `summarize`), selects likely `target_files` from the
-active vault inventory, and produces focused parallel search sub-queries.
+Single Strategy Brain for all retrieval queries: derives `standalone_query`, selects execution
+`mode` (`tabular` / `text` / `full_doc` / `multi_source`), classifies `intent`, targets specific
+`target_files` and `target_sheets`, and produces parallel sub-queries.
 Adapted selectively from Open Notebook `prompts/ask/entry.jinja` (MIT License).
 """
 
@@ -18,7 +18,9 @@ from loguru import logger
 from myrag.ai.llm import LLMAdapter
 
 _VALID_INTENTS = frozenset({"lookup", "count", "enumerate", "compare", "summarize"})
+_VALID_MODES = frozenset({"tabular", "text", "full_doc", "multi_source"})
 _MAX_SEARCHES = 4
+_MAX_SHEETS_IN_PROMPT = 60
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 
@@ -36,20 +38,24 @@ class QueryPlan:
 
     standalone_query: str
     reasoning: str
-    intent: str = "lookup"  # "lookup" | "enumerate" | "compare" | "summarize"
+    intent: str = "lookup"  # "lookup" | "count" | "enumerate" | "compare" | "summarize"
+    mode: str = "text"  # "tabular" | "text" | "full_doc" | "multi_source"
     target_files: list[str] = field(default_factory=list)
+    target_sheets: list[str] = field(default_factory=list)
     searches: list[PlannedSearch] = field(default_factory=list)
 
 
 _ENTRY_SYSTEM_PROMPT = (
-    "You are a search strategy planner for a document-grounded RAG assistant.\n"
-    "Analyze the user's question alongside recent conversation turns and the active workspace "
-    "file inventory, then output a single JSON object (NO markdown, NO prose) with this schema:\n"
+    "You are the unified search strategy planner for a document-grounded RAG assistant.\n"
+    "Analyze the user's question alongside recent conversation turns, ACTIVE_FILES, and "
+    "ACTIVE_SHEETS, then output a single JSON object (NO markdown, NO prose):\n"
     "{\n"
     '  "standalone_query": "<self-contained question resolving pronouns or references>",\n'
-    '  "reasoning": "<1-2 concise sentences explaining the intent and search plan>",\n'
+    '  "reasoning": "<1-2 concise sentences explaining mode, targets, and search plan>",\n'
+    '  "mode": "tabular" | "text" | "full_doc" | "multi_source",\n'
     '  "intent": "lookup" | "count" | "enumerate" | "compare" | "summarize",\n'
-    '  "target_files": ["<exact title from ACTIVE_FILES if clearly scoped, else empty list>"],\n'
+    '  "target_files": ["<exact title from ACTIVE_FILES if scoped, else []>"],\n'
+    '  "target_sheets": ["<exact sheet_name from ACTIVE_SHEETS if spreadsheet needed, else []>"],\n'
     '  "searches": [\n'
     '    {"term": "<sharp search query 1>", "instructions": "<what to extract>"}\n'
     "  ]\n"
@@ -57,19 +63,25 @@ _ENTRY_SYSTEM_PROMPT = (
     "RULES:\n"
     "1. Preserve exact identifiers, numbers, codes, and document numbers verbatim in both "
     "`standalone_query` and `searches`.\n"
-    '2. Intent selection:\n'
-    '   - Use `"count"` when the user asks for a total count or how many items, entries, '
-    "articles, sections, rows, or categories exist.\n"
-    '   - Use `"enumerate"` when the user asks to list all items, chapters, groups, or full '
-    "overview contents of a document/appendix.\n"
-    '   - Use `"compare"` for differences/conflicts; `"summarize"` for broad summaries; '
-    'otherwise `"lookup"`.\n'
-    "3. Only put filenames into `target_files` that appear verbatim in ACTIVE_FILES when the "
-    "user's question or conversation clearly targets specific document(s); leave `[]` when unsure "
-    "or when multiple files across the vault could apply.\n"
-    "4. Produce 1 to 4 distinct `searches`. For specific item lookups inside a named section or "
+    "2. Mode selection:\n"
+    '   - `"tabular"`: query asks to look up rows, codes, numbers, rates, or aggregations from '
+    "ACTIVE_SHEETS only.\n"
+    '   - `"full_doc"`: `intent` is `"count"` or `"enumerate"` AND query targets ONE specific '
+    "non-spreadsheet document (e.g. PDF/DOCX/MD).\n"
+    '   - `"multi_source"`: query combines data from ACTIVE_SHEETS AND prose/rules from '
+    "non-spreadsheet document(s).\n"
+    '   - `"text"`: standard passage lookup/comparison/summary in PDF/DOCX/MD/TXT.\n'
+    "3. Intent selection:\n"
+    '   - `"count"`: asks how many items, entries, articles, rows, or categories exist.\n'
+    '   - `"enumerate"`: asks to list all items, chapters, groups, or full overview contents.\n'
+    '   - `"compare"`: differences/conflicts; `"summarize"`: broad summaries; else `"lookup"`.\n'
+    "4. Only put exact verbatim filenames from ACTIVE_FILES into `target_files`, and exact "
+    "verbatim sheet_name values from ACTIVE_SHEETS into `target_sheets`. Notice some sheets "
+    "have numeric banners (e.g. `1.0 ; 2.0`): inspect BOTH `sheet_name` and `headers` to pick "
+    "the right main or specialized sheet.\n"
+    "5. Produce 1 to 4 distinct `searches`. For specific item lookups inside a named section or "
     "appendix, include both the specific code/entity term and a section-heading term.\n"
-    "5. Output valid JSON only."
+    "6. Output valid JSON only."
 )
 
 
@@ -89,6 +101,25 @@ def _extract_json_object(raw: str) -> dict[str, Any]:
     return parsed
 
 
+def _sheet_summary_line(sh: dict[str, Any]) -> str:
+    cols = sh.get("columns") or []
+    meaningful_headers: list[str] = []
+    for col in cols:
+        hdr = str(col.get("header") or "").strip()
+        sql_name = str(col.get("sql_name") or "").strip()
+        if hdr and not hdr.startswith("col_") and hdr not in meaningful_headers:
+            meaningful_headers.append(hdr)
+        elif sql_name and not sql_name.startswith("col_") and sql_name not in meaningful_headers:
+            meaningful_headers.append(sql_name)
+        if len(meaningful_headers) >= 6:
+            break
+    banner = str(sh.get("banner") or "").replace("\n", " ").strip()[:80]
+    return (
+        f"- {sh['sheet_name']} (file={sh.get('title', '')}, rows={sh.get('row_count', 0)}, "
+        f"cols={len(cols)}, banner={banner!r}, headers={meaningful_headers})"
+    )
+
+
 class QueryPlanner:
     """Decomposes conversational queries into an actionable multi-query retrieval plan."""
 
@@ -101,8 +132,9 @@ class QueryPlanner:
         query: str,
         recent_history: list[dict[str, str]],
         vault_files: list[dict[str, Any]],
+        tabular_catalog: list[dict[str, Any]] | None = None,
     ) -> QueryPlan:
-        """Analyze intent, resolve follow-up references, and generate 1-4 search terms."""
+        """Analyze intent, choose mode/targets, and generate 1-4 focused search terms."""
         active_files = [
             f
             for f in vault_files
@@ -114,6 +146,12 @@ class QueryPlanner:
             for f in active_files[:30]
             if f.get("title")
         ]
+        sheet_catalog = tabular_catalog or []
+        sheet_lines = [
+            _sheet_summary_line(sh)
+            for sh in sheet_catalog[:_MAX_SHEETS_IN_PROMPT]
+            if sh.get("sheet_name")
+        ]
         hist_lines = [
             f"{m.get('role', 'user').upper()}: {str(m.get('content', ''))[:300]}"
             for m in recent_history[-4:]
@@ -122,6 +160,8 @@ class QueryPlanner:
         user_prompt_parts: list[str] = []
         if inventory_lines:
             user_prompt_parts.append("ACTIVE_FILES:\n" + "\n".join(inventory_lines))
+        if sheet_lines:
+            user_prompt_parts.append("ACTIVE_SHEETS:\n" + "\n".join(sheet_lines))
         if hist_lines:
             user_prompt_parts.append("RECENT_CONVERSATION:\n" + "\n".join(hist_lines))
         user_prompt_parts.append(f"CURRENT_QUESTION:\n{query}")
@@ -135,7 +175,7 @@ class QueryPlanner:
             raw_reply = await self.llm.complete(
                 messages,
                 temperature=0.0,
-                max_tokens=512,
+                max_tokens=1200,
                 reasoning_enabled=False,
             )
             data = _extract_json_object(raw_reply)
@@ -145,7 +185,9 @@ class QueryPlanner:
                 standalone_query=query,
                 reasoning="Fallback single-query plan.",
                 intent="lookup",
+                mode="text",
                 target_files=[],
+                target_sheets=[],
                 searches=[PlannedSearch(term=query)],
             )
 
@@ -155,9 +197,7 @@ class QueryPlanner:
         intent = raw_intent if raw_intent in _VALID_INTENTS else "lookup"
 
         known_by_lower = {
-            str(f["title"]).strip().lower(): str(f["title"])
-            for f in active_files
-            if f.get("title")
+            str(f["title"]).strip().lower(): str(f["title"]) for f in active_files if f.get("title")
         }
         valid_targets: list[str] = []
         raw_targets = data.get("target_files")
@@ -166,6 +206,44 @@ class QueryPlanner:
                 canon = known_by_lower.get(str(item).strip().lower())
                 if canon and canon not in valid_targets:
                     valid_targets.append(canon)
+
+        sheet_by_lower = {
+            str(sh["sheet_name"]).strip().lower(): str(sh["sheet_name"])
+            for sh in sheet_catalog
+            if sh.get("sheet_name")
+        }
+        valid_sheets: list[str] = []
+        raw_sheets = data.get("target_sheets")
+        if isinstance(raw_sheets, list):
+            for item in raw_sheets:
+                canon_sh = sheet_by_lower.get(str(item).strip().lower())
+                if canon_sh and canon_sh not in valid_sheets:
+                    valid_sheets.append(canon_sh)
+
+        raw_mode = str(data.get("mode") or "").strip().lower()
+        if raw_mode in _VALID_MODES:
+            mode = raw_mode
+        else:
+            file_tracks = {
+                str(f.get("track", ""))
+                for f in active_files
+                if str(f.get("title", "")) in set(valid_targets)
+            }
+            has_non_tab = any(t != "track_a" for t in file_tracks) or (
+                not valid_targets and not valid_sheets
+            )
+            if valid_sheets and has_non_tab and len(valid_targets) >= 2:
+                mode = "multi_source"
+            elif valid_sheets:
+                mode = "tabular"
+            elif (
+                intent in {"count", "enumerate"}
+                and len(valid_targets) == 1
+                and "track_a" not in file_tracks
+            ):
+                mode = "full_doc"
+            else:
+                mode = "text"
 
         searches: list[PlannedSearch] = []
         raw_searches = data.get("searches")
@@ -188,6 +266,8 @@ class QueryPlanner:
             standalone_query=standalone,
             reasoning=reasoning,
             intent=intent,
+            mode=mode,
             target_files=valid_targets,
+            target_sheets=valid_sheets,
             searches=searches,
         )

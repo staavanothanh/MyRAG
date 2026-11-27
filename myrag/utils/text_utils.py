@@ -83,11 +83,7 @@ def safe_fts_trigram_terms(query: str, max_terms: int = 8) -> list[str]:
             candidates.append(part)
     deduped = list(dict.fromkeys(candidates))
     digit_terms = [t for t in deduped if any(ch.isdigit() for ch in t)]
-    longer_terms = [
-        t for t in deduped if not any(ch.isdigit() for ch in t) and len(t) >= 4
-    ]
-    short_terms = [
-        t for t in deduped if not any(ch.isdigit() for ch in t) and len(t) < 4
-    ]
+    longer_terms = [t for t in deduped if not any(ch.isdigit() for ch in t) and len(t) >= 4]
+    short_terms = [t for t in deduped if not any(ch.isdigit() for ch in t) and len(t) < 4]
     prioritized = (digit_terms + longer_terms + short_terms)[:max_terms]
     return [f'"{term.replace(chr(34), "")}"' for term in prioritized]
