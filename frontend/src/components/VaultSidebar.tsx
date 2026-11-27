@@ -47,6 +47,19 @@ interface VaultSidebarProps {
   onOpenSettings: () => void;
 }
 
+function formatVaultFileStatus(f: { lifecycle_status?: string; status: string }): string {
+  if (f.lifecycle_status && f.lifecycle_status !== "active") {
+    if (f.lifecycle_status === "archived" || f.lifecycle_status === "superseded") {
+      return "Bản cũ";
+    }
+    return f.lifecycle_status;
+  }
+  if (f.status === "indexed") return "Sẵn sàng";
+  if (f.status === "processing" || f.status === "indexing") return "Đang xử lý";
+  if (f.status === "error" || f.status === "failed") return "Lỗi đọc";
+  return f.status;
+}
+
 export function VaultSidebar({
   tree,
   selectedCollections,
@@ -80,8 +93,8 @@ export function VaultSidebar({
         <div className="flex items-center gap-2">
           <div className="h-2.5 w-2.5 rounded-full bg-primary" />
           <span className="font-display text-base font-semibold tracking-tight">MyRAG</span>
-          <Badge variant="outline" className="text-[10px] font-mono">
-            local
+          <Badge variant="outline" className="text-[11px] font-normal text-muted-foreground">
+            Trên máy
           </Badge>
         </div>
         <div className="flex items-center gap-1">
@@ -91,6 +104,7 @@ export function VaultSidebar({
             className="h-8 w-8"
             onClick={() => setTheme(isDark ? "light" : "dark")}
             title={isDark ? "Chuyển nền sáng" : "Chuyển nền tối"}
+            aria-label={isDark ? "Chuyển sang giao diện sáng" : "Chuyển sang giao diện tối"}
           >
             {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           </Button>
@@ -99,7 +113,8 @@ export function VaultSidebar({
             size="icon"
             className="h-8 w-8"
             onClick={onOpenSettings}
-            title="Cài đặt hệ thống"
+            title="Cài đặt"
+            aria-label="Mở cài đặt"
           >
             <Settings className="h-4 w-4" />
           </Button>
@@ -116,14 +131,14 @@ export function VaultSidebar({
           <Button
             variant="outline"
             size="sm"
-            className="h-7 px-2 text-xs justify-between"
+            className="h-8 px-2.5 text-xs justify-between"
             onClick={onOpenMemories}
           >
-            <span className="flex items-center gap-1">
+            <span className="flex items-center gap-1.5">
               <Brain className="h-3.5 w-3.5 text-primary" />
-              Memory
+              Ghi nhớ
             </span>
-            <Badge variant="secondary" className="text-[10px] font-mono px-1">
+            <Badge variant="secondary" className="text-[11px] font-mono px-1.5">
               {memoryCount}
             </Badge>
           </Button>
@@ -132,33 +147,33 @@ export function VaultSidebar({
             variant="outline"
             size="sm"
             className={cn(
-              "h-7 px-2 text-xs justify-between",
-              (pendingConflictsCount > 0 || pendingChangesCount > 0) && "border-amber-500/60"
+              "h-8 px-2.5 text-xs justify-between",
+              pendingConflictsCount > 0 && "border-warn/60"
             )}
             onClick={onOpenConflicts}
           >
-            <span className="flex items-center gap-1">
+            <span className="flex items-center gap-1.5">
               <AlertTriangle
                 className={cn(
                   "h-3.5 w-3.5",
-                  pendingConflictsCount > 0 ? "text-amber-600" : "text-muted-foreground"
+                  pendingConflictsCount > 0 ? "text-warn" : "text-muted-foreground"
                 )}
               />
               Xung đột
             </span>
             <Badge
               variant={pendingConflictsCount > 0 ? "destructive" : "secondary"}
-              className="text-[10px] font-mono px-1"
+              className="text-[11px] font-mono px-1.5"
             >
-              {pendingConflictsCount > 0 ? pendingConflictsCount : pendingChangesCount}
+              {pendingConflictsCount}
             </Badge>
           </Button>
         </div>
       </div>
 
       <div className="px-3 pb-2">
-        <div className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground mb-1.5">
-          Phiên chat ({sessions.length})
+        <div className="text-xs font-medium text-muted-foreground mb-1.5">
+          Phiên trò chuyện ({sessions.length})
         </div>
         <div className="max-h-40 overflow-y-auto space-y-1 pr-1">
           {sessions.length === 0 ? (
@@ -196,9 +211,9 @@ export function VaultSidebar({
       <Separator />
 
       <div className="flex items-center justify-between px-3 pt-3 pb-2 gap-1">
-        <div className="flex items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-muted-foreground truncate">
+        <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground truncate">
           <FolderOpen className="h-3.5 w-3.5 shrink-0" />
-          <span>Kho ({tree?.total_files ?? 0})</span>
+          <span>Kho tài liệu ({tree?.total_files ?? 0})</span>
         </div>
         <div className="flex items-center gap-1">
           {gdriveConfigured && (
@@ -208,7 +223,8 @@ export function VaultSidebar({
               className="h-7 w-7"
               onClick={onSyncGDrive}
               disabled={isSyncingGDrive}
-              title="Đồng bộ 1 chiều từ Google Drive"
+              title="Đồng bộ từ Google Drive"
+              aria-label="Đồng bộ từ Google Drive"
             >
               <CloudDownload className={cn("h-3.5 w-3.5", isSyncingGDrive && "animate-pulse")} />
             </Button>
@@ -226,12 +242,19 @@ export function VaultSidebar({
         </div>
       </div>
 
+      {pendingChangesCount > 0 && !isSyncing && (
+        <div className="mx-3 mb-2 rounded-md border border-warn/40 bg-warn-tint px-2.5 py-1.5 text-xs text-warn-deep">
+          Có <strong>{pendingChangesCount}</strong> thay đổi chưa đồng bộ — bấm{" "}
+          <strong>Đồng bộ kho</strong> để cập nhật.
+        </div>
+      )}
+
       {syncProgress && syncProgress.status === "running" && (
         <div className="mx-3 mb-2 rounded-md border border-border bg-muted/40 px-2.5 py-2 space-y-1">
-          <div className="flex items-center justify-between text-[11px] font-medium text-foreground">
+          <div className="flex items-center justify-between text-xs font-medium text-foreground">
             <span className="truncate pr-2">{syncProgress.detail || "Đang đồng bộ kho…"}</span>
             {syncProgress.total_files > 0 && (
-              <span className="font-mono text-[10px] text-muted-foreground shrink-0">
+              <span className="font-mono text-[11px] text-muted-foreground shrink-0">
                 {syncProgress.processed_files}/{syncProgress.total_files}
               </span>
             )}
@@ -253,14 +276,15 @@ export function VaultSidebar({
         <label className="flex items-center gap-2 rounded-md px-2 py-1 text-xs cursor-pointer hover:bg-accent/50">
           <Checkbox checked={allSelected} onCheckedChange={onSelectAllCollections} />
           <span className="font-medium">Tất cả thư mục</span>
-          <span className="ml-auto text-[11px] font-mono text-muted-foreground">
-            {tree?.total_chunks ?? 0} ch
+          <span className="ml-auto text-xs text-muted-foreground">
+            {tree?.total_files ?? 0} tệp
           </span>
         </label>
 
         {tree?.collections.map((col) => {
           const isOpen = !!expanded[col.name];
           const isChecked = !allSelected && selectedCollections.includes(col.name);
+          const colLabel = col.name === "root" ? "Thư mục gốc" : col.name;
           return (
             <div key={col.name} className="space-y-0.5">
               <div className="flex items-center gap-1.5 rounded-md px-2 py-1 text-xs hover:bg-accent/50">
@@ -278,33 +302,27 @@ export function VaultSidebar({
                   ) : (
                     <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
                   )}
-                  <span className="truncate font-medium">{col.name}</span>
-                  <span className="ml-auto text-[11px] font-mono text-muted-foreground">
+                  <span className="truncate font-medium">{colLabel}</span>
+                  <span className="ml-auto text-xs font-mono text-muted-foreground">
                     {col.file_count}
                   </span>
                 </button>
               </div>
               {isOpen && (
-                <div className="pl-7 space-y-0.5">
+                <div className="pl-7 space-y-1">
                   {col.files.map((f) => (
                     <div
                       key={f.id}
                       className={cn(
-                        "flex items-center justify-between text-[11px] py-0.5",
+                        "flex items-center justify-between text-xs py-0.5 gap-2",
                         f.lifecycle_status && f.lifecycle_status !== "active"
                           ? "text-muted-foreground/50 line-through"
                           : "text-muted-foreground"
                       )}
                       title={f.effective_note || f.status_message || f.rel_path}
                     >
-                      <span className="truncate pr-2">{f.title}</span>
-                      <span className="font-mono shrink-0">
-                        {f.lifecycle_status && f.lifecycle_status !== "active"
-                          ? f.lifecycle_status
-                          : f.status === "indexed"
-                            ? `${f.chunk_count}c`
-                            : f.status}
-                      </span>
+                      <span className="truncate">{f.title}</span>
+                      <span className="shrink-0 text-[11px]">{formatVaultFileStatus(f)}</span>
                     </div>
                   ))}
                 </div>
@@ -315,8 +333,8 @@ export function VaultSidebar({
 
         {tree && tree.collections.length === 0 && (
           <div className="rounded-md border border-dashed border-border p-3 text-xs text-muted-foreground">
-            Kho đang trống. Đặt file `.md`, `.txt`, `.pdf`, `.docx`, `.xlsx`, `.csv` vào thư mục
-            Vault rồi bấm <strong>Đồng bộ kho</strong>.
+            Kho đang trống. Đặt tài liệu Word, PDF, Excel, CSV hoặc văn bản vào thư mục kho rồi
+            bấm <strong>Đồng bộ kho</strong>.
           </div>
         )}
       </div>

@@ -739,7 +739,7 @@ class UnifiedChatRAG:
     ) -> AsyncIterator[ChatStreamEvent]:
         yield ChatStreamEvent(
             event="status",
-            data={"message": "Đang nạp toàn văn tài liệu & quét an toàn (System One)…"},
+            data={"message": "Đang đọc toàn bộ tài liệu để kiểm tra…"},
         )
         all_chunks, total_tokens = await self.store.get_all_chunks_for_file(file_id)
         safe_chunks, rejected_inj, scan_ms = await self.judge.scan_injections_batched(
@@ -787,7 +787,7 @@ class UnifiedChatRAG:
         if use_map_reduce:
             yield ChatStreamEvent(
                 event="status",
-                data={"message": "Tài liệu dài (> 60K tokens), đang chia lô phân tích Map-Reduce…"},
+                data={"message": "Tài liệu dài, đang chia nhỏ từng phần để tổng hợp…"},
             )
             batch_summaries = await self._run_map_reduce_extract(
                 query_plan=query_plan, safe_chunks=safe_chunks
@@ -795,7 +795,7 @@ class UnifiedChatRAG:
 
         yield ChatStreamEvent(
             event="status",
-            data={"message": "Đang tổng hợp & đếm/liệt kê toàn bộ tài liệu…"},
+            data={"message": "Đang tổng hợp và đếm thông tin trên toàn tài liệu…"},
         )
         messages = _build_full_doc_messages(
             user_query=effective_query,
@@ -828,7 +828,10 @@ class UnifiedChatRAG:
         if self.verifier is not None:
             yield ChatStreamEvent(
                 event="status",
-                data={"message": "Đang xác minh trích dẫn (Chốt 3)…", "phase": "verifying"},
+                data={
+                    "message": "Đang đối chiếu lại câu trả lời với tài liệu gốc…",
+                    "phase": "verifying",
+                },
             )
             try:
                 vrep = await self.verifier.verify(
@@ -953,7 +956,7 @@ class UnifiedChatRAG:
             if self.conflict_resolver is not None:
                 yield ChatStreamEvent(
                     event="status",
-                    data={"message": "Đang đồng bộ kho & rà soát xung đột 2 tầng (/docs-update)…"},
+                    data={"message": "Đang đồng bộ kho và kiểm tra thay đổi tài liệu…"},
                 )
                 docs_rep = await self.conflict_resolver.run_docs_update()
                 sync_r = docs_rep.sync
@@ -1030,9 +1033,7 @@ class UnifiedChatRAG:
         )
 
         # Chốt 1: Input Gate & Router
-        yield ChatStreamEvent(
-            event="status", data={"message": "Đang định tuyến truy vấn (Chốt 1)…"}
-        )
+        yield ChatStreamEvent(event="status", data={"message": "Đang đọc hiểu câu hỏi…"})
         recent_hist = [
             {"role": str(m["role"]), "content": str(m["content"])[:400]}
             for m in prior_messages[-4:]
@@ -1058,9 +1059,7 @@ class UnifiedChatRAG:
         )
 
         if chot1.action == "direct":
-            yield ChatStreamEvent(
-                event="status", data={"message": "Đang trả lời trực tiếp (không cần tra cứu kho)…"}
-            )
+            yield ChatStreamEvent(event="status", data={"message": "Đang soạn câu trả lời…"})
             direct_msgs: list[dict[str, str]] = [
                 {
                     "role": "system",
@@ -1138,7 +1137,7 @@ class UnifiedChatRAG:
         if self.query_planner is not None:
             yield ChatStreamEvent(
                 event="status",
-                data={"message": "Đang phân tích ý định & lập chiến lược tìm kiếm…"},
+                data={"message": "Đang lập kế hoạch tìm kiếm trong tài liệu…"},
             )
             vault_files = await self.store.list_vault_files()
             if collections:
@@ -1200,7 +1199,7 @@ class UnifiedChatRAG:
 
         if effective_route == "tabular_sql" and self.tabular_engine is not None:
             yield ChatStreamEvent(
-                event="status", data={"message": "Đang truy vấn dữ liệu bảng biểu (DuckDB)…"}
+                event="status", data={"message": "Đang tra cứu dữ liệu trong bảng tính…"}
             )
             tab_bundle = await self.tabular_engine.query(
                 effective_query,
@@ -1210,7 +1209,7 @@ class UnifiedChatRAG:
             if not tab_bundle.evidences and not planned_sheets:
                 yield ChatStreamEvent(
                     event="status",
-                    data={"message": "Không thấy dòng bảng khớp, chuyển sang tìm kiếm văn bản…"},
+                    data={"message": "Chưa thấy dòng bảng phù hợp, chuyển sang tìm trong văn bản…"},
                 )
                 if query_plan is not None:
                     decision, candidate_count, query_vec = await self._retrieve_with_plan(
@@ -1230,7 +1229,7 @@ class UnifiedChatRAG:
         elif effective_route == "multi_source_hybrid" and self.tabular_engine is not None:
             yield ChatStreamEvent(
                 event="status",
-                data={"message": "Đang truy xuất song song DuckDB & Hybrid Search + Chốt 2…"},
+                data={"message": "Đang tra cứu đồng thời bảng tính và tài liệu văn bản…"},
             )
             tab_task = self.tabular_engine.query(
                 effective_query,
@@ -1260,9 +1259,7 @@ class UnifiedChatRAG:
         elif effective_route == "structured_doc_tree" and self.tree_navigator is not None:
             yield ChatStreamEvent(
                 event="status",
-                data={
-                    "message": "Đang duyệt cây mục lục tài liệu dài & tìm kiếm lai (Tree + Hybrid)…"
-                },
+                data={"message": "Đang dò theo mục lục và nội dung tài liệu…"},
             )
             decision, candidate_count, query_vec = await self._retrieve_tree_plus_hybrid(
                 session_id=session_id,
@@ -1272,7 +1269,8 @@ class UnifiedChatRAG:
             )
         else:
             yield ChatStreamEvent(
-                event="status", data={"message": "Đang tìm kiếm & lọc bằng chứng (System One)…"}
+                event="status",
+                data={"message": "Đang tìm đoạn thông tin liên quan trong kho tài liệu…"},
             )
             if query_plan is not None:
                 decision, candidate_count, query_vec = await self._retrieve_with_plan(
@@ -1344,7 +1342,7 @@ class UnifiedChatRAG:
 
         yield ChatStreamEvent(
             event="status",
-            data={"message": "Đang tổng hợp câu trả lời có trích dẫn…"},
+            data={"message": "Đang tổng hợp câu trả lời kèm trích dẫn…"},
         )
 
         rag_messages = _build_rag_messages(
@@ -1384,7 +1382,10 @@ class UnifiedChatRAG:
         if self.verifier is not None:
             yield ChatStreamEvent(
                 event="status",
-                data={"message": "Đang xác minh trích dẫn (Chốt 3)…", "phase": "verifying"},
+                data={
+                    "message": "Đang đối chiếu lại câu trả lời với tài liệu gốc…",
+                    "phase": "verifying",
+                },
             )
             try:
                 vrep = await self.verifier.verify(

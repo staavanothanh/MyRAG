@@ -29,6 +29,13 @@ interface ConflictDialogProps {
   ) => Promise<void>;
 }
 
+function formatResolutionLabel(action: string): string {
+  if (action === "keep_new_archive_old") return "Đã giữ bản mới";
+  if (action === "keep_both_parallel") return "Giữ song song cả 2";
+  if (action === "keep_old_ignore_new") return "Đã giữ bản cũ";
+  return action;
+}
+
 export function ConflictDialog({
   open,
   onOpenChange,
@@ -63,27 +70,28 @@ export function ConflictDialog({
           <div className="flex items-center justify-between gap-3 pr-6">
             <div>
               <DialogTitle className="flex items-center gap-2">
-                <AlertTriangle className="h-4 w-4 text-amber-600" />
-                Cập nhật &amp; Xung đột tài liệu ({pending.length} đang chờ)
+                <AlertTriangle className="h-4 w-4 text-warn" />
+                Cập nhật &amp; Mâu thuẫn tài liệu ({pending.length} đang chờ)
               </DialogTitle>
               <DialogDescription>
-                Quét 2 tầng (SHA-256 + System One ngữ nghĩa) khi bấm nút dưới hoặc gõ `/docs-update`.
+                Đối chiếu sự thay đổi nội dung giữa các phiên bản tài liệu khi bạn cập nhật file
+                mới trong kho.
               </DialogDescription>
             </div>
             <Button size="sm" onClick={onScanUpdates} disabled={isScanning} className="gap-1.5">
               <RefreshCw className={isScanning ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
-              {isScanning ? "Đang quét..." : "Quét /docs-update"}
+              {isScanning ? "Đang quét..." : "Quét cập nhật tài liệu"}
             </Button>
           </div>
         </DialogHeader>
 
         <div className="max-h-[68vh] overflow-y-auto space-y-4 text-xs pr-1">
           {pendingDiff && pendingDiff.total_changes > 0 && (
-            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 space-y-1">
-              <div className="font-semibold text-amber-700 dark:text-amber-400">
-                Có {pendingDiff.total_changes} thay đổi trong Vault chưa đồng bộ:
+            <div className="rounded-md border border-warn/40 bg-warn-tint p-3 space-y-1">
+              <div className="font-semibold text-warn-deep">
+                Có {pendingDiff.total_changes} thay đổi trong thư mục kho chưa đồng bộ:
               </div>
-              <div className="text-[11px] text-muted-foreground">
+              <div className="text-xs text-muted-foreground">
                 +{pendingDiff.added.length} mới · ~{pendingDiff.modified.length} sửa · -
                 {pendingDiff.deleted.length} xóa
               </div>
@@ -92,43 +100,41 @@ export function ConflictDialog({
 
           {pending.length === 0 ? (
             <div className="rounded-md border border-dashed border-border p-5 text-center text-muted-foreground">
-              <CheckCircle2 className="mx-auto mb-1.5 h-5 w-5 text-emerald-600" />
-              Không có xung đột tài liệu nào đang chờ xử lý.
+              <CheckCircle2 className="mx-auto mb-1.5 h-5 w-5 text-primary" />
+              Không có mâu thuẫn tài liệu nào đang chờ xử lý.
             </div>
           ) : (
             pending.map((c) => (
               <div key={c.id} className="rounded-md border border-border bg-card p-3 space-y-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-medium text-foreground">{c.description}</span>
-                  <div className="flex gap-1.5 shrink-0 font-mono text-[10px]">
-                    {c.s1_scores?.contradicts_claim !== undefined && (
-                      <Badge variant="outline">
-                        Contra: {Math.round(c.s1_scores.contradicts_claim * 100)}%
+                  <div className="flex gap-1.5 shrink-0 text-[11px]">
+                    {(c.s1_scores?.contradicts_claim ?? 0) >= 0.5 && (
+                      <Badge variant="outline" className="border-warn/40 text-warn-deep">
+                        Mâu thuẫn nội dung
                       </Badge>
                     )}
-                    {c.s1_scores?.supersedes_by_date_or_authority !== undefined && (
-                      <Badge variant="outline">
-                        Supersede: {Math.round(c.s1_scores.supersedes_by_date_or_authority * 100)}%
-                      </Badge>
+                    {(c.s1_scores?.supersedes_by_date_or_authority ?? 0) >= 0.5 && (
+                      <Badge variant="outline">Có thể thay thế bản cũ</Badge>
                     )}
                   </div>
                 </div>
 
                 {/* Side-by-side Diff */}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                  <div className="rounded border border-emerald-500/30 bg-background p-2.5 space-y-1">
-                    <div className="font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 break-all">
+                  <div className="rounded border border-fern/35 bg-background p-2.5 space-y-1">
+                    <div className="font-mono text-[11px] font-semibold text-fern-deep break-all">
                       Bản mới / thay đổi: {c.rel_path_a}
                     </div>
-                    <p className="whitespace-pre-wrap text-[11px] text-foreground leading-relaxed max-h-36 overflow-y-auto">
+                    <p className="whitespace-pre-wrap text-xs text-foreground leading-relaxed max-h-36 overflow-y-auto">
                       {c.excerpt_a}
                     </p>
                   </div>
-                  <div className="rounded border border-amber-500/30 bg-background p-2.5 space-y-1">
-                    <div className="font-mono text-[11px] font-semibold text-amber-700 dark:text-amber-400 break-all">
+                  <div className="rounded border border-warn/35 bg-background p-2.5 space-y-1">
+                    <div className="font-mono text-[11px] font-semibold text-warn-deep break-all">
                       Bản hiện có: {c.rel_path_b}
                     </div>
-                    <p className="whitespace-pre-wrap text-[11px] text-foreground leading-relaxed max-h-36 overflow-y-auto">
+                    <p className="whitespace-pre-wrap text-xs text-foreground leading-relaxed max-h-36 overflow-y-auto">
                       {c.excerpt_b}
                     </p>
                   </div>
@@ -185,8 +191,8 @@ export function ConflictDialog({
                     <span className="truncate pr-2">
                       {r.rel_path_a} ↔ {r.rel_path_b}
                     </span>
-                    <Badge variant="outline" className="font-mono text-[10px]">
-                      {r.resolution_action}
+                    <Badge variant="outline" className="text-[11px]">
+                      {formatResolutionLabel(r.resolution_action)}
                     </Badge>
                   </div>
                 ))}

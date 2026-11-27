@@ -31,12 +31,14 @@ export default function HomePage() {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
 
   const [isStreaming, setIsStreaming] = useState(false);
+  const [pendingUserQuery, setPendingUserQuery] = useState<string | null>(null);
   const [streamingText, setStreamingText] = useState("");
   const [streamingStatus, setStreamingStatus] = useState("");
   const [streamingVerification, setStreamingVerification] =
     useState<VerificationResult | null>(null);
   const [pendingMemoryCard, setPendingMemoryCard] = useState<MemoryEventPayload | null>(null);
   const [pendingConflictCard, setPendingConflictCard] = useState<ConflictEventPayload | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
 
   const { data: tree } = useQuery({
     queryKey: ["vault-tree"],
@@ -201,7 +203,7 @@ export default function HomePage() {
       queryClient.invalidateQueries({ queryKey: ["pending-diff"] });
       queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
       toast.success(
-        `Quét /docs-update xong: ${rep.new_conflicts.length} xung đột mới (${rep.total_pending_conflicts} đang chờ).`
+        `Đã quét xong: ${rep.new_conflicts.length} mâu thuẫn mới (${rep.total_pending_conflicts} đang chờ xem xét).`
       );
     },
     onError: (err: Error) => toast.error(err.message),
@@ -246,9 +248,13 @@ export default function HomePage() {
         await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       }
 
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
       setIsStreaming(true);
+      setPendingUserQuery(query);
       setStreamingText("");
-      setStreamingStatus("Đang khởi tạo truy vấn…");
+      setStreamingStatus("Đang đọc hiểu câu hỏi…");
       setStreamingVerification(null);
       setPendingMemoryCard(null);
       setPendingConflictCard(null);
@@ -268,11 +274,6 @@ export default function HomePage() {
               }
             },
             onToken: (piece) => setStreamingText((prev) => prev + piece),
-            onCitations: (cits) => {
-              if (cits.length > 0) {
-                setSelectedCitation(cits[0]);
-              }
-            },
             onVerification: (ver) => setStreamingVerification(ver),
             onMemoryEvent: (evt) => {
               setPendingMemoryCard(evt);
@@ -287,12 +288,22 @@ export default function HomePage() {
             onError: (detail) => {
               toast.error(formatFriendlyError(detail), { duration: 8000 });
             },
-          }
+          },
+          controller.signal
         );
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Lỗi kết nối stream");
+        const isAborted =
+          (err instanceof DOMException && err.name === "AbortError") ||
+          (err instanceof Error && err.name === "AbortError");
+        if (isAborted) {
+          toast.info("Đã dừng tạo câu trả lời.");
+        } else {
+          toast.error(err instanceof Error ? err.message : "Lỗi kết nối phản hồi");
+        }
       } finally {
+        abortControllerRef.current = null;
         setIsStreaming(false);
+        setPendingUserQuery(null);
         setStreamingStatus("");
         setStreamingText("");
         setStreamingVerification(null);
@@ -303,10 +314,14 @@ export default function HomePage() {
     [activeSessionId, isStreaming, queryClient, selectedCollections]
   );
 
+  const handleStopStreaming = useCallback(() => {
+    abortControllerRef.current?.abort();
+  }, []);
+
   const handleSaveSettings = async (payload: SettingsUpdatePayload) => {
     await myragApi.updateSettings(payload);
     await queryClient.invalidateQueries({ queryKey: ["app-settings"] });
-    toast.success("Đã lưu cài đặt MyRAG");
+    toast.success("Đã lưu cài đặt");
   };
 
   const pendingConflictsCount = conflicts.filter((c) => c.resolution_status === "pending").length;
@@ -357,6 +372,7 @@ export default function HomePage() {
         session={activeSession}
         messages={messages}
         selectedCollections={selectedCollections}
+        pendingUserQuery={pendingUserQuery}
         streamingText={streamingText}
         streamingStatus={streamingStatus}
         streamingVerification={streamingVerification}
@@ -366,18 +382,19 @@ export default function HomePage() {
           await myragApi.createMemory(content);
           await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
           setPendingMemoryCard(null);
-          toast.success("Đã lưu vào User Memory");
+          toast.success("Đã lưu vào ghi nhớ");
         }}
         onDismissMemoryCard={() => setPendingMemoryCard(null)}
         onUndoAutoMemory={async (id) => {
           await myragApi.deleteMemory(id);
           await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
           setPendingMemoryCard(null);
-          toast.success("Đã hoàn tác memory vừa tự lưu");
+          toast.success("Đã hoàn tác ghi nhớ vừa lưu");
         }}
         onOpenConflicts={() => setConflictsOpen(true)}
         isStreaming={isStreaming}
         onSendMessage={handleSendMessage}
+        onStopStreaming={handleStopStreaming}
         onSelectCitation={(cit) => setSelectedCitation(cit)}
         selectedChunkId={selectedCitation?.chunk_id ?? null}
         onToggleSidebar={() => setMobileSidebarOpen((v) => !v)}
@@ -398,17 +415,17 @@ export default function HomePage() {
         onCreate={async (content) => {
           await myragApi.createMemory(content);
           await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
-          toast.success("Đã thêm User Memory");
+          toast.success("Đã thêm ghi nhớ mới");
         }}
         onUpdate={async (id, content) => {
           await myragApi.updateMemory(id, content);
           await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
-          toast.success("Đã cập nhật Memory");
+          toast.success("Đã cập nhật ghi nhớ");
         }}
         onDelete={async (id) => {
           await myragApi.deleteMemory(id);
           await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
-          toast.success("Đã xóa Memory");
+          toast.success("Đã xóa ghi nhớ");
         }}
       />
 
@@ -425,7 +442,7 @@ export default function HomePage() {
           await myragApi.resolveConflict(cid, action, note);
           await queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
           await queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
-          toast.success("Đã lưu quyết định xử lý xung đột");
+          toast.success("Đã lưu lựa chọn xử lý tài liệu");
         }}
       />
 
@@ -443,7 +460,7 @@ export default function HomePage() {
           toast.success(res.message);
         }}
         onTokenSaved={() => {
-          toast.success("Đã lưu Bearer Token vào phiên trình duyệt");
+          toast.success("Đã lưu mật khẩu phiên truy cập");
           queryClient.invalidateQueries();
         }}
       />
