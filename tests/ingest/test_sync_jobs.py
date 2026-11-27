@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from loguru import logger
 
 from myrag.ai.system_one import SystemOneJudge
 from myrag.api.dependencies import AppContainer
@@ -209,3 +210,49 @@ def test_vault_sync_async_api_endpoints(tmp_path: Path) -> None:
 
         tree = client.get("/api/vault/tree").json()
         assert tree["total_files"] == 1
+
+
+@pytest.mark.asyncio
+async def test_sync_job_manager_logs_warnings_for_file_errors_and_errors_for_job_failure(
+    tmp_path: Path,
+) -> None:
+    store = LocalStore(tmp_path / "index" / "myrag.sqlite", embedding_dim=1024)
+    await store.initialize()
+
+    class _PartialErrorVaultSync:
+        async def sync(self, *, on_progress: Any = None) -> SyncReport:
+            return SyncReport(
+                added=1,
+                errors=["docs/bad.pdf: System One HTTP 413"],
+                duration_ms=12.5,
+            )
+
+    class _CrashingVaultSync:
+        async def sync(self, *, on_progress: Any = None) -> SyncReport:
+            raise RuntimeError("Disk full")
+
+    captured_warn: list[str] = []
+    captured_err: list[str] = []
+    warn_sink = logger.add(lambda m: captured_warn.append(str(m)), level="WARNING")
+    err_sink = logger.add(lambda m: captured_err.append(str(m)), level="ERROR")
+    try:
+        mgr_warn = VaultSyncJobManager(
+            store=store,
+            vault_sync=_PartialErrorVaultSync(),  # type: ignore[arg-type]
+        )
+        snap_warn = await mgr_warn.start_sync()
+        done_warn = await mgr_warn.wait_for_current()
+        assert done_warn.status == "completed"
+        assert any(snap_warn.job_id in msg and "docs/bad.pdf" in msg for msg in captured_warn)
+
+        mgr_err = VaultSyncJobManager(
+            store=store,
+            vault_sync=_CrashingVaultSync(),  # type: ignore[arg-type]
+        )
+        snap_err = await mgr_err.start_sync()
+        done_err = await mgr_err.wait_for_current()
+        assert done_err.status == "failed"
+        assert any(snap_err.job_id in msg and "Disk full" in msg for msg in captured_err)
+    finally:
+        logger.remove(warn_sink)
+        logger.remove(err_sink)

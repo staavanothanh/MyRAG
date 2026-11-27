@@ -10,7 +10,6 @@ and are NEVER swallowed into silent 0.0 defaults.
 """
 
 import asyncio
-import base64
 import time
 from dataclasses import dataclass
 from typing import Any, Protocol
@@ -92,8 +91,10 @@ IMAGE_SCREEN_QUESTIONS: dict[str, dict[str, str]] = {
     "contains_informational_visual": {
         "type": "noul",
         "instructions": (
-            "Does the PDF page image contain an informational chart, graph, diagram, "
-            "data table, or scanned document text rather than purely decorative icons or logos?"
+            "Based on the PDF page title, native text excerpt, and embedded raster image "
+            "dimensions and page coverage ratios, does this page likely contain an informational "
+            "chart, graph, diagram, or image-based data table worth extracting with Vision OCR "
+            "(rather than purely decorative icons, logos, headers, or backgrounds)?"
         ),
     },
 }
@@ -440,22 +441,42 @@ class SystemOneJudge:
 
     async def screen_image(
         self,
-        image_bytes: bytes,
+        image_bytes: bytes = b"",
         *,
         page_num: int,
         title: str,
+        native_text: str = "",
+        image_metrics: list[dict[str, Any]] | None = None,
+        page_size: tuple[float, float] | None = None,
         mime_type: str = "image/png",
         thresholds: SystemOneThresholds | None = None,
     ) -> ImageScreenResult:
-        """Ask System One if a PDF page image holds informational visual/chart content."""
+        """Screen whether a PDF page holds visual/chart content using compact layout metrics."""
+        _ = mime_type
         t0 = time.perf_counter()
         active = thresholds or self.thresholds
-        b64 = base64.b64encode(image_bytes).decode("ascii")
-        state = {
-            "title": title,
+        metrics = [dict(m) for m in (image_metrics or [])[:8]]
+        max_cov = round(
+            max((float(m.get("coverage_ratio", 0.0)) for m in metrics), default=0.0),
+            3,
+        )
+        state: dict[str, Any] = {
+            "title": title[:200],
             "page": page_num,
-            "image": f"data:{mime_type};base64,{b64}",
+            "native_text_chars": len(native_text),
+            "native_text_excerpt": native_text[:1500],
+            "embedded_images_count": len(metrics),
+            "embedded_images": metrics,
+            "max_image_coverage_ratio": max_cov,
         }
+        if page_size is not None:
+            state["page_size_pt"] = {
+                "width": round(float(page_size[0]), 1),
+                "height": round(float(page_size[1]), 1),
+            }
+        if not metrics and image_bytes:
+            state["rendered_image_bytes"] = len(image_bytes)
+
         scores = await self.adapter.ask(state, IMAGE_SCREEN_QUESTIONS)
         prob = scores["contains_informational_visual"]
         return ImageScreenResult(

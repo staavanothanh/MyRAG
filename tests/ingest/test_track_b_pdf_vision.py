@@ -1,6 +1,8 @@
 """Tests for Track B `LayoutVisionPDFTrack` (page preflight, cache, visual screening, OCR)."""
 
 import io
+import json
+import os
 from pathlib import Path
 
 import pymupdf
@@ -9,6 +11,7 @@ from PIL import Image
 
 from myrag.ai.system_one import SystemOneJudge
 from myrag.db.store import LocalStore
+from myrag.exceptions import ExternalServiceError
 from myrag.ingest.track_b_pdf import LayoutVisionPDFTrack
 from myrag.ingest.vault_sync import LocalFolderConnector, VaultSync
 from tests.fakes import FakeEmbeddingAdapter, FakeLLMAdapter, FakeSystemOneAdapter
@@ -101,3 +104,58 @@ async def test_track_b_native_scanned_cache_and_visual_screening(tmp_path: Path)
     chart_file = next(f for f in files if f["title"] == "chart_report.pdf")
     rel_png = await store.get_page_image_rel_path(chart_file["id"], 1)
     assert (index_dir / rel_png).exists()
+
+
+@pytest.mark.asyncio
+async def test_track_b_large_embedded_image_screens_compactly_and_compresses_vision(
+    tmp_path: Path,
+) -> None:
+    index_dir = tmp_path / "index"
+    index_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create a large high-entropy RGB raster image so rendered 150-DPI PNG exceeds 800 KB
+    noisy_img = Image.frombytes("RGB", (1200, 900), os.urandom(1200 * 900 * 3))
+    img_buf = io.BytesIO()
+    noisy_img.save(img_buf, format="PNG")
+    noisy_png = img_buf.getvalue()
+
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text(
+        (72, 72),
+        "Market regulations overview and quarterly volume distribution chart across regions.",
+    )
+    page.insert_image(pymupdf.Rect(50, 110, 540, 760), stream=noisy_png)
+    pdf_bytes = doc.tobytes()
+    doc.close()
+
+    store = LocalStore(index_dir / "myrag.sqlite", embedding_dim=1024)
+    await store.initialize()
+    llm = FakeLLMAdapter(vision_response="## Chart Extraction\nRegion A = 64%, Region B = 36%.")
+
+    def strict_screen_scorer(state, questions):
+        serialized = json.dumps(state)
+        if "base64" in serialized.lower() or len(serialized) > 12_000:
+            raise ExternalServiceError("System One HTTP 413: token limit exceeded")
+        assert state["embedded_images_count"] >= 1
+        return {"contains_informational_visual": 0.92}
+
+    judge = SystemOneJudge(FakeSystemOneAdapter(strict_screen_scorer))
+    pdf_track = LayoutVisionPDFTrack(store=store, llm=llm, judge=judge, index_dir=index_dir)
+
+    result = await pdf_track.extract(
+        rel_path="docs/large_chart.pdf",
+        title="large_chart.pdf",
+        raw=pdf_bytes,
+    )
+    assert result.status == "indexed"
+    assert len(result.blocks) == 1
+    assert "Market regulations overview" in result.blocks[0].text
+    assert "Region A = 64%" in result.blocks[0].text
+    assert len(llm.vision_calls) == 1
+
+    raw_png_path = index_dir / result.blocks[0].page_image_rel_path
+    assert raw_png_path.exists()
+    raw_png_size = raw_png_path.stat().st_size
+    assert raw_png_size > 800_000
+    assert llm.vision_calls[0][1] < raw_png_size

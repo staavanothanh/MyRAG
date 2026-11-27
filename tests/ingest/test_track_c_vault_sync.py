@@ -6,8 +6,10 @@ from pathlib import Path
 import docx
 import pymupdf
 import pytest
+from loguru import logger
 
 from myrag.db.store import LocalStore
+from myrag.exceptions import ExternalServiceError
 from myrag.ingest.vault_sync import LocalFolderConnector, VaultSync
 from tests.fakes import FakeEmbeddingAdapter
 
@@ -82,3 +84,40 @@ async def test_vault_sync_incremental_diff_and_track_c(tmp_path: Path) -> None:
 
     # Confirm user files inside vault were never altered by MyRAG
     assert "Rotate keys every 30 days." in md_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_vault_sync_logs_per_file_errors_to_terminal_and_continues(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    (vault / "policies").mkdir(parents=True)
+
+    (vault / "policies" / "valid.md").write_text(
+        "# Valid\nKeep audit logs cleanly indexed.\n", encoding="utf-8"
+    )
+    _make_native_pdf(vault / "policies" / "broken.pdf", ["Some text that will fail Track B."])
+
+    class FailingPDFTrack:
+        async def extract(self, *, rel_path: str, title: str, raw: bytes) -> object:
+            raise ExternalServiceError("System One HTTP 413: payload too large")
+
+    store = LocalStore(tmp_path / "index" / "myrag.sqlite", embedding_dim=1024)
+    await store.initialize()
+    syncer = VaultSync(
+        connector=LocalFolderConnector(vault),
+        store=store,
+        embedder=FakeEmbeddingAdapter(),
+        pdf_track=FailingPDFTrack(),
+    )
+
+    captured: list[str] = []
+    sink_id = logger.add(lambda msg: captured.append(str(msg)), level="ERROR")
+    try:
+        report = await syncer.sync()
+    finally:
+        logger.remove(sink_id)
+
+    assert report.added == 1
+    assert len(report.errors) == 1
+    assert "broken.pdf" in report.errors[0]
+    assert "HTTP 413" in report.errors[0]
+    assert any("broken.pdf" in msg and "HTTP 413" in msg for msg in captured)

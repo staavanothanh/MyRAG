@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+from loguru import logger
+
 from myrag.db.store import LocalStore
 from myrag.ingest.vault_sync import SyncReport, VaultSync
 
@@ -199,6 +201,13 @@ class VaultSyncJobManager:
                 report = await self.vault_sync.sync(on_progress=_on_progress)
 
             result_dict = _report_to_dict(report)
+            if report.errors:
+                logger.warning(
+                    "VaultSync job {} completed with {} file error(s): {}",
+                    job_id,
+                    len(report.errors),
+                    " | ".join(report.errors[:3]),
+                )
             now = _utc_now_iso()
             if self._snapshot is not None and self._snapshot.job_id == job_id:
                 self._snapshot.status = "completed"
@@ -246,6 +255,7 @@ class VaultSyncJobManager:
         except Exception as exc:
             now = _utc_now_iso()
             err_msg = str(exc) or exc.__class__.__name__
+            logger.opt(exception=exc).error("VaultSync job {} failed: {}", job_id, err_msg)
             if self._snapshot is not None and self._snapshot.job_id == job_id:
                 self._snapshot.status = "failed"
                 self._snapshot.phase = "failed"

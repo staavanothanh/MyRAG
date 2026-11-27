@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from loguru import logger
+
 from myrag.ai.embeddings import EmbeddingAdapter
 from myrag.db.store import LocalStore
 from myrag.db.tabular_store import TabularStore
@@ -386,6 +388,7 @@ class VaultSync:
                 else:
                     report.added += 1
             except Exception as exc:
+                logger.opt(exception=exc).error("VaultSync failed for {}: {}", sf.rel_path, exc)
                 report.errors.append(f"{sf.rel_path}: {exc}")
 
         if on_progress is not None:

@@ -1,5 +1,7 @@
 """Tests for `SystemOneJudge` Truth Table decisions and fail-loud API error propagation."""
 
+import json
+
 import pytest
 
 from myrag.ai.system_one import SystemOneJudge, SystemOneThresholds
@@ -92,3 +94,82 @@ async def test_system_one_truth_table_and_fail_loud() -> None:
 
     with pytest.raises(ExternalServiceError):
         await SystemOneJudge(BrokenS1()).classify_passages("q", [_chunk(1, "gold.md", "data")])
+
+
+@pytest.mark.asyncio
+async def test_screen_image_sends_compact_layout_state_without_base64_and_fails_loud() -> None:
+    captured_states: list[dict[str, object]] = []
+
+    def screen_scorer(state, questions):
+        assert "contains_informational_visual" in questions
+        serialized = json.dumps(state)
+        assert "base64" not in serialized.lower()
+        assert "data:image/" not in serialized.lower()
+        assert len(serialized) < 8000
+        captured_states.append(state)
+        prob = 0.85 if float(state.get("max_image_coverage_ratio", 0.0)) >= 0.30 else 0.20
+        return {"contains_informational_visual": prob}
+
+    big_bytes = b"\x89PNG\r\n\x1a\n" + (b"A" * 2_500_000)
+    judge = SystemOneJudge(
+        FakeSystemOneAdapter(screen_scorer),
+        thresholds=SystemOneThresholds(image_visual=0.50),
+    )
+
+    high_res = await judge.screen_image(
+        big_bytes,
+        page_num=1,
+        title="Market Guide.pdf",
+        native_text="Export rules summary for regional tariffs and conformity.",
+        image_metrics=[{"width_px": 1200, "height_px": 800, "coverage_ratio": 0.42}],
+        page_size=(595.0, 842.0),
+    )
+    assert high_res.should_extract is True
+    assert high_res.contains_informational_visual == pytest.approx(0.85)
+    assert captured_states[0]["title"] == "Market Guide.pdf"
+    assert captured_states[0]["page"] == 1
+    assert "Export rules summary" in str(captured_states[0]["native_text_excerpt"])
+    assert captured_states[0]["embedded_images_count"] == 1
+    assert captured_states[0]["embedded_images"] == [
+        {"width_px": 1200, "height_px": 800, "coverage_ratio": 0.42}
+    ]
+    assert captured_states[0]["max_image_coverage_ratio"] == pytest.approx(0.42)
+
+    low_res = await judge.screen_image(
+        big_bytes,
+        page_num=2,
+        title="Market Guide.pdf",
+        native_text="Small header logo page.",
+        image_metrics=[{"width_px": 150, "height_px": 150, "coverage_ratio": 0.05}],
+        page_size=(595.0, 842.0),
+    )
+    assert low_res.should_extract is False
+    assert low_res.contains_informational_visual == pytest.approx(0.20)
+
+    class FailingS1:
+        model = "failing"
+
+        async def ask(self, state, questions):
+            raise RateLimitError("429 Too Many Requests")
+
+    with pytest.raises(RateLimitError):
+        await SystemOneJudge(FailingS1()).screen_image(
+            big_bytes,
+            page_num=1,
+            title="Market Guide.pdf",
+            image_metrics=[{"width_px": 1200, "height_px": 800, "coverage_ratio": 0.42}],
+        )
+
+    class BrokenS1:
+        model = "broken"
+
+        async def ask(self, state, questions):
+            raise ExternalServiceError("HTTP 502 upstream down")
+
+    with pytest.raises(ExternalServiceError):
+        await SystemOneJudge(BrokenS1()).screen_image(
+            big_bytes,
+            page_num=1,
+            title="Market Guide.pdf",
+            image_metrics=[{"width_px": 1200, "height_px": 800, "coverage_ratio": 0.42}],
+        )

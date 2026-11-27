@@ -149,7 +149,13 @@ export default function HomePage() {
           `Đồng bộ xong (+${rep.added} mới, ~${rep.updated} cập nhật, -${rep.deleted} xóa)`
         );
         if (rep.errors.length > 0) {
-          toast.warning(`Có ${rep.errors.length} lỗi nhỏ khi đọc tài liệu.`);
+          const preview = rep.errors.slice(0, 2).join(" • ");
+          const suffix =
+            rep.errors.length > 2 ? ` (+${rep.errors.length - 2} lỗi khác)` : "";
+          toast.warning(`Có ${rep.errors.length} lỗi khi đọc tài liệu`, {
+            description: `${preview}${suffix}`,
+            duration: 10000,
+          });
         }
       } else if (syncStatus.status === "failed") {
         toast.error(`Lỗi đồng bộ kho: ${syncStatus.error || "Không xác định"}`);
