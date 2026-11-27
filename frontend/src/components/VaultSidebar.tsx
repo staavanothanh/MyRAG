@@ -9,10 +9,12 @@ import {
   ChevronRight,
   CloudDownload,
   FolderOpen,
+  ListTree,
   MessageSquarePlus,
   Moon,
   Pencil,
   RefreshCw,
+  Search,
   Settings,
   Sun,
   Trash2,
@@ -23,7 +25,12 @@ import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
-import type { ChatSession, SyncJobStatusResponse, VaultTreeResponse } from "@/lib/api";
+import type {
+  ChatSession,
+  SyncJobStatusResponse,
+  VaultFileItem,
+  VaultTreeResponse,
+} from "@/lib/api";
 import { useTheme } from "@/lib/stores/theme-store";
 import { cn } from "@/lib/utils";
 
@@ -33,6 +40,7 @@ interface VaultSidebarProps {
   onToggleFile: (fileId: string) => void;
   onToggleCollectionFiles: (fileIds: string[]) => void;
   onSelectAllScope: () => void;
+  onInspectFile: (file: VaultFileItem) => void;
   onSyncVault: () => void;
   isSyncing: boolean;
   syncProgress?: SyncJobStatusResponse | null;
@@ -72,6 +80,7 @@ export function VaultSidebar({
   onToggleFile,
   onToggleCollectionFiles,
   onSelectAllScope,
+  onInspectFile,
   onSyncVault,
   isSyncing,
   syncProgress,
@@ -93,12 +102,29 @@ export function VaultSidebar({
 }: VaultSidebarProps) {
   const { isDark, setTheme } = useTheme();
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [sidebarFilter, setSidebarFilter] = useState("");
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editTitleDraft, setEditTitleDraft] = useState("");
   const [renamingBusy, setRenamingBusy] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const allSelected = selectedFileIds.length === 0;
+  const normalizedFilter = sidebarFilter.trim().toLowerCase();
+  const visibleSessions = normalizedFilter
+    ? sessions.filter((s) => s.title.toLowerCase().includes(normalizedFilter))
+    : sessions;
+  const visibleCollections = (tree?.collections ?? [])
+    .map((col) => {
+      if (!normalizedFilter) return col;
+      const colMatch =
+        col.name.toLowerCase().includes(normalizedFilter) ||
+        (col.name === "root" && "thư mục gốc".includes(normalizedFilter));
+      const matchedFiles = colMatch
+        ? col.files
+        : col.files.filter((f) => f.title.toLowerCase().includes(normalizedFilter));
+      return { ...col, files: matchedFiles };
+    })
+    .filter((col) => col.files.length > 0 || !normalizedFilter);
 
   const commitRename = async (id: string) => {
     const clean = editTitleDraft.trim();
@@ -129,7 +155,7 @@ export function VaultSidebar({
           <Button
             variant="ghost"
             size="icon"
-            className="h-8 w-8"
+            className="h-11 w-11 md:h-8 md:w-8"
             onClick={() => setTheme(isDark ? "light" : "dark")}
             title={isDark ? "Chuyển nền sáng" : "Chuyển nền tối"}
             aria-label={isDark ? "Chuyển sang giao diện sáng" : "Chuyển sang giao diện tối"}
@@ -139,7 +165,7 @@ export function VaultSidebar({
           <Button
             variant="ghost"
             size="icon"
-            className="h-8 w-8"
+            className="h-11 w-11 md:h-8 md:w-8"
             onClick={onOpenSettings}
             title="Cài đặt"
             aria-label="Mở cài đặt"
@@ -199,15 +225,37 @@ export function VaultSidebar({
         </div>
       </div>
 
-      <div className="px-3 pb-2">
-        <div className="text-xs font-medium text-muted-foreground mb-1.5">
-          Phiên trò chuyện ({sessions.length})
+      <div className="px-3 pb-2 space-y-2">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            value={sidebarFilter}
+            onChange={(e) => setSidebarFilter(e.target.value)}
+            placeholder="Tìm phiên chat hoặc tệp…"
+            aria-label="Lọc phiên trò chuyện và tài liệu"
+            className="h-8 pl-8 pr-7 text-xs bg-background"
+          />
+          {sidebarFilter && (
+            <button
+              type="button"
+              onClick={() => setSidebarFilter("")}
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
+              aria-label="Xóa từ khóa tìm kiếm"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
-        <div className="max-h-[34vh] overflow-y-auto space-y-1 pr-1">
-          {sessions.length === 0 ? (
-            <p className="text-xs text-muted-foreground py-2 px-1">Chưa có cuộc trò chuyện nào.</p>
+        <div className="text-xs font-medium text-muted-foreground">
+          Phiên trò chuyện ({visibleSessions.length})
+        </div>
+        <div className="max-h-[30vh] overflow-y-auto space-y-1 pr-1">
+          {visibleSessions.length === 0 ? (
+            <p className="text-xs text-muted-foreground py-2 px-1">
+              {normalizedFilter ? "Không có phiên chat nào khớp." : "Chưa có cuộc trò chuyện nào."}
+            </p>
           ) : (
-            sessions.map((s) => {
+            visibleSessions.map((s) => {
               const isEditing = editingSessionId === s.id;
               const isConfirmingDelete = confirmDeleteId === s.id;
               return (
@@ -398,7 +446,7 @@ export function VaultSidebar({
           </span>
         </label>
 
-        {tree?.collections.map((col) => {
+        {visibleCollections.map((col) => {
           const isOpen = !collapsed[col.name];
           const colLabel = col.name === "root" ? "Thư mục gốc" : col.name;
           const activeFiles = col.files.filter(
@@ -446,25 +494,38 @@ export function VaultSidebar({
                     const isActive = !f.lifecycle_status || f.lifecycle_status === "active";
                     const isFileChecked = selectedFileIds.includes(f.id);
                     return (
-                      <label
+                      <div
                         key={f.id}
                         className={cn(
-                          "flex items-center gap-2 rounded-md px-2 py-1 text-xs cursor-pointer hover:bg-accent/40",
+                          "group flex items-center gap-1.5 rounded-md px-2 py-1 text-xs hover:bg-accent/40",
                           !isActive ? "text-muted-foreground/50 line-through" : "text-foreground/90"
                         )}
                         title={f.effective_note || f.status_message || f.rel_path}
                       >
-                        <Checkbox
-                          checked={isFileChecked}
-                          disabled={!isActive}
-                          onCheckedChange={() => onToggleFile(f.id)}
-                          aria-label={`Chọn tệp ${f.title}`}
-                        />
-                        <span className="truncate flex-1">{f.title}</span>
+                        <label className="flex flex-1 items-center gap-2 min-w-0 cursor-pointer">
+                          <Checkbox
+                            checked={isFileChecked}
+                            disabled={!isActive}
+                            onCheckedChange={() => onToggleFile(f.id)}
+                            aria-label={`Chọn tệp ${f.title}`}
+                          />
+                          <span className="truncate flex-1">{f.title}</span>
+                        </label>
+                        {isActive && (
+                          <button
+                            type="button"
+                            onClick={() => onInspectFile(f)}
+                            className="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-background/70 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 shrink-0 transition-opacity"
+                            title="Xem mục lục và thông tin tệp"
+                            aria-label={`Xem thông tin và mục lục ${f.title}`}
+                          >
+                            <ListTree className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         <span className="shrink-0 text-[11px] text-muted-foreground">
                           {formatVaultFileStatus(f)}
                         </span>
-                      </label>
+                      </div>
                     );
                   })}
                 </div>

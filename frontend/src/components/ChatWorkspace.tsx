@@ -11,8 +11,11 @@ import {
   Copy,
   List,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   RefreshCw,
   RotateCw,
+  Search,
   Send,
   ShieldAlert,
   ShieldCheck,
@@ -62,6 +65,9 @@ interface ChatWorkspaceProps {
   onSelectCitation: (citations: CitationItem[], index: number) => void;
   selectedChunkId: number | null;
   onToggleSidebar: () => void;
+  desktopSidebarOpen: boolean;
+  onToggleDesktopSidebar: () => void;
+  onOpenQuickSwitcher: () => void;
 }
 
 interface SlashCommandOption {
@@ -376,6 +382,9 @@ export function ChatWorkspace({
   onSelectCitation,
   selectedChunkId,
   onToggleSidebar,
+  desktopSidebarOpen,
+  onToggleDesktopSidebar,
+  onOpenQuickSwitcher,
 }: ChatWorkspaceProps) {
   const [draft, setDraft] = useState("");
   const [forcedSlashMenu, setForcedSlashMenu] = useState(false);
@@ -515,11 +524,25 @@ export function ChatWorkspace({
           <Button
             variant="ghost"
             size="icon"
-            className="md:hidden h-9 w-9 shrink-0"
+            className="md:hidden h-11 w-11 shrink-0"
             onClick={onToggleSidebar}
             aria-label="Mở thanh kho tài liệu"
           >
-            <Menu className="h-4 w-4" />
+            <Menu className="h-5 w-5" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            className="hidden md:inline-flex h-8 w-8 shrink-0"
+            onClick={onToggleDesktopSidebar}
+            title={desktopSidebarOpen ? "Thu gọn thanh bên" : "Mở rộng thanh bên"}
+            aria-label={desktopSidebarOpen ? "Thu gọn thanh bên" : "Mở rộng thanh bên"}
+          >
+            {desktopSidebarOpen ? (
+              <PanelLeftClose className="h-4 w-4" />
+            ) : (
+              <PanelLeftOpen className="h-4 w-4" />
+            )}
           </Button>
           <div className="min-w-0">
             <h1 className="truncate text-sm font-semibold text-foreground">
@@ -561,6 +584,21 @@ export function ChatWorkspace({
             </div>
           </div>
         </div>
+
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={onOpenQuickSwitcher}
+          className="hidden sm:inline-flex h-8 gap-2 px-2.5 text-xs text-muted-foreground hover:text-foreground shrink-0"
+          aria-label="Tìm nhanh (Ctrl+K)"
+        >
+          <Search className="h-3.5 w-3.5" />
+          <span>Tìm nhanh</span>
+          <kbd className="rounded border border-border bg-background px-1.5 py-0.5 font-mono text-[10px]">
+            Ctrl K
+          </kbd>
+        </Button>
       </header>
 
       <div

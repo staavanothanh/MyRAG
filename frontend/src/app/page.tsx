@@ -6,7 +6,9 @@ import { toast } from "sonner";
 import { ChatWorkspace } from "@/components/ChatWorkspace";
 import { CitationInspector } from "@/components/CitationInspector";
 import { ConflictDialog } from "@/components/ConflictDialog";
+import { FileOutlineDialog } from "@/components/FileOutlineDialog";
 import { MemoryDialog } from "@/components/MemoryDialog";
+import { QuickSwitcherDialog } from "@/components/QuickSwitcherDialog";
 import { SettingsDialog } from "@/components/SettingsDialog";
 import { VaultSidebar } from "@/components/VaultSidebar";
 import {
@@ -17,6 +19,7 @@ import {
   myragApi,
   type SettingsUpdatePayload,
   streamChat,
+  type VaultFileItem,
   type VerificationResult,
 } from "@/lib/api";
 
@@ -32,6 +35,20 @@ export default function HomePage() {
   const [memoriesOpen, setMemoriesOpen] = useState(false);
   const [conflictsOpen, setConflictsOpen] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
+  const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
+  const [inspectingFile, setInspectingFile] = useState<VaultFileItem | null>(null);
+
+  useEffect(() => {
+    const handleGlobalKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setQuickSwitcherOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", handleGlobalKey);
+    return () => window.removeEventListener("keydown", handleGlobalKey);
+  }, []);
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [pendingUserQuery, setPendingUserQuery] = useState<string | null>(null);
@@ -365,13 +382,25 @@ export default function HomePage() {
 
   return (
     <div className="flex h-dvh w-screen overflow-hidden bg-background text-foreground">
-      <div className={mobileSidebarOpen ? "fixed inset-y-0 left-0 z-40 flex md:static" : "hidden md:flex"}>
+      <div
+        className={
+          mobileSidebarOpen
+            ? "fixed inset-y-0 left-0 z-40 flex md:static"
+            : desktopSidebarOpen
+              ? "hidden md:flex"
+              : "hidden"
+        }
+      >
         <VaultSidebar
           tree={tree}
           selectedFileIds={selectedFileIds}
           onToggleFile={handleToggleFile}
           onToggleCollectionFiles={handleToggleCollectionFiles}
           onSelectAllScope={() => setSelectedFileIds([])}
+          onInspectFile={(file) => {
+            setInspectingFile(file);
+            setMobileSidebarOpen(false);
+          }}
           onSyncVault={() => syncMutation.mutate()}
           isSyncing={syncMutation.isPending || syncStatus?.status === "running"}
           syncProgress={syncStatus?.status === "running" ? syncStatus : null}
@@ -440,6 +469,9 @@ export default function HomePage() {
         onSelectCitation={(cits, idx) => setInspectorState({ citations: cits, index: idx })}
         selectedChunkId={selectedCitation?.chunk_id ?? null}
         onToggleSidebar={() => setMobileSidebarOpen((v) => !v)}
+        desktopSidebarOpen={desktopSidebarOpen}
+        onToggleDesktopSidebar={() => setDesktopSidebarOpen((v) => !v)}
+        onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
       />
 
       <CitationInspector
@@ -509,6 +541,35 @@ export default function HomePage() {
           toast.success("Đã lưu mật khẩu phiên truy cập");
           queryClient.invalidateQueries();
         }}
+      />
+
+      <FileOutlineDialog
+        file={inspectingFile}
+        open={Boolean(inspectingFile)}
+        onOpenChange={(open) => {
+          if (!open) setInspectingFile(null);
+        }}
+        onSelectOnlyFile={(fileId) => setSelectedFileIds([fileId])}
+      />
+
+      <QuickSwitcherDialog
+        open={quickSwitcherOpen}
+        onOpenChange={setQuickSwitcherOpen}
+        sessions={sessions}
+        files={vaultFiles}
+        onSelectSession={(id) => {
+          setManualSessionId(id);
+          setMobileSidebarOpen(false);
+        }}
+        onNewSession={() => {
+          createSessionMutation.mutate();
+          setMobileSidebarOpen(false);
+        }}
+        onSelectFileScope={(fileId) => setSelectedFileIds([fileId])}
+        onInspectFile={(file) => setInspectingFile(file)}
+        onOpenMemories={() => setMemoriesOpen(true)}
+        onOpenConflicts={() => setConflictsOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
       />
     </div>
   );

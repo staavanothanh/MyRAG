@@ -42,6 +42,7 @@
   --color-border: var(--border);
   --color-destructive: var(--destructive);
   --color-destructive-tint: var(--danger-tint);
+  --color-danger-deep: var(--danger-deep);
   --color-accent-foreground: var(--accent-foreground);
   --color-accent: var(--accent);
   --color-muted-foreground: var(--muted-foreground);
@@ -56,7 +57,7 @@
   --color-card-foreground: var(--card-foreground);
   --color-card: var(--card);
 
-  /* owned hues — exposed as utilities (bg-fern, text-teal, border-gold…) */
+  /* owned hues — Quiet Green system */
   --color-fern: var(--fern);
   --color-fern-deep: var(--fern-deep);
   --color-fern-tint: var(--fern-tint);
@@ -69,32 +70,21 @@
   --color-teal: var(--teal);
   --color-teal-deep: var(--teal-deep);
   --color-teal-tint: var(--teal-tint);
-  --color-plum: var(--plum);
-  --color-plum-tint: var(--plum-tint);
-  --color-mauve: var(--mauve);
-  --color-mauve-deep: var(--mauve-deep);
-  --color-mauve-tint: var(--mauve-tint);
   --color-slate-hue: var(--slate);
   --color-slate-hue-deep: var(--slate-deep);
   --color-slate-hue-tint: var(--slate-tint);
-  --color-violet-hue: var(--violet);
-  --color-violet-hue-deep: var(--violet-deep);
-  --color-violet-hue-tint: var(--violet-tint);
   --color-clay: var(--clay);
   --color-clay-deep: var(--clay-deep);
   --color-clay-tint: var(--clay-tint);
   --color-warn: var(--warn);
+  --color-warn-deep: var(--warn-deep);
   --color-warn-tint: var(--warn-tint);
 
   /* content-type hues — dots, ticks, chips only; never washes */
-  --color-type-video: var(--type-video);
-  --color-type-video-soft: var(--type-video-soft);
   --color-type-pdf: var(--type-pdf);
   --color-type-pdf-soft: var(--type-pdf-soft);
   --color-type-web: var(--type-web);
   --color-type-web-soft: var(--type-web-soft);
-  --color-type-audio: var(--type-audio);
-  --color-type-audio-soft: var(--type-audio-soft);
   --color-type-paper: var(--type-paper);
   --color-type-paper-soft: var(--type-paper-soft);
   --color-type-note: var(--type-note);
@@ -107,7 +97,6 @@
   /* evidence classes — citation chips & popovers */
   --color-cite-source: var(--cite-source);
   --color-cite-note: var(--cite-note);
-  --color-cite-derived: var(--cite-derived);
   --color-cite-external: var(--cite-external);
   --color-cite-synthesis: var(--cite-synthesis);
   --color-cite-warn: var(--cite-warn);
@@ -152,20 +141,9 @@
   --teal-deep: #095a51;
   --teal-tint: #ddece8;
 
-  --plum: #5d4991;
-  --plum-tint: #eae6f3;
-
-  --mauve: #8d5b80;
-  --mauve-deep: #714566;
-  --mauve-tint: #f1e5ee;
-
   --slate: #4e6b84;
   --slate-deep: #3a5468;
   --slate-tint: #e1e8ee;
-
-  --violet: #6e51a6;
-  --violet-deep: #57408a;
-  --violet-tint: #ebe5f5;
 
   --clay: #b0451f;
   --clay-deep: #93330f;
@@ -217,14 +195,10 @@
      aliases — re-resolve automatically in dark; defined once
      -------------------------------------------------------------- */
   /* content-type hues */
-  --type-video: var(--plum);
-  --type-video-soft: var(--plum-tint);
   --type-pdf: var(--gold);
   --type-pdf-soft: var(--gold-tint);
   --type-web: var(--sage);
   --type-web-soft: var(--sage-tint);
-  --type-audio: var(--mauve);
-  --type-audio-soft: var(--mauve-tint);
   --type-paper: var(--slate);
   --type-paper-soft: var(--slate-tint);
   --type-note: var(--gold);
@@ -239,8 +213,6 @@
   --cite-source-deep: var(--teal-deep);
   --cite-note: var(--gold);
   --cite-note-deep: var(--gold-deep);
-  --cite-derived: var(--violet);
-  --cite-derived-deep: var(--violet-deep);
   --cite-external: var(--slate);
   --cite-external-deep: var(--slate-deep);
   --cite-synthesis: var(--ink-faint);
@@ -283,7 +255,7 @@
   --chart-1: var(--fern);
   --chart-2: var(--teal);
   --chart-3: var(--gold);
-  --chart-4: var(--plum);
+  --chart-4: var(--clay);
   --chart-5: var(--slate);
   --sidebar: var(--bg-deep);
   --sidebar-foreground: var(--ink);
@@ -312,17 +284,9 @@
   --teal: #3fb3a5;
   --teal-deep: #64c5b9;
   --teal-tint: #16302c;
-  --plum: #a290d3;
-  --plum-tint: #29253a;
-  --mauve: #c892ba;
-  --mauve-deep: #d6a8cb;
-  --mauve-tint: #322230;
   --slate: #8fafc8;
   --slate-deep: #a5c1d6;
   --slate-tint: #212b34;
-  --violet: #a995db;
-  --violet-deep: #bcaae6;
-  --violet-tint: #2b2540;
   --clay: #f08a5c;
   --clay-deep: #f5a07a;
   --clay-tint: #35211a;
@@ -438,12 +402,14 @@
     content: none !important;
   }
 
-  /* Tailwind preflight removes the browser defaults used by the editor preview. */
-  .w-md-editor-preview :where(.wmde-markdown ul) {
-    list-style-type: disc;
-  }
-
-  .w-md-editor-preview :where(.wmde-markdown ol) {
-    list-style-type: decimal;
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 }

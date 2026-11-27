@@ -177,7 +177,7 @@ export function CitationInspector({
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-8 w-8"
+                  className="h-11 w-11 md:h-8 md:w-8"
                   disabled={activeIndex <= 0}
                   onClick={() => onNavigate(activeIndex - 1)}
                   title="Nguồn trước"
@@ -188,7 +188,7 @@ export function CitationInspector({
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-8 w-8"
+                  className="h-11 w-11 md:h-8 md:w-8"
                   disabled={activeIndex >= citations.length - 1}
                   onClick={() => onNavigate(activeIndex + 1)}
                   title="Nguồn tiếp theo"
@@ -201,7 +201,7 @@ export function CitationInspector({
             <Button
               variant="ghost"
               size="icon"
-              className="h-8 w-8"
+              className="h-11 w-11 md:h-8 md:w-8"
               onClick={onClose}
               aria-label="Đóng chi tiết nguồn"
             >
@@ -418,7 +418,7 @@ export function CitationInspector({
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="h-8 w-8 text-white hover:bg-white/15"
+                className="h-11 w-11 md:h-8 md:w-8 text-white hover:bg-white/15"
                 disabled={lightboxZoom <= 1}
                 onClick={() => setLightboxZoom((z) => Math.max(1, Number((z - 0.5).toFixed(1))))}
                 aria-label="Thu nhỏ ảnh"
@@ -432,7 +432,7 @@ export function CitationInspector({
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="h-8 w-8 text-white hover:bg-white/15"
+                className="h-11 w-11 md:h-8 md:w-8 text-white hover:bg-white/15"
                 disabled={lightboxZoom >= 2.5}
                 onClick={() => setLightboxZoom((z) => Math.min(2.5, Number((z + 0.5).toFixed(1))))}
                 aria-label="Phóng to ảnh"
@@ -443,7 +443,7 @@ export function CitationInspector({
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="h-8 w-8 text-white hover:bg-white/15"
+                className="h-11 w-11 md:h-8 md:w-8 text-white hover:bg-white/15"
                 onClick={() => setLightboxOpen(false)}
                 aria-label="Đóng xem toàn màn hình"
               >
