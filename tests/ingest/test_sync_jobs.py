@@ -107,6 +107,43 @@ async def test_sync_job_manager_runs_in_background_single_flight_and_tracks_prog
 
 
 @pytest.mark.asyncio
+async def test_concurrent_starts_share_one_job_during_persistence(tmp_path: Path) -> None:
+    store = LocalStore(tmp_path / "index" / "myrag.sqlite")
+    await store.initialize()
+    gate = asyncio.Event()
+    fake_sync = _GatedFakeVaultSync(gate)
+    manager = VaultSyncJobManager(store=store, vault_sync=fake_sync)  # type: ignore[arg-type]
+    snapshots = await asyncio.gather(*(manager.start_sync() for _ in range(8)))
+    assert len({snapshot.job_id for snapshot in snapshots}) == 1
+    gate.set()
+    result = await manager.wait_for_current()
+    assert result.status == "completed"
+    assert fake_sync.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_incomplete_scan_cannot_be_reported_as_complete(tmp_path: Path) -> None:
+    class IncompleteSync:
+        async def sync(self, *, on_progress: Any = None) -> SyncReport:
+            return SyncReport(scan_complete=False)
+
+    store = LocalStore(tmp_path / "index" / "myrag.sqlite")
+    await store.initialize()
+    manager = VaultSyncJobManager(store=store, vault_sync=IncompleteSync())  # type: ignore[arg-type]
+    await manager.start_sync()
+    done = await manager.wait_for_current()
+    assert done.status == "completed_with_errors"
+    assert done.result is not None
+    assert done.result["scan_complete"] is False
+    assert done.result["outcome"] == "completed_with_errors"
+    restored = await VaultSyncJobManager(
+        store=store,
+        vault_sync=IncompleteSync(),  # type: ignore[arg-type]
+    ).get_status()
+    assert restored.result == done.result
+
+
+@pytest.mark.asyncio
 async def test_sync_job_manager_records_failure_and_recovers_stale_jobs(tmp_path: Path) -> None:
     db_path = tmp_path / "index" / "myrag.sqlite"
     store = LocalStore(db_path, embedding_dim=1024)

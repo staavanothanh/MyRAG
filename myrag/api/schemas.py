@@ -26,6 +26,8 @@ class SyncResponse(BaseModel):
     skipped: int
     errors: list[str]
     duration_ms: float
+    scan_complete: bool | None = None
+    outcome: str | None = None
 
 
 class SyncJobStatusResponse(BaseModel):

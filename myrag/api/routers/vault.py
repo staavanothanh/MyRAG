@@ -45,6 +45,8 @@ def _to_job_response(snap: SyncJobSnapshot) -> SyncJobStatusResponse:
             skipped=int(snap.result["skipped"]),
             errors=list(snap.result.get("errors") or []),
             duration_ms=float(snap.result["duration_ms"]),
+            scan_complete=snap.result.get("scan_complete"),
+            outcome=snap.result.get("outcome"),
         )
         if snap.result is not None
         else None
@@ -139,6 +141,10 @@ async def sync_vault(
         skipped=report.skipped,
         errors=report.errors,
         duration_ms=round(report.duration_ms, 2),
+        scan_complete=report.scan_complete,
+        outcome="completed_with_errors"
+        if report.errors or not report.scan_complete
+        else "completed",
     )
 
 
@@ -175,6 +181,12 @@ async def sync_gdrive_mirror(
             skipped=rep.vault_sync.skipped,
             errors=rep.vault_sync.errors,
             duration_ms=round(rep.vault_sync.duration_ms, 2),
+            scan_complete=rep.vault_sync.scan_complete,
+            outcome=(
+                "completed_with_errors"
+                if rep.vault_sync.errors or not rep.vault_sync.scan_complete
+                else "completed"
+            ),
         ),
         duration_ms=round(rep.duration_ms, 2),
     )

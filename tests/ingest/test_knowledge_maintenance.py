@@ -6,7 +6,7 @@ import pytest
 
 from myrag.db.store import LocalStore
 from myrag.ingest.knowledge_maintenance import KnowledgeMaintenance
-from myrag.ingest.vault_sync import LocalFolderConnector, VaultSync
+from myrag.ingest.vault_sync import LocalFolderConnector, ScanDiagnostics, VaultSync
 from tests.fakes import FakeEmbeddingAdapter
 
 
@@ -43,6 +43,34 @@ async def test_inspect_diff_and_missing_root_does_not_delete_index(tmp_path: Pat
     assert report.deleted == 0
     assert len(await store.list_vault_files()) == 1
     assert not vault.exists()
+
+
+@pytest.mark.asyncio
+async def test_incomplete_scan_does_not_infer_deletion_or_call_embedding(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "first.md").write_text("original", encoding="utf-8")
+    store = LocalStore(tmp_path / "index" / "index.sqlite")
+    await store.initialize()
+    connector = LocalFolderConnector(vault)
+    embedder = FakeEmbeddingAdapter()
+    sync = VaultSync(connector=connector, store=store, embedder=embedder)
+    assert (await sync.sync()).added == 1
+    calls = len(embedder.calls)
+
+    class IncompleteConnector(LocalFolderConnector):
+        def scan_snapshot(self):
+            return [], ScanDiagnostics(complete=False, errors=["fixture denied"])
+
+    incomplete = IncompleteConnector(vault)
+    inspected = await KnowledgeMaintenance(store=store, connector=incomplete).inspect()
+    assert inspected["pending_changes"] is None
+    assert inspected["deleted"] == []
+    report = await VaultSync(connector=incomplete, store=store, embedder=embedder).sync()
+    assert not report.scan_complete
+    assert report.deleted == 0
+    assert len(await store.list_vault_files()) == 1
+    assert len(embedder.calls) == calls
 
 
 @pytest.mark.asyncio

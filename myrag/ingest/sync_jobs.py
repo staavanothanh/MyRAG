@@ -32,6 +32,10 @@ def _report_to_dict(report: SyncReport) -> dict[str, Any]:
         "skipped": report.skipped,
         "errors": list(report.errors),
         "duration_ms": round(report.duration_ms, 2),
+        "scan_complete": report.scan_complete,
+        "outcome": "completed_with_errors"
+        if report.errors or not report.scan_complete
+        else "completed",
     }
 
 
@@ -69,6 +73,7 @@ class VaultSyncJobManager:
         self.conflict_resolver = conflict_resolver
         self._active_task: asyncio.Task[SyncJobSnapshot] | None = None
         self._snapshot: SyncJobSnapshot | None = None
+        self._start_lock = asyncio.Lock()
 
     def _copy_snapshot(self) -> SyncJobSnapshot | None:
         snap = self._snapshot
@@ -110,7 +115,11 @@ class VaultSyncJobManager:
         )
 
     async def start_sync(self) -> SyncJobSnapshot:
-        """Start background sync or return the active job snapshot if already running."""
+        """Start or join a background sync within this manager instance."""
+        async with self._start_lock:
+            return await self._start_sync_locked()
+
+    async def _start_sync_locked(self) -> SyncJobSnapshot:
         if (
             self._active_task is not None
             and not self._active_task.done()
@@ -210,10 +219,11 @@ class VaultSyncJobManager:
                     len(report.errors),
                     " | ".join(report.errors[:3]),
                 )
-            outcome = "completed_with_errors" if report.errors else "completed"
+            incomplete = bool(report.errors) or not report.scan_complete
+            outcome = "completed_with_errors" if incomplete else "completed"
             detail = (
                 "Đã cập nhật một phần; có tài liệu chưa xử lý được."
-                if report.errors
+                if incomplete
                 else "Hoàn tất đồng bộ kho."
             )
             now = _utc_now_iso()
