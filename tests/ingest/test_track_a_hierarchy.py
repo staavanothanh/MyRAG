@@ -346,3 +346,76 @@ def test_adr05_hierarchy_helpers_avoid_custom_regex_and_handle_edge_numbers() ->
         track_a.classify_hierarchy_row({"item": "R1", "desc": "Group Root", "val": "12.50"})
         is not None
     )
+
+
+@pytest.mark.asyncio
+async def test_differential_six_levels_large_group_paren_note_and_rootless_subtree(
+    tmp_path: Path,
+) -> None:
+    """Verify Phase A/B parity on 6-level depth, >600-row groups, paren notes, and rootless rows."""
+    lines: list[bytes] = [
+        b"Code,Desc,Rate,Note\n",
+        b",Opening single-cell note,,\n",
+        # Rootless depth-3 subheader with depth-4 children before first depth-0 root
+        b"O3,- - - Rootless Level3,,\n",
+        b"O4A,- - - - Rootless Child A,5%,ok\n",
+        b"O4B,- - - - Rootless Child B,5%,ok\n",
+        # Depth-0 root followed by multi-cell parenthesized note and 6 levels + >600 rows
+        b"R0,Chapter Root Description,0%,hdr\n",
+        b"N1,(Parenthesized multi-cell footnote),0%,Applies to chapter\n",
+        b"L1,- Level 1,,\n",
+        b"L2,- - Level 2,,\n",
+        b"L3,- - - Level 3,,\n",
+        b"L4,- - - - Level 4,,\n",
+        b"L5,- - - - - Level 5,,\n",
+        *[f"L6_{i},- - - - - - Leaf {i},{i % 15}%,\n".encode() for i in range(620)],
+    ]
+    res = await extract_track_a(
+        rel_path="tariff/deep_sample.csv",
+        title="deep_sample.csv",
+        file_ext=".csv",
+        raw=b"".join(lines),
+    )
+    sheet = res.sheets[0]
+    tstore = TabularStore(tmp_path / "deep_diff.duckdb")
+    loaded = await tstore.load_sheet_from_rows(sheet.table_name, sheet.sql_columns, sheet.rows)
+    assert loaded == len(sheet.rows)
+
+    all_rows = (
+        await tstore.query_readonly(
+            f'SELECT * FROM "{sheet.table_name}" ORDER BY row_index', max_rows=1000
+        )
+    ).rows
+
+    # Verify Phase A == Phase B on edge rows and deepest leaf (>600 rows from root)
+    probe_rows = [
+        *all_rows[:12],
+        all_rows[len(all_rows) // 2],
+        all_rows[-1],
+    ]
+    for row in probe_rows:
+        phase_a = await resolve_parent_context(
+            tabular_store=tstore,
+            table_name=sheet.table_name,
+            row=row,
+            scan_cap=10000,
+        )
+        assert " > ".join(phase_a) == row["parent_context"], row
+
+    rootless_l3 = next(r for r in all_rows if r["code"] == "O3")
+    assert rootless_l3["parent_row_index"] is None
+    assert rootless_l3["parent_context"] == ""
+
+    rootless_l4 = next(r for r in all_rows if r["code"] == "O4B")
+    assert rootless_l4["parent_row_index"] == rootless_l3["row_index"]
+    assert rootless_l4["parent_context"] == "Rootless Level3"
+
+    paren_note = next(r for r in all_rows if r["code"] == "N1")
+    assert paren_note["parent_row_index"] is None
+    assert paren_note["parent_context"] == ""
+
+    deepest = all_rows[-1]
+    assert (
+        deepest["parent_context"]
+        == "Chapter Root Description > Level 1 > Level 2 > Level 3 > Level 4 > Level 5"
+    )
