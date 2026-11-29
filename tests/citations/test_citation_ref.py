@@ -482,3 +482,30 @@ def test_generic_evidence_resolution_across_languages_and_rejects_random_numbers
         }
     ]
     assert resolve_citation("rates.xlsx | Sheet Data, Row 2", unlabeled_tab).state == "resolved"
+
+
+def test_adr05_zero_regex_in_citation_ref_and_verifier_plus_bracket_edge_cases() -> None:
+    import ast
+    from pathlib import Path
+
+    for rel in ("myrag/rag/citation_ref.py", "myrag/rag/verifier.py"):
+        tree = ast.parse(Path(rel).read_text(encoding="utf-8"))
+        imported_mods = {
+            alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Import)
+            for alias in node.names
+        }
+        assert "re" not in imported_mods, f"{rel} must not import `re`"
+
+    ev = [{"title": "a.pdf", "label": "a.pdf | Trang 2", "page_start": 2, "page_end": 2}]
+    # Markdown links [text](url) are ignored while inline citation [a.pdf | Trang 2] resolves
+    from myrag.rag.verifier import check_inline_citations
+
+    cc = check_inline_citations("Xem [link](https://example.com) và [a.pdf | Trang 2].", ev)
+    assert (cc.cited_count, cc.matched_count, cc.unmatched_labels) == (1, 1, [])
+    # Unicode superscript digit must safely resolve to invalid without raising ValueError
+    assert (
+        resolve_citation("[a.pdf | Trang 2]", [{"title": "a.pdf", "page_start": "²"}]).state
+        == "invalid"
+    )
