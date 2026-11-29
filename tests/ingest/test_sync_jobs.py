@@ -32,6 +32,7 @@ class _GatedFakeVaultSync:
         self.gate = gate
         self.fail = fail
         self.calls = 0
+        self.progress_reported = asyncio.Event()
 
     async def sync(self, *, on_progress: Any = None) -> SyncReport:
         self.calls += 1
@@ -39,7 +40,8 @@ class _GatedFakeVaultSync:
             on_progress(
                 "indexing", "docs/manual.pdf", 1, 2, "Đang OCR/xử lý trang 3/10 — manual.pdf"
             )
-        await self.gate.wait()
+        self.progress_reported.set()
+        await asyncio.wait_for(self.gate.wait(), timeout=5.0)
         if self.fail:
             raise RuntimeError("Simulated sync failure")
         if on_progress is not None:
@@ -51,7 +53,16 @@ class _GatedFakeVaultSync:
 async def test_sync_job_manager_runs_in_background_single_flight_and_tracks_progress(
     tmp_path: Path,
 ) -> None:
-    store = LocalStore(tmp_path / "index" / "myrag.sqlite", embedding_dim=1024)
+    settings_entered = asyncio.Event()
+    release_settings = asyncio.Event()
+
+    class DelayedSettingsStore(LocalStore):
+        async def get_all_settings(self):
+            settings_entered.set()
+            await asyncio.wait_for(release_settings.wait(), timeout=5.0)
+            return await super().get_all_settings()
+
+    store = DelayedSettingsStore(tmp_path / "index" / "myrag.sqlite", embedding_dim=1024)
     await store.initialize()
 
     gate = asyncio.Event()
@@ -62,8 +73,14 @@ async def test_sync_job_manager_runs_in_background_single_flight_and_tracks_prog
     assert snap1.status == "running"
     assert snap1.job_id
 
-    # Yield to loop briefly so `_run_job` hits `on_progress` and pauses at gate
-    await asyncio.sleep(0.02)
+    # Startup can be arbitrarily delayed by DB work; elapsed time does not prove progress.
+    await asyncio.wait_for(settings_entered.wait(), timeout=5.0)
+    before_progress = await manager.get_status()
+    assert before_progress.status == "running"
+    assert before_progress.current_file == ""
+    assert fake_sync.calls == 0
+    release_settings.set()
+    await asyncio.wait_for(fake_sync.progress_reported.wait(), timeout=5.0)
 
     snap2 = await manager.start_sync()
     assert snap2.job_id == snap1.job_id  # single-flight dedup
@@ -76,7 +93,7 @@ async def test_sync_job_manager_runs_in_background_single_flight_and_tracks_prog
     assert live.total_files == 2
 
     gate.set()
-    done = await manager.wait_for_current()
+    done = await asyncio.wait_for(manager.wait_for_current(), timeout=5.0)
     assert done.status == "completed"
     assert done.result is not None
     assert done.result["added"] == 2

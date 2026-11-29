@@ -189,4 +189,189 @@ $py = 'D:/Learning_Programing/my-project/MyRAG/.venv/Scripts/python.exe'
 - [ ] Lấy trace thật theo route + TTFT/plannerduration/count/wasted; chốt threshold sau số đo — Owner:BE/TechLead — Due:trước đổi router.
 - [ ] Differential A/B trên mẫu BT2026 được duyệt; backup/migrate/re-index/rollback bản sao phiên bản mới — Owner:BE/QA — Due:trước re-index thật.
 
-**Handoff:**chỉ cherry-pick commit testQ sauX/Y; red hiện tại có chủ đích nhưng assertions phải được giữ. Không đọc/sửa nhánhX/Y đang chạy. Báo cáo này chốt observed baseline; mọi sửa source mới vẫn unverified cho tới rework QA.
+**Handoff wave Q:**chỉ cherry-pick commit testQ sauX/Y; red hiện tại có chủ đích nhưng assertions phải được giữ. Không đọc/sửa nhánhX/Y đang chạy. Phần trên là lịch sử baseline; kết quả artifact tích hợp ghi riêng bên dưới.
+
+---
+
+# Báo cáo QA: Claude hardening — wave 2, artifact bc25019
+
+**NOT READY.** Source tích hợp cố định còn 13 acceptance cũ đỏ; 26 ca mới bổ sung phát hiện thêm 17 failure. Full suite sau thay đổi QA: **30 failed / 102 passed**, không skip/xfail/quarantine. Đây không phải kết quả nhánh X/Y đang sửa wave 2.
+
+## 1. Phạm vi và môi trường
+
+- Ngày: 29/11/2026, giờ Việt Nam. Cwd/branch: worktree QA `D:/Learning_Programing/my-project/MyRAG-worktrees/claude-qa`, `test/claude-hardening-acceptance`.
+- Source được verify: `bc250191071775315777bcb6a64aa3bd1de2d4f4`. Diff review: `git diff 47cfe5c...bc25019`. Các commit QA mới chỉ thêm acceptance và sửa synchronization test đã được mở ownership; không sửa source/frontend/test khác.
+- Kế hoạch wave 2 đọc tại repo gốc `.agents/docs/technical-delivery-claude-plan.md`; requirement `claude-discuss.md`, ADR-09. Không merge docs hoặc đọc code X/Y chưa commit.
+- Python dùng venv repo gốc, `PYTHONPATH` trỏ worktree QA. SQLite/DuckDB và workbook thật nhưng chỉ trong temp; AI fake ở adapter boundary. Resolver chạy FastAPI router thật bằng TestClient; full-doc đi qua POST stream, SSE, GET messages và SQLite thật trong temp.
+- Không đọc `.env`, không gọi provider thật/tốn phí, không sửa Vault/index thật, không re-index thật. Không push/merge/main.
+- CBM gốc generation/coverage theo brief TechLead; worktree chưa index. Source chính xác của worktree được đọc trực tiếp để kiểm nhận định; graph gốc không được coi là code wave 2 mới.
+- Ngoài phạm vi: frontend browser/Inspector E2E, live metrics/cost, private BT2026, migration/re-index thật, nghiệm thu artifact sau fan-in wave 2.
+
+## 2. Đánh giá rủi ro
+
+| Khu vực | Risk | Lý do | Priority |
+|---|---|---|---|
+| SQL target binding | Critical | Read-only vẫn đọc B dù chỉ được target A; evidence gắn nhầm A | P0 |
+| Sheet identity/scope | High | Nguồn hợp lệ bị từ chối, ID lạ/giao rỗng vẫn truy xuất rộng | P0 |
+| Full-doc coverage | High | 20 evidence dùng cho synthesis nhưng denominator chỉ 16 | P0 |
+| Resolver input | High | Payload sai kiểu gây 500; bool/float được resolve | P1 |
+| Excel hierarchy | High | Note làm cha, mất ancestor và chưa có pointer | P1 |
+| Standards ADR-05 | High | Parser mới dùng regex phụ thuộc tiếng Việt/Anh trái hard rule | P1 |
+
+## 3. Truy vết Requirement-to-Test: M0–M6
+
+| Requirement | Scenario/Test | Type | Result | Evidence |
+|---|---|---|---|---|
+| M0 regression/static | Full pytest; ruff; mypy | Regression/static | FAIL suite; PASS static | 30 FAIL/102 PASS, 232.29s; ruff exit0; mypy 52 files exit0 |
+| M1 H1 đúng workbook | `test_sheet_identity.py` H1 4 case | RAG/DB | FAIL 4 | Hai target × hai thứ tự đều thiếu evidence; khác baseline trả nhầm nguồn |
+| M1 unknown/ambiguous/scope | cùng file: unknown×2; ambiguous×2; empty×2 | Integration | FAIL 4 / PASS 2 | Unknown còn gọi SQL; empty vẫn trả B; ambiguous không thực thi rộng |
+| M1 H2 và sheet61 | H2×2, sheet61 | Ingest/DB/planner | PASS 3 | Không tái hiện collision; sheet61 không còn bị cắt im lặng |
+| M1 SQL binding | `test_sql_scope.py` | Ingest/DuckDB/RAG | FAIL 8 / PASS 2 | Direct/CTE/join/subquery ×2 catalog: B=97 trong scope A=11; scoped SQL đúng vẫn A row2=11 |
+| M2 citation vị trí/range | `test_citation_coverage.py`, 9 location/property cases | Contract | PASS 9 | 1PDF/2PDF,50!=5,range hợp lệ/sai/huge, subset property |
+| M2 resolver validation | `test_resolver_api_validation.py` | HTTP API | FAIL 8 / PASS 4 | 6 malformed location ->500; bool/float ->resolved; container invalid4xx×3, valid200×1 |
+| M3/M6 hierarchy | `test_hierarchy.py` | Ingest/DB/RAG | FAIL 5 | Note/orphan,3depth,30siblings,1/6rows,pointer |
+| M4 verifier budget | `test_citation_coverage.py`,4 coverage cases | Contract | PASS 4 | >16,>4000,excerpt cut không xanh toàn phần; complete schema đúng |
+| M4 full-doc denominator | `test_full_doc_stream_coverage.py` | HTTP/SSE/SQLite | FAIL 1 / PASS 3 | 20markers trong synthesis, SSE/persisted total=16; control1 và legacy/partial persistence xanh |
+| M5 live | Không chạy provider thật | Live | OPEN | Instrumentation/p50/p95/TTFT/calls/wasted chưa nghiệm thu |
+| M6 bản sao | `test_operational_safety.py` | Temp operations | PASS 3 | Chốt1 adapter call và backup/rebuild/restore×2; không phải migration old->new hoặc BT2026 differential |
+| Sync-job stability | `tests/ingest/test_sync_jobs.py` | Async/API | PASS 4 | Barrier có timeout; progress,single-flight,persistence giữ nguyên; target lặp5/5 xanh |
+
+Acceptance tổng: 60 cases =34 cũ +26 mới, 30 FAIL/30 PASS. Phần còn lại 72/72 xanh trong full run; đây là tập test hiện có trên artifact tích hợp, không chỉ 54 test baseline ban đầu.
+
+## 4. Test Scenario
+
+### Happy Path
+- [x] SQL đúng target trả A.xlsx/Data/row2/value11 ở cả hai thứ tự catalog.
+- [x] Citation một PDF, interval đủ, page50 khác5 và property subset đều xanh.
+- [x] HTTP resolver valid trả200/resolved; full-doc một evidence và persisted metadata đúng.
+- [ ] Hai workbook cùng Data phải chọn chính xác nguồn, không chỉ reject cả hai — FAIL4.
+
+### Validation và Boundary Case
+- [ ] page_start/page_end/row_index sai kiểu không500 — FAIL6.
+- [ ] bool/float không thành vị trí nguyên hợp lệ — FAIL2.
+- [x] citations sai container type trả4xx.
+- [x] >16 citation, >4000 answer chars, excerpt dài ở verifier seam báo partial/caution.
+- [ ] Full-doc >16 evidence không thu nhỏ denominator trước verifier — FAIL1.
+
+### Authorization và Security
+- [ ] Direct/CTE/join/subquery không đọc bảng ngoài target — FAIL8.
+- [ ] Giao user/planner rỗng không chuyển sang workbook khác — FAIL2.
+- [x] Dùng temp DB/Vault và fake AI; không tác động dữ liệu thật. Scope ở đây là contract nguồn truy xuất, không khẳng định một hệ thống multi-tenant bị leak.
+
+### Failure và Recovery
+- [x] Job bị giữ trước callback vẫn running/current_file rỗng, chưa gọi sync; sau callback đúng file/progress; hoàn tất và persisted result đúng.
+- [x] Failure/recovery/API/logging của sync-job vẫn pass.
+- [ ] Note/orphan và ancestor vượt radius/result limit còn sai — FAIL5.
+
+## 5. Finding và review hai axis
+
+### [CRITICAL] SQL read-only thoát target và bị gắn nhầm danh tính evidence
+- **Environment/precondition:** hai workbook temp A=11,B=97 cùng Data; chỉ truyền file_id A và target Data.
+- **Tái hiện:** chạy `pytest tests/acceptance/test_sql_scope.py -q`; fake SQL boundary sinh lần lượt direct/CTE/join/subquery đọc table B; chạy cả hai thứ tự catalog.
+- **Expected:** từ chối rõ ràng trước đọc dữ liệu ngoài target; không rows/evidence B; SQL hợp lệ A vẫn chạy.
+- **Actual:** cả8 trả row B value97; bundle evidence mang file_id/title A. Hai scoped control trả A đúng.
+- **Impact:** đáp án sai nguồn kể cả prompt catalog đã hẹp. Read-only không phải source authorization.
+- **Evidence:** `TabularQueryEngine.query` tại `myrag/rag/tabular_query.py:258-305` thực thi SQL chưa kiểm actual table binding; repair schema chọn từ catalog rộng.
+- **Regression:** giữ8 attack và2control; kiểm cả SQL sửa lại sau retry khi tích hợp.
+
+### [HIGH] HTTP resolver không validate vị trí trước chuyển số nguyên
+- **Environment/precondition:** router thật, không app startup/default settings, không file access.
+- **Tái hiện:** POST `/api/chat/resolve-citation` với evidence page_start='five'/[]/{},page_end='five',row_index='row-two'/[]; thêm page_start=true/5.8. Chạy file test resolver mới.
+- **Expected:** 4xx hoặc200 invalid với indices rỗng, primary_index null và lý do; không500/coerce bool/float thành vị trí.
+- **Actual:**6 payload500;bool/float200 resolved. Valid payload200 và3container malformed4xx là đối chứng.
+- **Impact:** input client gây lỗi server hoặc resolve sai trang.
+- **Regression:**8validation+4control đã commit; không chỉ gọi parser nội bộ.
+
+### [HIGH] Full-doc mất evidence khỏi mẫu số coverage trước verifier
+- **Environment/precondition:**20chunk PDF temp với marker khác nhau, answer ngắn chỉ cite trang1; adapter optimistic để cô lập invariant độ phủ, không đo độ đúng model.
+- **Tái hiện:** chạy case `sparse-citation-partial` trong test full-doc mới; POST stream rồi GET messages.
+- **Expected:** total20, checked tối đa16, caution; SSE và persisted metadata thống nhất.
+- **Actual:** synthesis nhận đủ20markers nhưng SSE/persisted coverage.total16. Assertions response/SSE/persistence/markers chạy trước assertion denominator đỏ.
+- **Impact:** verifier không biết phần evidence bị bỏ trước khi được gọi; coverage ở verifier đơn lẻ xanh không đủ bảo đảm end-to-end.
+- **Evidence:** `chat_engine.py:814,831-852` dùng safe_chunks cho synthesis nhưng chỉ gửi sampled citations vào verify; `verifier.py:210-211` lấy total từ list đó.
+- **Regression:** giữ case20 và control1; legacy thiếucoverage và partial mới đi qua GET messages nguyên trạng. Trạng thái cuối của case20 được yêu cầu caution trong test; full run dừng assertion ở total nên không dùng riêng lần chạy này để tuyên bố assertion status đã được thực thi.
+
+### [HIGH] Sheet/hierarchy vẫn chưa đạt contract
+- **Environment/precondition:**34 acceptance cũ trên artifact bc25019.
+- **Tái hiện:** chạy test_sheet_identity và test_hierarchy.
+- **Expected:** target file/sheet đúng cả4H1;unknown/empty không broad;note/orphan an toàn;ancestor đủ và pointer trực tiếp.
+- **Actual:**8sheet fail (4H1 thiếuevidence,2unknown broad,2empty trảB);5hierarchy fail như bảng truy vết. Ambiguous2case vàsheet61 nay xanh, không còn gộp thành lỗi cũ.
+- **Impact:** chưa hoàn thành M1/M3/M6; không sửa acceptance để che thiếu implementation.
+- **Regression:** giữ13case đỏ và các đối chứng xanh; chạy lại artifact sau fan-in.
+
+## Standards
+
+Review độc lập do Researcher cung cấp, QA đã đọc lại diff/source bc25019 và AGENTS.md:
+
+1. **Hard violation:** `myrag/rag/citation_ref.py:19-26` thêm custom `_PAGE_RE`,`_LINE_RE`,`_TABULAR_RE` với `trang/page/dòng/dong/row/line`. Trái hard rule Domain/Language/Template Agnostic của AGENTS.md và invariant giữ ADR-05 trong claude-discuss. Chức năng citation tiếng Việt/Anh xanh không xóa vi phạm này. QA không tự cấp ngoại lệ standards.
+2. **Heuristic — Duplicated Code:** `citation_ref.py:277-327` và`:329-379` lặp nhóm theo file, resolve interval, quyết định invalid/resolved/ambiguous. Có thể tách phần chung; đây là judgement, không là defect behavior đã tái hiện.
+
+**Tổng Standards:1 hard violation +1 heuristic; nghiêm trọng nhất trong axis này là regex phụ thuộc ngôn ngữ.**
+
+## Spec
+
+Review độc lập do Assistent cung cấp, QA đối chiếu source/contract và các test của mình:
+
+1. Scope user giao planner chưa được truyền vào cả2nhánh tabular (`chat_engine.py:1200,1255,1288`); empty scope acceptance vẫn đỏ.
+2. Actual SQL chưa khóa target (`tabular_query.py:258-305`), tái hiện8attack đọcB dưới scopeA.
+3. QueryPlan vẫn `target_sheets:list[str]` và prompt tên trần (`query_planner.py:44,58-59`); chưa có frozen SheetRef/S1..Sn contract.4H1không raevidence.
+4. Full-doc total tính trên mẫu16thay vì20evidence đã dùng; test HTTP/SSE/SQLite mới tái hiện.
+5. Hierarchy vẫn radius6/≤5results và thiếu pointer; telemetry thật/M6 chưa nghiệm thu.5hierarchy acceptance đỏ; không dùng việc thiếu live test làm bằng chứng số đo thật không tồn tại ở nơi khác.
+
+Không xác nhận scope creep độc lập. **Tổng Spec:5finding nhóm; nghiêm trọng nhất trong axis này là sai scope/actual SQL source binding.** Không gộp/rerank hai axis thành một verdict thay thế.
+
+## 6. Flaky hoặc Blocked Test
+
+| Test/gate | Status | Symptom | Cause/Issue | Action/Owner |
+|---|---|---|---|---|
+| Sync progress test cũ | Sửa synchronization; PASS | current_file rỗng sau sleep20ms | `_run_job` await settings trước sync/callback; elapsed-time không bảo đảm callback xảy ra | QA commit2c05166; không sửa source |
+|30acceptance | FAIL,không quarantine | Failure đúng contract, không fixture/import |13tồn đọng +17mới |BE/FE sửa theo ownership;TechLead fan-in |
+|UI Inspector/badge/browser | OPEN | Chưa browser E2E |Wave này chỉ backend API/SSE/persistence |QA sau artifact cuối |
+|Frontend lint/build/4Node tests | Reported PASS bởi TechLead |Không tự chạy lại wave này |Không được nâng thành QA-observed |TechLead evidence riêng |
+|M5live | OPEN |Chưa p50/p95/TTFT/cost thật |Không gọi paidprovider/đọcsecret trong assignment |TechLead |
+|M6BT2026/differential/migration | OPEN |Chưa mẫu được duyệt và rehearsal old->new |Synthetic backup không thay thế real differential |FE/BE/TechLead |
+
+Chẩn đoán sync phân biệt: trước callback (settings barrier) file rỗng hợp lệ; sau callback (event) file/progress đúng; gate chưa release giữ job chưa kết thúc. Giữ assertions running/job_id/single-flight/current_file/detail/counts/completed/result/persistence/calls. Đổi sleep thành chờ event có timeout5s, không retry bên trong test.5lần chạy riêng đều xanh không chứng minh hết flakiness mọi môi trường.
+
+## 7. Tóm tắt Coverage và Regression
+
+Cwd worktree QA, mọi lệnh test đặt `$env:PYTHONPATH=(Get-Location).Path`; `$py='D:/Learning_Programing/my-project/MyRAG/.venv/Scripts/python.exe'`.
+
+```powershell
+& $py -m pytest tests/ -q --tb=short
+#30failed,102passed,1warning in232.29s;exit1
+& $py -m pytest tests/acceptance/test_sql_scope.py tests/acceptance/test_resolver_api_validation.py tests/acceptance/test_full_doc_stream_coverage.py -q --tb=no
+#17failed,9passed,1warning in11.08s;exit1
+& $py -m pytest tests/acceptance/test_citation_coverage.py tests/ingest/test_sync_jobs.py -q --tb=short
+#17passed,1warning in4.62s;exit0
+& $py -m ruff check myrag tests
+#All checks passed;exit0
+& $py -m mypy myrag
+#Success:no issues found in52sourcefiles;exit0
+git diff --check
+#exit0
+git diff --exit-code bc25019 -- myrag frontend
+#exit0
+```
+
+- Sync target5lần riêng:1passed mỗi lần trong3.84/4.18/3.40/4.90/5.93s; không failure observed.
+- Acceptance mới26:SQL10(8FAIL/2PASS),resolver12(8FAIL/4PASS),full-doc4(1FAIL/3PASS). Acceptance cũ34:13FAIL/21PASS. Full132:30FAIL/102PASS.
+- Coverage: behavioral như matrix; không đo line/branch hoặc khẳng định đạt80%. E2E stability:chưa chạy.
+- Warnings vẫn còn pytest-asyncio fixture loop unset và Starlette/httpx deprecation; không sửa config/dependency ngoài ownership.
+- Commit: `2c05166`sync synchronization;`6c162dc`SQL scope;`affb547`resolver API;`8b42e0f`full-doc SSE/persistence coverage. Mỗi commit một logic. Báo cáo cập nhật ở commit tiếp theo.
+- Artifact:3filetest mới trong tests/acceptance/,test_sync_jobs.py và báo cáo này; không lưu raw app/private output.
+
+## 8. Kết luận Release
+
+**NOT READY.**
+
+- Blocking:30acceptance đỏ gồm sai SQL/source identity,scope/alias,hierarchy,resolver validation và full-doc denominator;hard standards violation còn mở.
+- Accepted risk:không tự accept rủi ro release. H2không tái hiện chỉ trênfixture,không phải chứng minh mọi naming an toàn.
+- Giới hạn evidence:sourcebc25019cố định,không đánh giá code X/Y đang sửa;chưafrontendbrowserE2E,liveM5,BT2026/migration thật. BackendM2/M4đã cải thiện tại verifier seam nhưng chưa đủ để đóng end-to-end.
+
+## 9. Follow-up Action
+
+- [ ] TechLead tích hợp các commitQA cùng X/Ywave2,nối hierarchy/metrics và giao artifact hash cuối — Owner:TechLead — Due:trước nghiệm thu.
+- [ ] Giữ nguyên30caseđỏ,verify lại public seam và fullsuite;không hạ assertion để xanh — Owner:QA — Due:khi nhận artifact cuối.
+- [ ] Giải quyết regex/parser ADR-05 và8payloadlocation — Owner:FE/TechLead — Due:trước release.
+- [ ] Hoàn thành liveM5,differentialBT2026 và old->new rehearsal an toàn — Owner:TechLead/BE/FE — Due:trước chốt M5/M6.
