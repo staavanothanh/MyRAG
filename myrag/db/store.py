@@ -13,7 +13,7 @@ from typing import Any
 
 import sqlite_vec
 
-from myrag.exceptions import DatabaseOperationError, InvalidInputError, NotFoundError
+from myrag.exceptions import DatabaseOperationError, InvalidInputError, MyRAGError, NotFoundError
 from myrag.utils.chunking import ChunkSpec
 from myrag.utils.text_utils import (
     norm_unicode_for_fts,
@@ -1925,11 +1925,20 @@ class LocalStore:
         with self._write_lock:
             conn = self._connect()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     "SELECT * FROM doc_conflicts WHERE id = ?", (conflict_id,)
                 ).fetchone()
                 if not row:
                     return None
+                if row["resolution_status"] != "pending":
+                    if row["resolution_action"] == action and row["resolution_note"] == note:
+                        return self._row_to_conflict(row)
+                    raise MyRAGError(
+                        "Mâu thuẫn này đã được giải quyết với lựa chọn khác.",
+                        status_code=409,
+                        error_code="conflict_already_resolved",
+                    )
                 fid_new = str(row["file_id_a"])
                 fid_old = str(row["file_id_b"])
                 now = _utc_now_iso()

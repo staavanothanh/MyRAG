@@ -8,6 +8,7 @@ import pytest
 
 from myrag.ai.system_one import SystemOneJudge
 from myrag.db.store import LocalStore
+from myrag.exceptions import MyRAGError
 from myrag.ingest.vault_sync import LocalFolderConnector, SyncReport, VaultSync
 from myrag.ingest.writer_lock import IndexWriterBusyError
 from myrag.rag.conflict_resolver import ConflictResolver
@@ -241,6 +242,74 @@ async def test_old_ack_cannot_remove_new_revision(tmp_path: Path) -> None:
     pending = await store.pending_conflict_revisions()
     assert len(pending) == 1
     assert pending[0]["sha256"] != old["sha256"]
+
+
+@pytest.mark.asyncio
+async def test_conflict_resolution_retry_is_idempotent_and_rejects_changed_decision(
+    tmp_path: Path,
+) -> None:
+    store = LocalStore(tmp_path / "index.sqlite")
+    await store.initialize()
+    conflict = await store.create_conflict(
+        file_id_a="a",
+        file_id_b="b",
+        rel_path_a="a",
+        rel_path_b="b",
+        excerpt_a="a",
+        excerpt_b="b",
+        description="conflict",
+    )
+    first = await store.resolve_conflict(
+        conflict["id"], action="keep_both_parallel", note="approved"
+    )
+    retry = await store.resolve_conflict(
+        conflict["id"], action="keep_both_parallel", note="approved"
+    )
+    assert retry == first
+    with pytest.raises(MyRAGError) as error:
+        await store.resolve_conflict(conflict["id"], action="keep_old_ignore_new")
+    assert error.value.status_code == 409
+    assert (await store.list_conflicts())[0] == first
+
+
+@pytest.mark.asyncio
+async def test_conflicting_resolutions_from_two_stores_have_one_winner(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "a.md").write_text("one", encoding="utf-8")
+    (vault / "b.md").write_text("two", encoding="utf-8")
+    first = LocalStore(tmp_path / "index" / "db.sqlite")
+    await first.initialize()
+    sync = VaultSync(
+        connector=LocalFolderConnector(vault), store=first, embedder=FakeEmbeddingAdapter()
+    )
+    await sync.sync()
+    files = await first.list_vault_files()
+    conflict = await first.create_conflict(
+        file_id_a=files[0]["id"],
+        file_id_b=files[1]["id"],
+        rel_path_a="a.md",
+        rel_path_b="b.md",
+        excerpt_a="a",
+        excerpt_b="b",
+        description="conflict",
+    )
+    second = LocalStore(first.db_path)
+    await second.initialize()
+    results = await asyncio.gather(
+        first.resolve_conflict(conflict["id"], action="keep_new_archive_old"),
+        second.resolve_conflict(conflict["id"], action="keep_old_ignore_new"),
+        return_exceptions=True,
+    )
+    winners = [result for result in results if isinstance(result, dict)]
+    errors = [result for result in results if isinstance(result, MyRAGError)]
+    assert len(winners) == len(errors) == 1
+    assert errors[0].status_code == 409
+    files_after = {row["id"]: row for row in await first.list_vault_files()}
+    if winners[0]["resolution_action"] == "keep_new_archive_old":
+        assert files_after[files[1]["id"]]["lifecycle_status"] == "archived"
+    else:
+        assert files_after[files[0]["id"]]["lifecycle_status"] == "ignored"
 
 
 @pytest.mark.asyncio
