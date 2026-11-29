@@ -1807,6 +1807,8 @@ class LocalStore:
         with self._write_lock:
             conn = self._connect()
             try:
+                # Serialize the check and insert across independent store instances/processes.
+                conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute(
                     """
                     SELECT * FROM doc_conflicts

@@ -1,5 +1,6 @@
 """Tests for `ConflictResolver` (Tier 1 diff, Tier 2 semantic conflict scan, resolutions)."""
 
+import asyncio
 import sqlite3
 from pathlib import Path
 
@@ -120,6 +121,75 @@ async def test_sync_before_conflict_scan_keeps_revision_after_store_restart(tmp_
     assert report.sync.unchanged == 2
     assert len(report.new_conflicts) == 1
     assert await restarted_store.pending_conflict_revisions() == []
+
+
+@pytest.mark.asyncio
+async def test_retry_after_conflict_created_before_ack(tmp_path: Path, monkeypatch) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "a.md").write_text("# Policy\nTwelve days.", encoding="utf-8")
+    (vault / "b.md").write_text("# Policy\nFifteen days.", encoding="utf-8")
+    db = tmp_path / "index.sqlite"
+    store = LocalStore(db, embedding_dim=1024)
+    await store.initialize()
+    embedder = FakeEmbeddingAdapter()
+    sync = VaultSync(connector=LocalFolderConnector(vault), store=store, embedder=embedder)
+    judge = SystemOneJudge(
+        FakeSystemOneAdapter(
+            lambda state, questions: {
+                "contradicts_claim": 0.9,
+                "supersedes_by_date_or_authority": 0.0,
+            }
+        )
+    )
+    resolver = ConflictResolver(store=store, vault_sync=sync, embedder=embedder, judge=judge)
+
+    async def crash(*args):
+        raise RuntimeError("simulated crash before ack")
+
+    monkeypatch.setattr(store, "ack_conflict_revision", crash)
+    with pytest.raises(RuntimeError, match="simulated crash"):
+        await resolver.run_docs_update()
+    assert len(await store.list_conflicts()) == 1
+    assert len(await store.pending_conflict_revisions()) == 2
+    restarted = LocalStore(db, embedding_dim=1024)
+    await restarted.initialize()
+    retry = ConflictResolver(
+        store=restarted,
+        vault_sync=VaultSync(
+            connector=LocalFolderConnector(vault), store=restarted, embedder=embedder
+        ),
+        embedder=embedder,
+        judge=judge,
+    )
+    await retry.run_docs_update()
+    assert len(await restarted.list_conflicts()) == 1
+    assert await restarted.pending_conflict_revisions() == []
+
+
+@pytest.mark.asyncio
+async def test_pending_conflict_creation_is_serialized_across_store_instances(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "index.sqlite"
+    first = LocalStore(db, embedding_dim=1024)
+    await first.initialize()
+    second = LocalStore(db, embedding_dim=1024)
+    await second.initialize()
+    args = dict(
+        file_id_a="a",
+        file_id_b="b",
+        rel_path_a="a.md",
+        rel_path_b="b.md",
+        excerpt_a="a",
+        excerpt_b="b",
+        description="conflict",
+    )
+    results = await asyncio.gather(
+        *((first if i % 2 else second).create_conflict(**args) for i in range(20))
+    )
+    assert len({item["id"] for item in results}) == 1
+    assert len(await first.list_conflicts(status="pending")) == 1
 
 
 @pytest.mark.asyncio
