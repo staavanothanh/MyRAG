@@ -64,10 +64,13 @@ class TabularStore:
         columns: list[str],
         rows: list[dict[str, Any]],
     ) -> int:
-        if not columns or not rows:
+        user_columns = [
+            c for c in columns if c not in {"row_index", "parent_row_index", "parent_context"}
+        ]
+        if not user_columns or not rows:
             return 0
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        fieldnames = ["row_index", "parent_context", *columns]
+        fieldnames = ["row_index", "parent_row_index", "parent_context", *user_columns]
 
         with tempfile.NamedTemporaryFile(
             mode="w",
@@ -80,11 +83,14 @@ class TabularStore:
             writer = csv.writer(tmp)
             writer.writerow(fieldnames)
             for rec in rows:
+                raw_pri = rec.get("parent_row_index")
+                pri_str = "" if raw_pri is None or raw_pri == "" else str(raw_pri)
                 writer.writerow(
                     [
                         str(rec.get("row_index", 0)),
+                        pri_str,
                         str(rec.get("parent_context", "")),
-                        *[str(rec.get(col, "")) for col in columns],
+                        *[str(rec.get(col, "")) for col in user_columns],
                     ]
                 )
 
@@ -97,7 +103,8 @@ class TabularStore:
                     con.execute(
                         f"CREATE OR REPLACE TABLE {quoted_tbl} AS "
                         f"SELECT CAST(row_index AS INTEGER) AS row_index, "
-                        f"* EXCLUDE (row_index) "
+                        f"TRY_CAST(NULLIF(parent_row_index, '') AS INTEGER) AS parent_row_index, "
+                        f"* EXCLUDE (row_index, parent_row_index) "
                         f"FROM read_csv('{csv_lit}', all_varchar=true, header=true)"
                     )
                     return len(rows)
@@ -201,3 +208,35 @@ class TabularStore:
     ) -> TabularQueryResult:
         """Fetch surrounding rows around `row_center` for Citation Inspector preview."""
         return await asyncio.to_thread(self._fetch_row_window_sync, table_name, row_center, radius)
+
+    def _fetch_preceding_rows_sync(
+        self, table_name: str, before_row_index: int, limit: int
+    ) -> TabularQueryResult:
+        if not self.db_path.exists():
+            raise DatabaseOperationError("Tabular DuckDB index does not exist yet")
+        if limit <= 0 or before_row_index <= 1:
+            return TabularQueryResult(columns=[], rows=[], row_count=0, truncated=False)
+        con = duckdb.connect(str(self.db_path), read_only=True)
+        try:
+            cur = con.execute(
+                f"SELECT * FROM {_quote_ident(table_name)} "
+                "WHERE row_index < ? ORDER BY row_index DESC LIMIT ?",
+                [before_row_index, limit],
+            )
+            return self._cursor_to_result(cur)
+        except duckdb.Error as exc:
+            raise DatabaseOperationError(f"DuckDB backward row lookup failed: {exc}") from exc
+        finally:
+            con.close()
+
+    async def fetch_preceding_rows(
+        self,
+        table_name: str,
+        before_row_index: int,
+        *,
+        limit: int = 200,
+    ) -> TabularQueryResult:
+        """Fetch up to `limit` rows immediately preceding `before_row_index` in descending order."""
+        return await asyncio.to_thread(
+            self._fetch_preceding_rows_sync, table_name, before_row_index, limit
+        )
