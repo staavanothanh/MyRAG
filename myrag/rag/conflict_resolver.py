@@ -11,6 +11,7 @@ from myrag.ai.embeddings import EmbeddingAdapter
 from myrag.ai.system_one import SystemOneJudge
 from myrag.db.store import LocalStore
 from myrag.ingest.vault_sync import ProgressCallback, SyncReport, VaultSync
+from myrag.ingest.writer_lock import run_index_writer
 from myrag.utils.text_utils import norm_unicode_for_fts
 
 _VERSION_TOKEN_RE = re.compile(r"(?:^|[_\-\s.])(?:v\d+|\d{4}[.\-_]\d{2}(?:[.\-_]\d{2})?)", re.I)
@@ -110,8 +111,22 @@ class ConflictResolver:
     async def run_docs_update(
         self, *, on_progress: ProgressCallback | None = None
     ) -> DocsUpdateReport:
-        """Sync Vault changes, then run Tier 2 System One conflict checks on changed files."""
-        sync_report = await self.vault_sync.sync(on_progress=on_progress)
+        """Serialize the entire sync and conflict scan against cooperating writers."""
+        return await run_index_writer(
+            self.store.db_path.parent.resolve(),
+            lambda: self._run_docs_update_locked(on_progress=on_progress),
+        )
+
+    async def _run_docs_update_locked(
+        self, *, on_progress: ProgressCallback | None = None
+    ) -> DocsUpdateReport:
+        sync_report = await self.vault_sync._sync_locked(on_progress=on_progress)
+        if sync_report.errors or not sync_report.scan_complete:
+            return DocsUpdateReport(
+                sync=sync_report,
+                new_conflicts=[],
+                total_pending_conflicts=len(await self.store.list_conflicts(status="pending")),
+            )
         changed_files = await self.store.pending_conflict_revisions()
 
         new_conflicts: list[dict[str, Any]] = []

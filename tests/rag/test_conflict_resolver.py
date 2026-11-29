@@ -8,7 +8,8 @@ import pytest
 
 from myrag.ai.system_one import SystemOneJudge
 from myrag.db.store import LocalStore
-from myrag.ingest.vault_sync import LocalFolderConnector, VaultSync
+from myrag.ingest.vault_sync import LocalFolderConnector, SyncReport, VaultSync
+from myrag.ingest.writer_lock import IndexWriterBusyError
 from myrag.rag.conflict_resolver import ConflictResolver
 from tests.fakes import FakeEmbeddingAdapter, FakeSystemOneAdapter, deterministic_vector
 
@@ -240,6 +241,70 @@ async def test_old_ack_cannot_remove_new_revision(tmp_path: Path) -> None:
     pending = await store.pending_conflict_revisions()
     assert len(pending) == 1
     assert pending[0]["sha256"] != old["sha256"]
+
+
+@pytest.mark.asyncio
+async def test_incomplete_sync_does_not_ack_pending_conflict_revisions(
+    tmp_path: Path, monkeypatch
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "a.md").write_text("content", encoding="utf-8")
+    store = LocalStore(tmp_path / "index" / "index.sqlite", embedding_dim=1024)
+    await store.initialize()
+    embedder = FakeEmbeddingAdapter()
+    sync = VaultSync(connector=LocalFolderConnector(vault), store=store, embedder=embedder)
+    await sync.sync()
+    before = await store.pending_conflict_revisions()
+    assert len(before) == 1
+
+    async def incomplete(*, on_progress=None):
+        return SyncReport(scan_complete=False, errors=["incomplete"])
+
+    monkeypatch.setattr(sync, "_sync_locked", incomplete)
+    resolver = ConflictResolver(
+        store=store,
+        vault_sync=sync,
+        embedder=embedder,
+        judge=SystemOneJudge(FakeSystemOneAdapter(lambda state, questions: {})),
+    )
+    report = await resolver.run_docs_update()
+    assert not report.sync.scan_complete
+    assert await store.pending_conflict_revisions() == before
+
+
+@pytest.mark.asyncio
+async def test_docs_update_holds_lock_during_conflict_scan(tmp_path: Path, monkeypatch) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "a.md").write_text("content", encoding="utf-8")
+    store = LocalStore(tmp_path / "index" / "index.sqlite", embedding_dim=1024)
+    await store.initialize()
+    embedder = FakeEmbeddingAdapter()
+    sync = VaultSync(connector=LocalFolderConnector(vault), store=store, embedder=embedder)
+    resolver = ConflictResolver(
+        store=store,
+        vault_sync=sync,
+        embedder=embedder,
+        judge=SystemOneJudge(FakeSystemOneAdapter(lambda state, questions: {})),
+    )
+    entered, release = asyncio.Event(), asyncio.Event()
+    original = store.pending_conflict_revisions
+
+    async def gated():
+        entered.set()
+        await release.wait()
+        return await original()
+
+    monkeypatch.setattr(store, "pending_conflict_revisions", gated)
+    task = asyncio.create_task(resolver.run_docs_update())
+    try:
+        await entered.wait()
+        with pytest.raises(IndexWriterBusyError):
+            await sync.sync()
+    finally:
+        release.set()
+        await task
 
 
 @pytest.mark.asyncio

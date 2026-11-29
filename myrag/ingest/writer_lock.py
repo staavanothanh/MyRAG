@@ -2,12 +2,39 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 from myrag.exceptions import MyRAGError
+
+
+async def run_index_writer[T](index_dir: Path, operation: Callable[[], Awaitable[T]]) -> T:
+    """Keep ownership in the worker until it finishes, even after repeated cancellation."""
+
+    async def run() -> T:
+        with index_writer_lock(index_dir):
+            return await operation()
+
+    task = asyncio.create_task(run())
+    cancelled = False
+    while True:
+        try:
+            result = await asyncio.shield(task)
+            break
+        except asyncio.CancelledError:
+            if task.cancelled():
+                raise
+            cancelled = True
+        except Exception:
+            if cancelled:
+                raise asyncio.CancelledError from None
+            raise
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
 
 
 class IndexWriterBusyError(MyRAGError):

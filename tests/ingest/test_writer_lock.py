@@ -1,5 +1,6 @@
 """Cross-process writer lock tests using a temporary index directory only."""
 
+import asyncio
 import multiprocessing
 from pathlib import Path
 from typing import Any
@@ -8,7 +9,7 @@ import pytest
 
 from myrag.db.store import LocalStore
 from myrag.ingest.vault_sync import LocalFolderConnector, VaultSync
-from myrag.ingest.writer_lock import IndexWriterBusyError, index_writer_lock
+from myrag.ingest.writer_lock import IndexWriterBusyError, index_writer_lock, run_index_writer
 from tests.fakes import FakeEmbeddingAdapter
 
 
@@ -53,6 +54,29 @@ async def test_sync_refuses_to_enter_while_another_writer_holds_lock(tmp_path: P
         with pytest.raises(IndexWriterBusyError):
             await sync.sync()
     assert (await sync.sync()).scan_complete
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_keeps_lock_until_worker_finishes(tmp_path: Path) -> None:
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def operation() -> None:
+        entered.set()
+        await release.wait()
+
+    caller = asyncio.create_task(run_index_writer(tmp_path, operation))
+    await entered.wait()
+    caller.cancel()
+    await asyncio.sleep(0)
+    caller.cancel()
+    await asyncio.sleep(0)
+    with pytest.raises(IndexWriterBusyError), index_writer_lock(tmp_path):
+        pass
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    with index_writer_lock(tmp_path):
+        pass
 
 
 def test_lock_released_after_process_crash(tmp_path: Path) -> None:
