@@ -2445,6 +2445,82 @@ class LocalStore:
     # Background Async Jobs (`async_jobs` table)
     # ------------------------------------------------------------------
 
+    def _claim_vault_sync_job_sync(self, job_id: str, payload: dict[str, Any]) -> bool:
+        """Atomically reserve sync work; an unresolved running row blocks new work."""
+        now = _utc_now_iso()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            running = conn.execute(
+                "SELECT 1 FROM async_jobs WHERE job_type = ? AND status = ? LIMIT 1",
+                ("vault_sync", "running"),
+            ).fetchone()
+            if running is not None:
+                conn.rollback()
+                return False
+            conn.execute(
+                "INSERT INTO async_jobs(id, job_type, status, payload_json, result_json, "
+                "error_message, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    job_id,
+                    "vault_sync",
+                    "running",
+                    json.dumps(payload, ensure_ascii=False),
+                    "{}",
+                    "",
+                    now,
+                    now,
+                ),
+            )
+            conn.commit()
+            return True
+        finally:
+            conn.close()
+
+    async def claim_vault_sync_job(self, job_id: str, payload: dict[str, Any]) -> bool:
+        return await asyncio.to_thread(self._claim_vault_sync_job_sync, job_id, payload)
+
+    def _update_claimed_vault_job_sync(
+        self,
+        job_id: str,
+        status: str,
+        payload: dict[str, Any],
+        result: dict[str, Any] | None,
+        error_message: str,
+    ) -> bool:
+        conn = self._connect()
+        try:
+            cursor = conn.execute(
+                "UPDATE async_jobs SET status = ?, payload_json = ?, result_json = ?, "
+                "error_message = ?, updated_at = ? "
+                "WHERE id = ? AND job_type = 'vault_sync' AND status = 'running'",
+                (
+                    status,
+                    json.dumps(payload, ensure_ascii=False),
+                    json.dumps(result or {}, ensure_ascii=False),
+                    error_message,
+                    _utc_now_iso(),
+                    job_id,
+                ),
+            )
+            conn.commit()
+            return cursor.rowcount == 1
+        finally:
+            conn.close()
+
+    async def update_claimed_vault_job(
+        self,
+        *,
+        job_id: str,
+        status: str,
+        payload: dict[str, Any],
+        result: dict[str, Any] | None = None,
+        error_message: str = "",
+    ) -> bool:
+        return await asyncio.to_thread(
+            self._update_claimed_vault_job_sync, job_id, status, payload, result, error_message
+        )
+
     def _upsert_async_job_sync(
         self,
         *,

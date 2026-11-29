@@ -121,38 +121,16 @@ async def sync_vault(
 ) -> SyncResponse:
     """Synchronous compatibility endpoint (shares active background job if already running)."""
     jobs = _get_sync_jobs(container)
-    current = await jobs.get_status()
-    if current.status == "running":
-        done = await jobs.wait_for_current()
-        if done.result is not None:
-            return _to_job_response(done).result  # type: ignore[return-value]
-        # A persisted running job may be owned by another process or interrupted.
-        # Neither case authorizes an automatic second sync or paid provider call.
+    await jobs.start_sync()
+    done = await asyncio.shield(jobs.wait_for_current())
+    result = _to_job_response(done).result
+    if result is None:
         raise MyRAGError(
             "Không thể xác định kết quả đồng bộ hiện tại; không tự chạy lại.",
             status_code=409,
             error_code="sync_outcome_unknown",
         )
-
-    settings = await container.store.get_all_settings()
-    if str(settings.get("docs_update_mode", "command_only")) == "auto_detect":
-        docs_rep = await container.conflict_resolver.run_docs_update()
-        report = docs_rep.sync
-    else:
-        report = await container.vault_sync.sync()
-    return SyncResponse(
-        added=report.added,
-        updated=report.updated,
-        deleted=report.deleted,
-        unchanged=report.unchanged,
-        skipped=report.skipped,
-        errors=report.errors,
-        duration_ms=round(report.duration_ms, 2),
-        scan_complete=report.scan_complete,
-        outcome="completed_with_errors"
-        if report.errors or not report.scan_complete
-        else "completed",
-    )
+    return result
 
 
 @router.get("/gdrive/status", response_model=GDriveStatusResponse)

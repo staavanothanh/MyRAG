@@ -18,6 +18,63 @@ from myrag.ingest.sync_jobs import VaultSyncJobManager
 from myrag.ingest.vault_sync import SyncReport
 
 
+def _claim_competitor(db_path: str, ready: Any, go: Any, result: Any, name: str) -> None:
+    async def run() -> None:
+        store = LocalStore(Path(db_path))
+        ready.put(name)
+        if not await asyncio.to_thread(go.wait, 15):
+            raise RuntimeError("fixture timeout")
+        result.put((name, await store.claim_vault_sync_job(name, {})))
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_claim_is_atomic_across_processes_and_survives_restart(tmp_path: Path) -> None:
+    db_path = tmp_path / "index" / "myrag.sqlite"
+    store = LocalStore(db_path)
+    await store.initialize()
+    ctx = multiprocessing.get_context("spawn")
+    ready, result, go = ctx.Queue(), ctx.Queue(), ctx.Event()
+    workers = [
+        ctx.Process(target=_claim_competitor, args=(str(db_path), ready, go, result, str(i)))
+        for i in range(2)
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        await asyncio.to_thread(ready.get, True, 15)
+        await asyncio.to_thread(ready.get, True, 15)
+        go.set()
+        outcomes = [await asyncio.to_thread(result.get, True, 15) for _ in workers]
+        assert sorted(won for _, won in outcomes) == [False, True]
+        for worker in workers:
+            await asyncio.to_thread(worker.join, 15)
+            assert worker.exitcode == 0
+        restarted = LocalStore(db_path)
+        await restarted.initialize()
+        assert not await restarted.claim_vault_sync_job("retry", {})
+    finally:
+        go.set()
+        for worker in workers:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(5)
+        ready.close()
+        result.close()
+
+
+@pytest.mark.asyncio
+async def test_finished_job_cannot_be_resurrected_by_stale_progress(tmp_path: Path) -> None:
+    store = LocalStore(tmp_path / "index" / "myrag.sqlite")
+    await store.initialize()
+    assert await store.claim_vault_sync_job("first", {})
+    assert await store.update_claimed_vault_job(job_id="first", status="completed", payload={})
+    assert await store.claim_vault_sync_job("second", {})
+    assert not await store.update_claimed_vault_job(job_id="first", status="running", payload={})
+    assert not await store.claim_vault_sync_job("third", {})
+
+
 def _run_live_job(db_path: str, ready: Any, release: Any) -> None:
     class GatedSync:
         async def sync(self, *, on_progress: Any = None) -> SyncReport:
@@ -96,6 +153,10 @@ async def test_sync_route_does_not_retry_foreign_running_job(tmp_path: Path) -> 
             await sync_vault(container)  # type: ignore[arg-type]
         assert exc.value.status_code == 409
         assert fake.calls == 0
+        with pytest.raises(MyRAGError) as start_exc:
+            await manager.start_sync()
+        assert start_exc.value.error_code == "sync_outcome_unknown"
+        assert fake.calls == 0
     finally:
         release.set()
         await asyncio.to_thread(process.join, 15)
@@ -139,6 +200,9 @@ async def test_startup_preserves_unknown_after_process_crash(tmp_path: Path) -> 
             with pytest.raises(MyRAGError) as exc:
                 await sync_vault(container)  # type: ignore[arg-type]
             assert exc.value.error_code == "sync_outcome_unknown"
+            with pytest.raises(MyRAGError) as start_exc:
+                await manager.start_sync()
+            assert start_exc.value.error_code == "sync_outcome_unknown"
     finally:
         if process.is_alive():
             process.terminate()
