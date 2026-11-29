@@ -44,13 +44,16 @@ Following [ask-matt SKILL.md](../../skills/ask-matt/SKILL.md) with architecture 
 
 - **Backend baseline at `47cfe5c` (2026-11-29, `pytest tests/ -q`):** **54 passed**, 1 warning, 44.95s; pytest-asyncio also warns about unspecified fixture loop scope. The historical offline golden comparison is not a live-model accuracy measurement.
 - **Static baseline at `47cfe5c` (`mypy myrag` + `ruff check myrag tests`):** **0 issues** (`mypy`: 50 source files; `ruff`: All checks passed)
-- **Historical Phase 4 Frontend (`npm run lint` + `npm run build`):** **0 errors, 0 warnings**; Next.js 16.4.6 build PASS. Not rerun by TechLead on 2026-11-29; current verification assigned to FE/QA.
+- **Current integrated artifact `80777e6` (2026-11-29, TechLead):** `pytest tests/ -q --tb=short`: **196 passed**, 1 warning, 89.03s. `ruff check myrag tests`: PASS; `ruff format --check myrag tests`: **109 files**; `mypy myrag`: PASS, **55 source files**.
+- **Current frontend on `80777e6` (TechLead):** `npm run lint`: PASS; `node --test tests/verification.test.mjs`: **4 passed**; default `npm run build` (Turbopack): PASS, including TypeScript and five generated pages. Node warns about module type; no failed check. Browser E2E is a separate, still-open gate.
 
 ## Claude hardening delivery (2026-11-29)
 
 - `1519553` already implemented the core architecture of discuss4; its five open trade-offs remain the hardening scope.
 - `cff11b0`, `65397de`, `47cfe5c` implemented three UX milestones related to discuss5; commit presence is not full acceptance evidence.
-- M0 backend baseline is green. [ADR-09](./adrs/0009-evidence-identity-budget-coverage.md) records the new contracts; implementation acceptance is pending.
+- M0 baseline is green. [ADR-09](./adrs/0009-evidence-identity-budget-coverage.md) records the new contracts. Automated M1–M4 regressions are green on the integrated artifact; independent final acceptance is still pending.
 - Implementation follows [claude-discuss.md](./claude-discuss.md), with ownership, gates, migration boundaries and evidence in [technical-delivery-claude-plan.md](./technical-delivery-claude-plan.md).
 - Integration branch: `integration/claude-hardening`; separate X/Y/QA worktrees. No Git remote is configured, so GitHub PR publication is not yet available.
-- M5 real-query latency measurements and M6 live re-index are not complete. No claim of release readiness.
+- M5 instrumentation is connected to public chat and tested; real-provider route p50/p95 measurements remain open. Only the presence of provider environment variable names was checked: none was present in this shell. No `.env` or secret was read; this does not establish the absence of saved credentials elsewhere.
+- M6 two-pass ingest and old-to-new backup/re-index/rollback rehearsal pass on temporary copies. Default `data/vault` is absent here; no BT2026 differential or real-index mutation was performed. Phase A remains enabled until real-sample parity is established.
+- Final integration `80777e6` includes the parsed-table evidence-identity fix and removal of newly added custom regexes. Independent QA, browser E2E and real-provider measurements remain open. **Release HOLD; not merged to `main`.**

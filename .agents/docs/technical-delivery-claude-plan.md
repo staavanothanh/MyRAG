@@ -80,3 +80,13 @@ Ownership dưới đây thay thế phân công cũ cho wave này; mọi người
 - Kiểm chứng TechLead: `pytest tests/rag/test_route_metrics.py -q --tb=short` 3 passed (3.09s); ruff trên các file metrics pass; mypy toàn myrag pass 55 files. RED trước implementation là thiếu module. Các số trong unit test là synthetic, không phải live benchmark.
 - M5 CHƯA hoàn tất: chưa nối RouteTrace vào chat_engine (đợi BE bàn giao file); chưa có trace provider thật/TTFT/p50/p95 thực tế. Không gọi provider, không đọc secret, không chạm index/Vault thật. Không kết luận không có key.
 - Fan-in tiếp: review/merge BE và FE, nối M5 vào stream và thêm test public seam; merge QA, chạy toàn bộ gates, giao artifact cuối cho QA kiểm độc lập; chỉ merge main khi các acceptance bắt buộc đủ evidence. Live/dataset thực tế thiếu phải ghi rõ blocker, không dùng unit metrics thay benchmark.
+
+## Final fan-in — 2026-11-29
+
+- TechLead đã tích hợp BE `b750ae9` / report `58b70c1` và FE `1517993` / report `7c007c5`. Artifact source cố định: `80777e6ac41051a5cb90ab8a8ed2a851ac27e8e1`.
+- BE sửa lỗi literal SQL mang tên bảng khác làm gắn nhầm file: identity evidence lấy từ bảng được DuckDB parser xác nhận, không tìm chuỗi trong SQL. FE thay toàn bộ custom regex mới trong ownership bằng structural character parser; giữ regression đa ngôn ngữ, malformed, hierarchy.
+- TechLead trực tiếp chạy trên artifact đó: **196 passed**, 1 warning, **89.03s**; ruff PASS; format **109 files** PASS; mypy **55 source files** PASS. Frontend lint PASS, **4 Node tests PASS**, default production build Turbopack PASS (gồm TypeScript). Các lượt Python đầu bị lỗi đường dẫn command và không chạy; số kết quả trên thuộc lượt chạy lại bằng executable tuyệt đối thành công.
+- M5 public-chat instrumentation đã nối ở `cca3ac4`; kiểm deterministic không phải live benchmark. Kiểm tra duy nhất sự tồn tại tên biến provider trong shell cho thấy cả ba chưa được export. Không đọc `.env`, giá trị secret hoặc xác nhận thiếu credential ở nơi khác. Chưa gọi provider thật.
+- Default `data/vault` không tồn tại tại gốc; không kết luận về Vault custom chưa được kiểm. BT2026 differential thực tế chưa có evidence, tiếp tục giữ pha A; rehearsal schema cũ → mới và rollback dùng bản sao temp đã có regression.
+- **Gate mở:** QA độc lập artifact cuối, browser E2E/Inspector, p50/p95 provider thật, differential BT2026 nếu mẫu được cung cấp. Payload citation đã có count/bytes telemetry nhưng chưa có profile tải provider thật. Không thay đổi router theo suy đoán.
+- **Release HOLD, chưa merge main.** Shinn đã cho phép merge khi nghiệm thu đủ; không cần xin lại quyền Git. Không có remote, không tự tạo remote/push. Không re-index thật hoặc chạm Vault để làm xanh gate.
