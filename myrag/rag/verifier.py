@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,7 +9,26 @@ from myrag.ai.system_one import CHOT3_MAX_EVIDENCE_ITEMS, Chot3JudgeScores, Syst
 from myrag.db.store import LocalStore
 from myrag.rag.citation_ref import extract_citation_candidates, resolve_citation
 
-_NUM_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)*")
+
+def _extract_numeric_tokens(text: str) -> set[str]:
+    """Extract contiguous numeric tokens (including internal `.` or `,` separators)."""
+    tokens: set[str] = set()
+    length = len(text)
+    idx = 0
+    while idx < length:
+        if not text[idx].isdigit():
+            idx += 1
+            continue
+        start = idx
+        while idx < length:
+            if text[idx].isdigit():
+                idx += 1
+            elif text[idx] in (".", ",") and idx + 1 < length and text[idx + 1].isdigit():
+                idx += 2
+            else:
+                break
+        tokens.add(text[start:idx])
+    return tokens
 
 
 @dataclass(slots=True)
@@ -132,7 +150,7 @@ def _select_prioritized_citations(
             if has_digits:
                 cited_with_digits.add(idx)
 
-    answer_nums = set(_NUM_TOKEN_RE.findall(answer))
+    answer_nums = _extract_numeric_tokens(answer)
 
     def _priority_key(
         idx_and_cit: tuple[int, dict[str, Any]],

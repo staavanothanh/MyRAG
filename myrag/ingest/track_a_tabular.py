@@ -29,8 +29,6 @@ _MERGE_REF_RE = re.compile(rb'<mergeCell[^>]*\bref="([A-Za-z]+\d+:[A-Za-z]+\d+)"
 _CELL_REF_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
 _PROCESS_POOL_THRESHOLD_BYTES = 256 * 1024
 _METADATA_COLS = frozenset({"row_index", "parent_context", "parent_row_index"})
-_NUMERIC_ONLY_RE = re.compile(r"^-?\d+(?:[.,]\d+)?%?$")
-_DASH_BULLET_RE = re.compile(r"^((?:-\s*)+)(.+)$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,24 +53,47 @@ def coerce_positive_int(val: Any) -> int | None:
     return None
 
 
+def _is_numeric_only_text(text: str) -> bool:
+    """Return True if stripped cell text is a standalone integer, decimal, or percent value."""
+    clean = text.strip()
+    if clean.endswith("%"):
+        clean = clean[:-1]
+    if clean.startswith("-"):
+        clean = clean[1:]
+    if not clean:
+        return False
+    for sep in (".", ","):
+        if sep in clean:
+            head, tail = clean.split(sep, 1)
+            return head.isdigit() and tail.isdigit()
+    return clean.isdigit()
+
+
 def parse_dash_depth_and_text(text: str) -> tuple[int, str] | None:
     """Extract leading dash-hierarchy depth (>=1) and clean label, ignoring negative numbers."""
     stripped = text.strip()
     if not stripped.startswith("-"):
         return None
-    if _NUMERIC_ONLY_RE.fullmatch(stripped):
+    if _is_numeric_only_text(stripped):
         return None
-    match = _DASH_BULLET_RE.match(stripped)
-    if not match:
+    depth = 0
+    idx = 0
+    length = len(stripped)
+    while idx < length:
+        ch = stripped[idx]
+        if ch == "-":
+            depth += 1
+            idx += 1
+        elif ch.isspace():
+            idx += 1
+        else:
+            break
+    rest = stripped[idx:].strip()
+    if depth < 1 or not rest:
         return None
-    prefix = match.group(1)
-    rest = match.group(2).strip()
-    if not rest:
+    if depth == 1 and idx == 1 and rest[0].isdigit():
         return None
-    if "-" not in prefix[1:] and not prefix.endswith(" ") and rest[0].isdigit():
-        return None
-    depth = prefix.count("-")
-    return (depth, rest) if depth >= 1 else None
+    return (depth, rest)
 
 
 def classify_hierarchy_row(
@@ -98,7 +119,7 @@ def classify_hierarchy_row(
     if len(non_empty) < min_non_empty:
         return None
 
-    desc_candidates = [s for s in non_empty if not _NUMERIC_ONLY_RE.fullmatch(s)]
+    desc_candidates = [s for s in non_empty if not _is_numeric_only_text(s)]
     if not desc_candidates:
         return None
     longest_text = max(desc_candidates, key=len)

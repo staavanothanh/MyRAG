@@ -202,3 +202,35 @@
 1. **Mẫu `BT2026` thực tế vắng mặt trong workspace (`data/vault` không tồn tại):** Khi Shinn/TechLead gắn Vault thật có `BT2026`, chạy lại differential Pha A/Pha B trên bản sao temp trước khi loại bỏ fallback Pha A.
 2. **Nối `resolve_parent_context` vào `tabular_query.py` và đóng 2 lỗi `query_planner`:** Nhánh Y giữ nguyên `tabular_query.py` và `query_planner.py` theo ranh giới ownership (`git diff --stat f7b7ed3..HEAD` chỉ gồm 6 file của Y).
 3. **Live Browser E2E:** Chưa chạy browser E2E với backend chạy thật ở wave này (đã khóa bằng `eslint`, `tsc --noEmit`, `next build --webpack`, `verification.test.mjs` và FastAPI `TestClient`).
+
+---
+
+## 12. Nghiệm thu cuối & Standards Review (`47cfe5c...cca3ac4` → `1517993`)
+
+- **Base tích hợp:** `cca3ac4` (`cca3ac4e50bcb81a8d22daf23932cb332fb91df4`, đã `git merge --ff-only`)
+- **Commit sửa Standards:** `1517993` (`1517993546e4b566ef5943b4f8101806dd42d98d`) — `fix(standards): replace new custom regexes with structural char parsers`
+
+### 12.1. Standards Review trên `git diff 47cfe5c...cca3ac4` (độc lập, tách Hard vs Heuristic)
+
+#### Hard Violations (AGENTS.md / ADR-05 / ADR-07)
+1. **Custom regex mới tại `myrag/rag/citation_ref.py:28,30,93` (`_BRACKET_CIT_RE`, `_SPAN_RE`, `re.fullmatch`) & `myrag/rag/verifier.py:13` (`_NUM_TOKEN_RE`) — Rule `AGENTS.md (ADR-05)`:** Cấm tuyệt đối custom regex mới trong `myrag/`. **Đã đóng tại `1517993`**: xóa `import re`, thay bằng parser ký tự `_iter_bracket_spans`, `_parse_span_part`/`_read_trailing_digits`, `_is_ascii_digits` và `_extract_numeric_tokens` (đồng thời chặn `ValueError` với ký tự `"²"`).
+2. **Custom regex mới tại `myrag/ingest/track_a_tabular.py:32-33` (`_NUMERIC_ONLY_RE`, `_DASH_BULLET_RE`) — Rule `AGENTS.md (ADR-05)`:** Cấm custom regex mới trong `myrag/`. **Đã đóng tại `1517993`**: thay bằng `_is_numeric_only_text` và vòng lặp quét ký tự trong `parse_dash_depth_and_text`; giữ nguyên regex XML/cell/col baseline không liên quan.
+3. **Ngoài diff trên không phát hiện vi phạm Hard Rule khác:** Không đọc/ghi `.env`/secret, giữ 3 provider tách biệt, System One fail-loud, SQL DuckDB read-only AST-checked, Vault read-only, async/threadpool không block event loop, và không gửi dữ liệu ngoài ranh giới `ADR-07`.
+
+#### Heuristic Smells (chỉ ghi nhận kiến trúc, không coi là hard violation, không refactor vì mùi)
+1. **Data Clumps & Primitive Obsession — `myrag/rag/citation_ref.py:175-209,295,424`:** `_parse_location_structure` trả về 9-tuple vô danh với nhiều tham số nguyên thủy; nên cân nhắc dataclass nhỏ nội bộ nếu mở rộng tiếp.
+2. **Divergent Change & Long Method — `myrag/rag/chat_engine.py:944-1570` (`_stream_answer`, 627L) & `frontend/src/components/ChatWorkspace.tsx`:** Hàm stream gộp telemetry, session DB, planner, retrieval và SSE; FE còn giữ helper tách bracket riêng.
+3. **Duplicated Knowledge — `myrag/rag/citation_ref.py:25` vs `frontend/src/components/ChatWorkspace.tsx:171-173`:** Danh sách đuôi file `_KNOWN_EXTS` và nhận diện span lặp lại giữa BE và FE.
+4. **Feature Envy / Table Overloading — `myrag/db/store.py:1119-1180,2286`:** `log_route_telemetry` ghi chung vào bảng `system_one_telemetry`, buộc query summary phải lọc `gate != 'route_request'`.
+
+### 12.2. Validation sau `1517993` (cwd `claude-y`, Vault gốc `BT2026` vắng mặt)
+- **Kiểm tra `BT2026` & Fallback Pha A:** `Test-Path "D:/Learning_Programing/my-project/MyRAG/data/vault"` trả `False`; giữ nguyên fallback Pha A trong [tabular_query.py](../../../myrag/rag/tabular_query.py#L362-L370) do chưa có mẫu `BT2026` thật để differential.
+- **Zero-regex & Integrated Citation/Hierarchy/Rehearsal:** `pytest tests/citations/ tests/rag/test_verifier.py tests/rag/test_hierarchy.py tests/ingest/test_track_a_hierarchy.py tests/ingest/test_track_a_tabular.py tests/db/test_tabular_store.py tests/acceptance/test_citation_coverage.py tests/acceptance/test_full_doc_stream_coverage.py tests/acceptance/test_resolver_api_validation.py tests/acceptance/test_hierarchy.py -v` → **`64 passed, 1 warning in 10.51s`** (bao gồm `test_adr05_zero_regex_in_citation_ref_and_verifier_plus_bracket_edge_cases`, `test_adr05_hierarchy_helpers_avoid_custom_regex_and_handle_edge_numbers`, `test_old_to_new_index_upgrade_reindex_and_rollback_rehearsal` và 5/5 acceptance hierarchy).
+- **Full backend suite + lint/format/typecheck (sau `1517993`):**
+  - `ruff format --check myrag tests` → **`108 files already formatted`**
+  - `ruff check myrag tests` → **`All checks passed!`**
+  - `mypy myrag` → **`Success: no issues found in 55 source files`**
+  - `pytest tests/ -q --tb=short` → **`180 passed, 1 warning in 63.54s`**
+- **Frontend checks (sau `1517993`, `frontend/` không đổi từ `9ba2325`):**
+  - `npm run lint` · `./node_modules/.bin/tsc --noEmit` · `node --test tests/verification.test.mjs` → **PASS (`4 pass, 0 fail`)**
+  - `./node_modules/.bin/next build --webpack` → **PASS** (đã chạy tại `9ba2325`, chưa sửa `frontend/` sau đó; tại gốc dùng `npm run build`).

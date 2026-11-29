@@ -7,7 +7,6 @@ Zero language-specific or business-domain regexes: structural roles (`page`, `li
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
@@ -25,9 +24,7 @@ LocationType = Literal[
     "unknown",
 ]
 
-_BRACKET_CIT_RE = re.compile(r"\[([^\]\n]{3,160})\](?!\()")
 _KNOWN_EXTS = (".pdf", ".md", ".txt", ".docx", ".xlsx", ".csv")
-_SPAN_RE = re.compile(r"^([^\d,\[\]|]+?)\s*(#)?\s*(\d+)(?:\s*[-–]\s*(\d+))?$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +80,10 @@ def _safe_str(val: Any) -> str:
     return val.strip() if isinstance(val, str) else ""
 
 
+def _is_ascii_digits(text: str) -> bool:
+    return bool(text) and all("0" <= ch <= "9" for ch in text)
+
+
 def _coerce_int(val: Any) -> int | None:
     if val is None or isinstance(val, (bool, float)):
         return None
@@ -90,7 +91,8 @@ def _coerce_int(val: Any) -> int | None:
         return val
     if isinstance(val, str):
         clean = val.strip()
-        if re.fullmatch(r"-?\d+", clean):
+        digits = clean[1:] if clean.startswith("-") else clean
+        if _is_ascii_digits(digits):
             return int(clean)
     return None
 
@@ -118,16 +120,54 @@ def _parse_container_part(left: str) -> tuple[str, str]:
     return "", left.strip()
 
 
+def _read_trailing_digits(s: str, end_pos: int) -> tuple[int, str]:
+    """Return `(start_index, digits)` for trailing ASCII digits ending cleanly at `end_pos`."""
+    idx = end_pos - 1
+    while idx >= 0 and "0" <= s[idx] <= "9":
+        idx -= 1
+    start = idx + 1
+    return start, s[start:end_pos]
+
+
 def _parse_span_part(text: str) -> tuple[str, bool, int, int, bool] | None:
-    match = _SPAN_RE.match(text.strip())
-    if not match:
+    s = text.strip()
+    if not s:
         return None
-    prefix = _norm_prefix(match.group(1))
+    n2_start, end_digits = _read_trailing_digits(s, len(s))
+    if not end_digits:
+        return None
+
+    prefix_limit = n2_start
+    start_digits = end_digits
+    has_range = False
+
+    ws_pos = n2_start - 1
+    while ws_pos >= 0 and s[ws_pos].isspace():
+        ws_pos -= 1
+    if ws_pos >= 0 and s[ws_pos] in ("-", "–"):
+        before_dash = ws_pos - 1
+        while before_dash >= 0 and s[before_dash].isspace():
+            before_dash -= 1
+        n1_start, first_digits = _read_trailing_digits(s, before_dash + 1)
+        if first_digits:
+            start_digits = first_digits
+            prefix_limit = n1_start
+            has_range = True
+
+    raw_prefix = s[:prefix_limit]
+    if not raw_prefix or any(ch in raw_prefix for ch in (",", "[", "]", "|")):
+        return None
+    if any(ch.isdigit() for ch in raw_prefix):
+        return None
+
+    stripped_prefix = raw_prefix.rstrip()
+    has_hash = stripped_prefix.endswith("#")
+    prefix = _norm_prefix(stripped_prefix)
     if not prefix:
         return None
-    has_hash = match.group(2) is not None
-    start = int(match.group(3))
-    end = int(match.group(4)) if match.group(4) is not None else start
+
+    start = int(start_digits)
+    end = int(end_digits) if has_range else start
     valid = start <= end and (start >= 1 or (has_hash and start >= 0))
     return prefix, has_hash, start, end, valid
 
@@ -420,6 +460,30 @@ def parse_citation_ref(
     return parsed
 
 
+def _iter_bracket_spans(text: str) -> list[tuple[str, int, int]]:
+    """Find `[inner]` spans (3..160 chars, single-line, not Markdown links `](`)."""
+    results: list[tuple[str, int, int]] = []
+    pos = 0
+    length = len(text)
+    while pos < length:
+        start = text.find("[", pos)
+        if start < 0:
+            break
+        end = text.find("]", start + 1)
+        if end < 0:
+            break
+        inner = text[start + 1 : end]
+        if "\n" in inner or len(inner) < 3 or len(inner) > 160:
+            pos = start + 1
+            continue
+        if end + 1 < length and text[end + 1] == "(":
+            pos = start + 1
+            continue
+        results.append((inner, start, end + 1))
+        pos = end + 1
+    return results
+
+
 def extract_citation_candidates(
     answer: str,
     citations: Sequence[dict[str, Any]] | None = None,
@@ -427,20 +491,20 @@ def extract_citation_candidates(
     """Extract `(inner_label, start_char, end_char)` for citation-like brackets in `answer`."""
     authority = _build_evidence_authority(citations) if citations is not None else None
     candidates: list[tuple[str, int, int]] = []
-    for match in _BRACKET_CIT_RE.finditer(answer):
-        inner = match.group(1).strip()
+    for raw_inner, span_start, span_end in _iter_bracket_spans(answer):
+        inner = raw_inner.strip()
         if not inner:
             continue
         if "|" in inner or any(ext in inner.lower() for ext in _KNOWN_EXTS):
-            candidates.append((inner, match.start(), match.end()))
+            candidates.append((inner, span_start, span_end))
             continue
         if authority is not None:
             if inner.casefold() in authority.known_titles:
-                candidates.append((inner, match.start(), match.end()))
+                candidates.append((inner, span_start, span_end))
                 continue
             span_parsed = _parse_span_part(inner)
             if span_parsed is not None and span_parsed[0] in authority.global_span_kinds:
-                candidates.append((inner, match.start(), match.end()))
+                candidates.append((inner, span_start, span_end))
     return candidates
 
 

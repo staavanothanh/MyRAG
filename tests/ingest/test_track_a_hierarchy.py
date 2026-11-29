@@ -322,3 +322,27 @@ async def test_old_to_new_index_upgrade_reindex_and_rollback_rehearsal(tmp_path:
     # Vault remains strictly read-only throughout upgrade + rollback
     assert _sha256(csv_path) == vault_hashes_before["ops/workbook.csv"]
     assert _sha256(note_path) == vault_hashes_before["ops/readme.md"]
+
+
+def test_adr05_hierarchy_helpers_avoid_custom_regex_and_handle_edge_numbers() -> None:
+    import re as re_mod
+
+    import myrag.ingest.track_a_tabular as track_a
+
+    assert not hasattr(track_a, "_NUMERIC_ONLY_RE")
+    assert not hasattr(track_a, "_DASH_BULLET_RE")
+    for obj in vars(track_a).values():
+        if isinstance(obj, re_mod.Pattern):
+            # Only baseline XML merge, cell ref, and byte/slug patterns may exist
+            assert obj in {track_a._MERGE_REF_RE, track_a._CELL_REF_RE}
+
+    assert track_a.parse_dash_depth_and_text("-10.5%") is None
+    assert track_a.parse_dash_depth_and_text("-12A") is None
+    assert track_a.parse_dash_depth_and_text("- -  50 items") == (2, "50 items")
+    assert track_a.parse_dash_depth_and_text("- Sub") == (1, "Sub")
+    assert track_a.classify_hierarchy_row({"item": "100", "val": "12345.67%"}) is None
+    assert track_a.classify_hierarchy_row({"item": "100", "val": "-10,5"}) is None
+    assert (
+        track_a.classify_hierarchy_row({"item": "R1", "desc": "Group Root", "val": "12.50"})
+        is not None
+    )
