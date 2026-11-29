@@ -144,26 +144,12 @@ async def test_incomplete_scan_cannot_be_reported_as_complete(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_sync_job_manager_records_failure_and_recovers_stale_jobs(tmp_path: Path) -> None:
+async def test_sync_job_manager_records_failure(tmp_path: Path) -> None:
     db_path = tmp_path / "index" / "myrag.sqlite"
     store = LocalStore(db_path, embedding_dim=1024)
     await store.initialize()
 
-    # 1. Stale `running` row from a prior crashed server recovers on startup
-    await store.upsert_async_job(
-        job_id="stale-job-1",
-        job_type="vault_sync",
-        status="running",
-        payload={"phase": "indexing"},
-    )
-    recovered = await store.mark_stale_running_jobs_failed("vault_sync")
-    assert recovered == 1
-    latest = await store.get_latest_async_job("vault_sync")
-    assert latest is not None
-    assert latest["status"] == "failed"
-    assert "restart" in latest["error_message"].lower()
-
-    # 2. Exception during background sync transitions cleanly to failed
+    # Exception during background sync transitions cleanly to failed
     gate = asyncio.Event()
     gate.set()
     failing_sync = _GatedFakeVaultSync(gate, fail=True)

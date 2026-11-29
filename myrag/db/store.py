@@ -2552,30 +2552,6 @@ class LocalStore:
         """Return the most recent async job row for `job_type`, if any."""
         return await asyncio.to_thread(self._get_latest_async_job_sync, job_type)
 
-    def _mark_stale_running_jobs_failed_sync(self, job_type: str = "vault_sync") -> int:
-        now = _utc_now_iso()
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                cur = conn.execute(
-                    """
-                    UPDATE async_jobs
-                    SET status = 'failed',
-                        error_message = 'Interrupted by server restart',
-                        updated_at = ?
-                    WHERE job_type = ? AND status = 'running'
-                    """,
-                    (now, job_type),
-                )
-                conn.commit()
-                return int(cur.rowcount)
-            finally:
-                conn.close()
-
-    async def mark_stale_running_jobs_failed(self, job_type: str = "vault_sync") -> int:
-        """Recover orphaned `running` jobs on startup after server restart."""
-        return await asyncio.to_thread(self._mark_stale_running_jobs_failed_sync, job_type)
-
     async def get_telemetry_summary(self, days: int = 30) -> dict[str, Any]:
         """Aggregate System One call volume, latency percentiles, and acceptance rates per gate."""
         return await asyncio.to_thread(self._get_telemetry_summary_sync, days)
