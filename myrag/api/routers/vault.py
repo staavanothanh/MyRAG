@@ -2,8 +2,9 @@
 
 import asyncio
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Header, Query
 from fastapi.responses import FileResponse
 
 from myrag.api.dependencies import AppContainer, get_container
@@ -18,7 +19,7 @@ from myrag.api.schemas import (
     TabularPreviewResponse,
     VaultTreeResponse,
 )
-from myrag.exceptions import MyRAGError, NotFoundError
+from myrag.exceptions import InvalidInputError, MyRAGError, NotFoundError
 from myrag.ingest.knowledge_maintenance import KnowledgeMaintenance
 from myrag.ingest.sync_jobs import SyncJobSnapshot, VaultSyncJobManager
 
@@ -97,12 +98,28 @@ async def get_last_inspection(
     return KnowledgeInspectionResponse(**result) if result is not None else None
 
 
+def _validated_idempotency_key(raw_key: str | None) -> str | None:
+    if raw_key is None:
+        return None
+    key = raw_key.strip()
+    if not key or len(key) > 255 or any(ord(char) < 0x20 or ord(char) == 0x7F for char in key):
+        raise InvalidInputError(
+            "Idempotency-Key phải là chuỗi printable dài từ 1 đến 255 ký tự.",
+            error_code="invalid_idempotency_key",
+        )
+    return key
+
+
 @router.post("/sync/start", status_code=202, response_model=SyncJobStatusResponse)
 async def start_vault_sync(
     container: AppContainer = Depends(get_container),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> SyncJobStatusResponse:
-    """Start asynchronous background vault sync (single-flight; returns 202 immediately)."""
-    snap = await _get_sync_jobs(container).start_sync()
+    """Start async sync; a keyed retry replays its durable job state."""
+    snap = await _get_sync_jobs(container).start_sync(
+        idempotency_key=_validated_idempotency_key(idempotency_key),
+        request_payload={"endpoint": "/api/vault/sync/start"},
+    )
     return _to_job_response(snap)
 
 
@@ -118,11 +135,15 @@ async def get_vault_sync_status(
 @router.post("/sync", response_model=SyncResponse)
 async def sync_vault(
     container: AppContainer = Depends(get_container),
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
 ) -> SyncResponse:
-    """Synchronous compatibility endpoint (shares active background job if already running)."""
+    """Run sync compatibility flow; keyed retries replay completed durable results."""
     jobs = _get_sync_jobs(container)
-    await jobs.start_sync()
-    done = await asyncio.shield(jobs.wait_for_current())
+    snap = await jobs.start_sync(
+        idempotency_key=_validated_idempotency_key(idempotency_key),
+        request_payload={"endpoint": "/api/vault/sync"},
+    )
+    done = await asyncio.shield(jobs.wait_for_job(snap.job_id))
     result = _to_job_response(done).result
     if result is None:
         raise MyRAGError(

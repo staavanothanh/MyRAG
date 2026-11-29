@@ -153,6 +153,7 @@ async def test_legacy_migration_aliases_upgrade_seamlessly(tmp_path: Path) -> No
         "005_knowledge_maintenance",
         "006_conflict_revision_queue",
         "007_backfill_conflict_revisions",
+        "008_sync_idempotency",
     }
 
 

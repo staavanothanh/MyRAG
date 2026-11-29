@@ -18,13 +18,23 @@ from myrag.ingest.sync_jobs import VaultSyncJobManager
 from myrag.ingest.vault_sync import SyncReport
 
 
-def _claim_competitor(db_path: str, ready: Any, go: Any, result: Any, name: str) -> None:
+def _claim_competitor(
+    db_path: str, ready: Any, go: Any, result: Any, name: str, key: str | None = None
+) -> None:
     async def run() -> None:
         store = LocalStore(Path(db_path))
         ready.put(name)
         if not await asyncio.to_thread(go.wait, 15):
             raise RuntimeError("fixture timeout")
-        result.put((name, await store.claim_vault_sync_job(name, {})))
+        if key is None:
+            claimed = await store.claim_vault_sync_job(name, {})
+        else:
+            claimed = await store.claim_vault_sync_request(
+                job_id=name,
+                payload={"operation": "vault_sync"},
+                idempotency_key=key,
+            )
+        result.put((name, claimed))
 
     asyncio.run(run())
 
@@ -54,6 +64,64 @@ async def test_claim_is_atomic_across_processes_and_survives_restart(tmp_path: P
         restarted = LocalStore(db_path)
         await restarted.initialize()
         assert not await restarted.claim_vault_sync_job("retry", {})
+    finally:
+        go.set()
+        for worker in workers:
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(5)
+        ready.close()
+        result.close()
+
+
+@pytest.mark.asyncio
+async def test_keyed_claim_replays_same_payload_and_rejects_conflict(tmp_path: Path) -> None:
+    store = LocalStore(tmp_path / "index" / "myrag.sqlite")
+    await store.initialize()
+    first = await store.claim_vault_sync_request(
+        job_id="first", payload={"operation": "vault_sync"}, idempotency_key="key-1"
+    )
+    assert first["claimed"] is True
+    replay = await store.claim_vault_sync_request(
+        job_id="second", payload={"operation": "vault_sync"}, idempotency_key="key-1"
+    )
+    assert replay["replay"] is True
+    assert replay["conflict"] is False
+    assert replay["job_id"] == "first"
+    conflict = await store.claim_vault_sync_request(
+        job_id="third", payload={"operation": "other"}, idempotency_key="key-1"
+    )
+    assert conflict["replay"] is True
+    assert conflict["conflict"] is True
+    assert await store.get_async_job("first") is not None
+
+
+@pytest.mark.asyncio
+async def test_keyed_claim_is_single_winner_across_processes(tmp_path: Path) -> None:
+    db_path = tmp_path / "index" / "myrag.sqlite"
+    store = LocalStore(db_path)
+    await store.initialize()
+    ctx = multiprocessing.get_context("spawn")
+    ready, result, go = ctx.Queue(), ctx.Queue(), ctx.Event()
+    workers = [
+        ctx.Process(
+            target=_claim_competitor,
+            args=(str(db_path), ready, go, result, str(i), "shared-key"),
+        )
+        for i in range(2)
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        await asyncio.to_thread(ready.get, True, 15)
+        await asyncio.to_thread(ready.get, True, 15)
+        go.set()
+        outcomes = [await asyncio.to_thread(result.get, True, 15) for _ in workers]
+        assert sum(bool(item[1]["claimed"]) for item in outcomes) == 1
+        assert sum(bool(item[1]["replay"]) for item in outcomes) == 1
+        for worker in workers:
+            await asyncio.to_thread(worker.join, 15)
+            assert worker.exitcode == 0
     finally:
         go.set()
         for worker in workers:

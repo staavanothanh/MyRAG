@@ -115,13 +115,22 @@ class VaultSyncJobManager:
             updated_at=str(row.get("updated_at", "")),
         )
 
-    async def start_sync(self) -> SyncJobSnapshot:
-        """Start or join a background sync within this manager instance."""
+    async def start_sync(
+        self,
+        *,
+        idempotency_key: str | None = None,
+        request_payload: dict[str, Any] | None = None,
+    ) -> SyncJobSnapshot:
+        """Start a sync or replay a durable keyed request without unsafe takeover."""
         async with self._start_lock:
-            return await self._start_sync_locked()
+            return await self._start_sync_locked(
+                idempotency_key=idempotency_key, request_payload=request_payload
+            )
 
-    async def _start_sync_locked(self) -> SyncJobSnapshot:
-        if (
+    async def _start_sync_locked(
+        self, *, idempotency_key: str | None, request_payload: dict[str, Any] | None
+    ) -> SyncJobSnapshot:
+        if idempotency_key is None and (
             self._active_task is not None
             and not self._active_task.done()
             and self._snapshot is not None
@@ -132,14 +141,38 @@ class VaultSyncJobManager:
 
         job_id = str(uuid.uuid4())
         now = _utc_now_iso()
-        payload = {
-            "phase": "scanning",
-            "current_file": "",
-            "processed_files": 0,
-            "total_files": 0,
-            "detail": "Đang khởi tạo tiến trình đồng bộ kho...",
-        }
-        if not await self.store.claim_vault_sync_job(job_id, payload):
+        claim_payload = {"operation": "vault_sync", **(request_payload or {})}
+        claim = await self.store.claim_vault_sync_request(
+            job_id=job_id,
+            payload=claim_payload,
+            idempotency_key=idempotency_key,
+        )
+        if claim["conflict"]:
+            raise MyRAGError(
+                "Idempotency-Key đã được dùng với nội dung yêu cầu khác.",
+                status_code=409,
+                error_code="idempotency_key_reused",
+            )
+        if claim["replay"]:
+            replay_job_id = str(claim["job_id"])
+            if (
+                self._active_task is not None
+                and not self._active_task.done()
+                and self._snapshot is not None
+                and self._snapshot.job_id == replay_job_id
+            ):
+                snap = self._copy_snapshot()
+                assert snap is not None
+                return snap
+            row = await self.store.get_async_job(replay_job_id)
+            if row is None or str(row.get("job_type")) != self._JOB_TYPE:
+                raise MyRAGError(
+                    "Không thể xác định kết quả đồng bộ hiện tại; không tự chạy lại.",
+                    status_code=409,
+                    error_code="sync_outcome_unknown",
+                )
+            return self._from_row(row)
+        if not claim["claimed"]:
             raise MyRAGError(
                 "Không thể xác định kết quả đồng bộ hiện tại; không tự chạy lại.",
                 status_code=409,
@@ -309,8 +342,25 @@ class VaultSyncJobManager:
             return self._from_row(latest)
         return SyncJobSnapshot(job_id="", status="idle")
 
+    async def wait_for_job(self, job_id: str) -> SyncJobSnapshot:
+        """Await one specific job; never substitute a newer job during keyed replay."""
+        if (
+            self._active_task is not None
+            and not self._active_task.done()
+            and self._snapshot is not None
+            and self._snapshot.job_id == job_id
+        ):
+            return await asyncio.shield(self._active_task)
+        row = await self.store.get_async_job(job_id)
+        if row is not None:
+            return self._from_row(row)
+        return SyncJobSnapshot(job_id=job_id, status="unknown")
+
     async def wait_for_current(self) -> SyncJobSnapshot:
         """Await the currently active background sync task (if running)."""
+        snap = self._copy_snapshot()
+        if snap is not None and snap.status == "running":
+            return await self.wait_for_job(snap.job_id)
         if self._active_task is not None and not self._active_task.done():
             return await asyncio.shield(self._active_task)
         return await self.get_status()
