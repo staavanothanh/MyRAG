@@ -1,5 +1,6 @@
 """Tests for `ConflictResolver` (Tier 1 diff, Tier 2 semantic conflict scan, resolutions)."""
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -119,6 +120,35 @@ async def test_sync_before_conflict_scan_keeps_revision_after_store_restart(tmp_
     assert report.sync.unchanged == 2
     assert len(report.new_conflicts) == 1
     assert await restarted_store.pending_conflict_revisions() == []
+
+
+@pytest.mark.asyncio
+async def test_backfill_existing_index_once_across_restarts(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "legacy.md").write_text("legacy content", encoding="utf-8")
+    db = tmp_path / "index.sqlite"
+    store = LocalStore(db, embedding_dim=1024)
+    await store.initialize()
+    sync = VaultSync(
+        connector=LocalFolderConnector(vault), store=store, embedder=FakeEmbeddingAdapter()
+    )
+    await sync.sync()
+    # Simulate the upgrade from a database that had indexed files before this migration.
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM conflict_revision_queue")
+        conn.execute(
+            "DELETE FROM schema_migrations WHERE version = ?", ("007_backfill_conflict_revisions",)
+        )
+    restarted = LocalStore(db, embedding_dim=1024)
+    await restarted.initialize()
+    pending = await restarted.pending_conflict_revisions()
+    assert len(pending) == 1
+    await restarted.ack_conflict_revision(
+        str(pending[0]["id"]), str(pending[0]["sha256"]), int(pending[0]["queue_revision"])
+    )
+    await LocalStore(db, embedding_dim=1024).initialize()
+    assert await restarted.pending_conflict_revisions() == []
 
 
 @pytest.mark.asyncio
