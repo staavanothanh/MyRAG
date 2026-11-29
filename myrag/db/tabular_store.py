@@ -104,7 +104,8 @@ class TabularStore:
                         f"CREATE OR REPLACE TABLE {quoted_tbl} AS "
                         f"SELECT CAST(row_index AS INTEGER) AS row_index, "
                         f"TRY_CAST(NULLIF(parent_row_index, '') AS INTEGER) AS parent_row_index, "
-                        f"* EXCLUDE (row_index, parent_row_index) "
+                        f"COALESCE(parent_context, '') AS parent_context, "
+                        f"* EXCLUDE (row_index, parent_row_index, parent_context) "
                         f"FROM read_csv('{csv_lit}', all_varchar=true, header=true)"
                     )
                     return len(rows)
