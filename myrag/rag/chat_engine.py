@@ -910,6 +910,13 @@ class UnifiedChatRAG:
             )
             return
 
+        if file_ids is not None and not any(file_ids):
+            yield ChatStreamEvent(
+                event="error",
+                data={"detail": "No files in the requested scope", "error_code": "invalid_input"},
+            )
+            return
+
         session = await self.store.get_session(session_id)
         prior_messages = await self.store.list_messages(session_id, limit=20)
         await self.store.add_message(session_id=session_id, role="user", content=clean_query)
