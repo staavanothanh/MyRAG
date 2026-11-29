@@ -1,29 +1,33 @@
-"""Typed CitationRef parser and common turn-evidence resolver (M2).
+"""Generic structural CitationRef parser and turn-evidence resolver (M2 + ADR-05).
 
-Shared by Chốt 3 (`AnswerVerifier`) and the Citation Inspector API endpoint
-(`POST /api/chat/resolve-citation`). Operates strictly on the current turn's
-evidence list — never accesses Vault files or expands large page ranges.
+Zero language-specific or business-domain regexes: structural roles (`page`, `line`,
+`tabular`, `chunk`, `section`) are inferred directly from the current turn's emitted
+`citations` evidence (structured fields paired with emitted `label` syntax).
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
 ResolutionState = Literal["resolved", "ambiguous", "invalid"]
-LocationType = Literal["page", "line", "tabular", "chunk", "section", "file", "unknown"]
+LocationType = Literal[
+    "page",
+    "line",
+    "tabular",
+    "chunk",
+    "section",
+    "file",
+    "span",
+    "container_span",
+    "unknown",
+]
 
 _BRACKET_CIT_RE = re.compile(r"\[([^\]\n]{3,160})\](?!\()")
 _KNOWN_EXTS = (".pdf", ".md", ".txt", ".docx", ".xlsx", ".csv")
-_PAGE_RE = re.compile(r"^(?:trang|page)\s*(\d+)(?:\s*[-–]\s*(\d+))?$", re.IGNORECASE)
-_LINE_RE = re.compile(r"^(?:dòng|dong|line|row)\s*(\d+)(?:\s*[-–]\s*(\d+))?$", re.IGNORECASE)
-_TABULAR_RE = re.compile(
-    r"^sheet\s+(.+?)(?:\s*,\s*(?:dòng|dong|row|line)\s*(\d+)(?:\s*[-–]\s*(\d+))?)?$",
-    re.IGNORECASE,
-)
-_CHUNK_RE = re.compile(r"^chunk\s*#?\s*(\d+)$", re.IGNORECASE)
+_SPAN_RE = re.compile(r"^([^\d,\[\]|]+?)\s*(#)?\s*(\d+)(?:\s*[-–]\s*(\d+))?$")
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +42,9 @@ class CitationRef:
     sheet_name: str | None = None
     chunk_id: int | None = None
     section_path: str | None = None
+    loc_prefix: str | None = None
+    container_prefix: str | None = None
+    has_hash: bool = False
     is_valid_syntax: bool = True
 
     def to_dict(self) -> dict[str, Any]:
@@ -56,129 +63,15 @@ class CitationResolution:
     reason: str = ""
 
 
-def _strip_brackets(label: str) -> str:
-    clean = label.strip()
-    if clean.startswith("[") and clean.endswith("]") and len(clean) >= 2:
-        clean = clean[1:-1].strip()
-    return clean
+@dataclass(frozen=True, slots=True)
+class _EvidenceAuthority:
+    """Structural location grammar learned strictly from the turn's emitted evidence."""
 
-
-def _looks_like_citation_inner(inner: str) -> bool:
-    if "|" in inner:
-        return True
-    low = inner.lower()
-    if any(ext in low for ext in _KNOWN_EXTS):
-        return True
-    return bool(
-        _PAGE_RE.match(inner)
-        or _LINE_RE.match(inner)
-        or _TABULAR_RE.match(inner)
-        or _CHUNK_RE.match(inner)
-    )
-
-
-def extract_citation_candidates(answer: str) -> list[tuple[str, int, int]]:
-    """Extract `(inner_label, start_char, end_char)` for citation-like brackets in `answer`."""
-    candidates: list[tuple[str, int, int]] = []
-    for match in _BRACKET_CIT_RE.finditer(answer):
-        inner = match.group(1).strip()
-        if _looks_like_citation_inner(inner):
-            candidates.append((inner, match.start(), match.end()))
-    return candidates
-
-
-def _parse_location(
-    loc_part: str,
-) -> tuple[LocationType, int | None, int | None, str | None, int | None, str | None, bool]:
-    loc = loc_part.strip()
-    if not loc:
-        return "unknown", None, None, None, None, None, False
-
-    m_page = _PAGE_RE.match(loc)
-    if m_page:
-        start = int(m_page.group(1))
-        end = int(m_page.group(2)) if m_page.group(2) is not None else start
-        valid = 1 <= start <= end
-        return "page", start, end, None, None, None, valid
-
-    m_tab = _TABULAR_RE.match(loc)
-    if m_tab:
-        sheet = m_tab.group(1).strip()
-        if m_tab.group(2) is not None:
-            start = int(m_tab.group(2))
-            end = int(m_tab.group(3)) if m_tab.group(3) is not None else start
-            valid = bool(sheet) and 1 <= start <= end
-            return "tabular", start, end, sheet, None, None, valid
-        return "tabular", None, None, sheet, None, None, bool(sheet)
-
-    m_line = _LINE_RE.match(loc)
-    if m_line:
-        start = int(m_line.group(1))
-        end = int(m_line.group(2)) if m_line.group(2) is not None else start
-        valid = 1 <= start <= end
-        return "line", start, end, None, None, None, valid
-
-    m_chunk = _CHUNK_RE.match(loc)
-    if m_chunk:
-        cid = int(m_chunk.group(1))
-        return "chunk", None, None, None, cid, None, True
-
-    return "section", None, None, None, None, loc, True
-
-
-def parse_citation_ref(label: str) -> CitationRef:
-    """Parse raw citation text (with or without outer brackets) into a typed `CitationRef`."""
-    raw = _strip_brackets(label)
-    if not raw:
-        return CitationRef(raw_label="", title=None, loc_type="unknown", is_valid_syntax=False)
-
-    if "|" in raw:
-        title_part, loc_part = raw.split("|", 1)
-        title = title_part.strip()
-        if not title:
-            return CitationRef(raw_label=raw, title=None, loc_type="unknown", is_valid_syntax=False)
-        loc_type, s, e, sheet, cid, sec, valid = _parse_location(loc_part)
-        return CitationRef(
-            raw_label=raw,
-            title=title,
-            loc_type=loc_type,
-            span_start=s,
-            span_end=e,
-            sheet_name=sheet,
-            chunk_id=cid,
-            section_path=sec,
-            is_valid_syntax=valid,
-        )
-
-    loc_type, s, e, sheet, cid, sec, valid = _parse_location(raw)
-    if loc_type in {"page", "line", "tabular", "chunk"}:
-        return CitationRef(
-            raw_label=raw,
-            title=None,
-            loc_type=loc_type,
-            span_start=s,
-            span_end=e,
-            sheet_name=sheet,
-            chunk_id=cid,
-            section_path=None,
-            is_valid_syntax=valid,
-        )
-
-    if any(ext in raw.lower() for ext in _KNOWN_EXTS):
-        return CitationRef(
-            raw_label=raw,
-            title=raw,
-            loc_type="file",
-            is_valid_syntax=True,
-        )
-
-    return CitationRef(
-        raw_label=raw,
-        title=None,
-        loc_type="unknown",
-        section_path=sec,
-        is_valid_syntax=False,
-    )
+    global_span_kinds: dict[str, set[str]]
+    per_file_span_kinds: dict[str, dict[str, set[str]]]
+    per_file_tabular_pairs: dict[str, set[tuple[str, str]]]
+    per_file_containers: dict[str, set[str]]
+    known_titles: set[str]
 
 
 def _safe_str(val: Any) -> str:
@@ -202,11 +95,80 @@ def _coerce_positive_int(val: Any) -> int | None:
     return parsed if parsed is not None and parsed >= 1 else None
 
 
+def _norm_prefix(prefix: str) -> str:
+    return prefix.strip().rstrip("#").strip().casefold()
+
+
+def _strip_brackets(label: str) -> str:
+    clean = label.strip()
+    if clean.startswith("[") and clean.endswith("]") and len(clean) >= 2:
+        clean = clean[1:-1].strip()
+    return clean
+
+
+def _parse_container_part(left: str) -> tuple[str, str]:
+    parts = left.strip().split(None, 1)
+    if len(parts) == 2:
+        return parts[0].strip().casefold(), parts[1].strip()
+    return "", left.strip()
+
+
+def _parse_span_part(text: str) -> tuple[str, bool, int, int, bool] | None:
+    match = _SPAN_RE.match(text.strip())
+    if not match:
+        return None
+    prefix = _norm_prefix(match.group(1))
+    if not prefix:
+        return None
+    has_hash = match.group(2) is not None
+    start = int(match.group(3))
+    end = int(match.group(4)) if match.group(4) is not None else start
+    valid = start <= end and (start >= 1 or (has_hash and start >= 0))
+    return prefix, has_hash, start, end, valid
+
+
+def _parse_location_structure(
+    loc_part: str,
+) -> tuple[
+    LocationType, int | None, int | None, str | None, str | None, str | None, str | None, bool, bool
+]:
+    loc = loc_part.strip()
+    if not loc:
+        return "unknown", None, None, None, None, None, None, False, False
+
+    if "," in loc:
+        left, right = loc.rsplit(",", 1)
+        span_parsed = _parse_span_part(right)
+        if span_parsed is not None:
+            s_prefix, has_hash, start, end, valid = span_parsed
+            c_prefix, c_name = _parse_container_part(left)
+            if not c_name:
+                return "unknown", None, None, None, None, None, None, False, False
+            return (
+                "container_span",
+                start,
+                end,
+                c_name,
+                None,
+                s_prefix,
+                c_prefix,
+                has_hash,
+                valid,
+            )
+
+    span_parsed = _parse_span_part(loc)
+    if span_parsed is not None:
+        s_prefix, has_hash, start, end, valid = span_parsed
+        return "span", start, end, None, None, s_prefix, None, has_hash, valid
+
+    return "section", None, None, None, loc, None, None, False, True
+
+
 def _file_identity(c: dict[str, Any]) -> str:
     fid = _safe_str(c.get("file_id"))
     if fid:
         return f"id:{fid}"
-    return f"title:{_safe_str(c.get('title')).lower()}"
+    return f"title:{_safe_str(c.get('title')).casefold()}"
 
 
 def _is_pdf_evidence(c: dict[str, Any]) -> bool:
@@ -229,6 +191,214 @@ def _is_line_evidence(c: dict[str, Any]) -> bool:
     if not _safe_str(c.get("title")) and not _safe_str(c.get("file_id")):
         return False
     return _coerce_positive_int(c.get("line_start")) is not None
+
+
+def _evidence_struct_kind(c: dict[str, Any]) -> str:
+    if (
+        _safe_str(c.get("source_type")) == "tabular"
+        or _safe_str(c.get("sheet_name"))
+        or _coerce_positive_int(c.get("row_index")) is not None
+    ):
+        return "tabular"
+    if _coerce_positive_int(c.get("page_start")) is not None:
+        return "page"
+    if _coerce_positive_int(c.get("line_start")) is not None:
+        return "line"
+    if _coerce_int(c.get("chunk_id")) is not None and not _safe_str(c.get("section_path")):
+        return "chunk"
+    return "section"
+
+
+def _build_evidence_authority(citations: Sequence[dict[str, Any]]) -> _EvidenceAuthority:
+    global_span_kinds: dict[str, set[str]] = {}
+    per_file_span_kinds: dict[str, dict[str, set[str]]] = {}
+    per_file_tabular_pairs: dict[str, set[tuple[str, str]]] = {}
+    per_file_containers: dict[str, set[str]] = {}
+    known_titles: set[str] = set()
+
+    for cit in citations:
+        if not isinstance(cit, dict):
+            continue
+        title = _safe_str(cit.get("title"))
+        fid = _safe_str(cit.get("file_id"))
+        if not title and not fid:
+            continue
+        if title:
+            known_titles.add(title.casefold())
+        f_key = _file_identity(cit)
+        ev_kind = _evidence_struct_kind(cit)
+
+        raw_ev_label = _safe_str(cit.get("label"))
+        if not raw_ev_label:
+            continue
+        ev_loc = raw_ev_label.split("|", 1)[1].strip() if "|" in raw_ev_label else raw_ev_label
+        if not ev_loc:
+            continue
+
+        loc_type, _, _, c_name, _, s_prefix, c_prefix, _, valid = _parse_location_structure(ev_loc)
+        if not valid:
+            continue
+
+        if ev_kind == "tabular":
+            if loc_type == "container_span" and s_prefix is not None:
+                cp = c_prefix or ""
+                per_file_tabular_pairs.setdefault(f_key, set()).add((cp, s_prefix))
+                if cp:
+                    per_file_containers.setdefault(f_key, set()).add(cp)
+            elif loc_type == "section" and c_name is None:
+                cp, cname = _parse_container_part(ev_loc)
+                if cp and cname:
+                    per_file_containers.setdefault(f_key, set()).add(cp)
+        elif ev_kind in {"page", "line", "chunk"} and loc_type == "span" and s_prefix is not None:
+            section_path = _safe_str(cit.get("section_path"))
+            if section_path and ev_loc.casefold() == section_path.casefold():
+                continue
+            global_span_kinds.setdefault(s_prefix, set()).add(ev_kind)
+            per_file_span_kinds.setdefault(f_key, {}).setdefault(s_prefix, set()).add(ev_kind)
+
+    return _EvidenceAuthority(
+        global_span_kinds=global_span_kinds,
+        per_file_span_kinds=per_file_span_kinds,
+        per_file_tabular_pairs=per_file_tabular_pairs,
+        per_file_containers=per_file_containers,
+        known_titles=known_titles,
+    )
+
+
+def _refine_with_authority(ref: CitationRef, authority: _EvidenceAuthority) -> CitationRef:
+    if not ref.is_valid_syntax:
+        return ref
+    if ref.loc_type == "container_span":
+        return CitationRef(
+            raw_label=ref.raw_label,
+            title=ref.title,
+            loc_type="tabular",
+            span_start=ref.span_start,
+            span_end=ref.span_end,
+            sheet_name=ref.sheet_name,
+            chunk_id=ref.chunk_id,
+            section_path=ref.section_path,
+            loc_prefix=ref.loc_prefix,
+            container_prefix=ref.container_prefix,
+            has_hash=ref.has_hash,
+            is_valid_syntax=ref.is_valid_syntax,
+        )
+    if ref.loc_type == "span" and ref.loc_prefix:
+        kinds = authority.global_span_kinds.get(ref.loc_prefix)
+        if kinds and len(kinds) == 1:
+            resolved_kind = next(iter(kinds))
+            if resolved_kind in {"page", "line", "chunk"}:
+                cid = ref.span_start if resolved_kind == "chunk" else None
+                return CitationRef(
+                    raw_label=ref.raw_label,
+                    title=ref.title,
+                    loc_type=resolved_kind,  # type: ignore[arg-type]
+                    span_start=ref.span_start,
+                    span_end=ref.span_end,
+                    sheet_name=ref.sheet_name,
+                    chunk_id=cid,
+                    section_path=ref.section_path,
+                    loc_prefix=ref.loc_prefix,
+                    container_prefix=ref.container_prefix,
+                    has_hash=ref.has_hash,
+                    is_valid_syntax=ref.is_valid_syntax,
+                )
+    return ref
+
+
+def parse_citation_ref(
+    label: str,
+    *,
+    citations: Sequence[dict[str, Any]] | None = None,
+) -> CitationRef:
+    """Parse raw citation text into a structural `CitationRef` refined by `citations`."""
+    raw = _strip_brackets(label)
+    if not raw:
+        return CitationRef(raw_label="", title=None, loc_type="unknown", is_valid_syntax=False)
+
+    if "|" in raw:
+        title_part, loc_part = raw.split("|", 1)
+        title = title_part.strip()
+        if not title:
+            return CitationRef(raw_label=raw, title=None, loc_type="unknown", is_valid_syntax=False)
+        loc_type, s, e, sheet, sec, s_prefix, c_prefix, has_hash, valid = _parse_location_structure(
+            loc_part
+        )
+        parsed = CitationRef(
+            raw_label=raw,
+            title=title,
+            loc_type=loc_type,
+            span_start=s,
+            span_end=e,
+            sheet_name=sheet,
+            section_path=sec,
+            loc_prefix=s_prefix,
+            container_prefix=c_prefix,
+            has_hash=has_hash,
+            is_valid_syntax=valid,
+        )
+    else:
+        loc_type, s, e, sheet, sec, s_prefix, c_prefix, has_hash, valid = _parse_location_structure(
+            raw
+        )
+        if loc_type in {"span", "container_span"}:
+            parsed = CitationRef(
+                raw_label=raw,
+                title=None,
+                loc_type=loc_type,
+                span_start=s,
+                span_end=e,
+                sheet_name=sheet,
+                section_path=None,
+                loc_prefix=s_prefix,
+                container_prefix=c_prefix,
+                has_hash=has_hash,
+                is_valid_syntax=valid,
+            )
+        elif any(ext in raw.lower() for ext in _KNOWN_EXTS):
+            parsed = CitationRef(
+                raw_label=raw,
+                title=raw,
+                loc_type="file",
+                is_valid_syntax=True,
+            )
+        else:
+            parsed = CitationRef(
+                raw_label=raw,
+                title=None,
+                loc_type="unknown",
+                section_path=sec,
+                is_valid_syntax=False,
+            )
+
+    if citations is not None:
+        authority = _build_evidence_authority(citations)
+        return _refine_with_authority(parsed, authority)
+    return parsed
+
+
+def extract_citation_candidates(
+    answer: str,
+    citations: Sequence[dict[str, Any]] | None = None,
+) -> list[tuple[str, int, int]]:
+    """Extract `(inner_label, start_char, end_char)` for citation-like brackets in `answer`."""
+    authority = _build_evidence_authority(citations) if citations is not None else None
+    candidates: list[tuple[str, int, int]] = []
+    for match in _BRACKET_CIT_RE.finditer(answer):
+        inner = match.group(1).strip()
+        if not inner:
+            continue
+        if "|" in inner or any(ext in inner.lower() for ext in _KNOWN_EXTS):
+            candidates.append((inner, match.start(), match.end()))
+            continue
+        if authority is not None:
+            if inner.casefold() in authority.known_titles:
+                candidates.append((inner, match.start(), match.end()))
+                continue
+            span_parsed = _parse_span_part(inner)
+            if span_parsed is not None and span_parsed[0] in authority.global_span_kinds:
+                candidates.append((inner, match.start(), match.end()))
+    return candidates
 
 
 def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -302,7 +472,7 @@ def _resolve_titleless_interval(
     *,
     ref: CitationRef,
     citations: Sequence[dict[str, Any]],
-    predicate: Any,
+    predicate: Callable[[dict[str, Any]], bool],
     start_key: str,
     end_key: str,
     kind_label: str,
@@ -345,6 +515,91 @@ def _resolve_titleless_interval(
     )
 
 
+def _cit_sheet_name(cit: dict[str, Any]) -> str:
+    direct = _safe_str(cit.get("sheet_name")).casefold()
+    if direct:
+        return direct
+    raw_lbl = _safe_str(cit.get("label"))
+    if "|" in raw_lbl:
+        ev_loc = raw_lbl.split("|", 1)[1].strip()
+        _, _, _, c_name, _, _, _, _, _ = _parse_location_structure(ev_loc)
+        if c_name:
+            return c_name.casefold()
+    return ""
+
+
+def _resolve_file_group(
+    *,
+    f_key: str,
+    grp: list[tuple[int, dict[str, Any]]],
+    ref: CitationRef,
+    authority: _EvidenceAuthority,
+) -> list[int]:
+    if ref.loc_type == "file":
+        return [idx for idx, _ in grp]
+
+    if ref.loc_type in {"container_span", "tabular"}:
+        if ref.span_start is None or ref.span_end is None or ref.span_start < 1:
+            return []
+        pair = (ref.container_prefix or "", ref.loc_prefix or "")
+        allowed_pairs = authority.per_file_tabular_pairs.get(f_key, set())
+        if pair not in allowed_pairs:
+            return []
+        sheet_low = (ref.sheet_name or "").strip().casefold()
+        tab_grp = [
+            (idx, cit) for idx, cit in grp if not sheet_low or _cit_sheet_name(cit) == sheet_low
+        ]
+        return _resolve_interval_group(
+            tab_grp, (ref.span_start, ref.span_end), "row_index", "row_index"
+        )
+
+    if ref.loc_type in {"span", "page", "line", "chunk"}:
+        if ref.span_start is None or ref.span_end is None or not ref.loc_prefix:
+            return []
+        kinds = authority.per_file_span_kinds.get(f_key, {}).get(ref.loc_prefix, set())
+        if "page" in kinds and ref.span_start >= 1:
+            return _resolve_interval_group(
+                grp, (ref.span_start, ref.span_end), "page_start", "page_end"
+            )
+        if "line" in kinds and ref.span_start >= 1:
+            return _resolve_interval_group(
+                grp, (ref.span_start, ref.span_end), "line_start", "line_end"
+            )
+        if "chunk" in kinds and ref.span_start == ref.span_end:
+            return [idx for idx, cit in grp if _coerce_int(cit.get("chunk_id")) == ref.span_start]
+
+        # Non-matching span prefix may only match an explicit verbatim section/label
+        loc_part = ref.raw_label.split("|", 1)[1].strip().casefold() if "|" in ref.raw_label else ""
+        raw_low = ref.raw_label.casefold()
+        return [
+            idx
+            for idx, cit in grp
+            if _safe_str(cit.get("label")).casefold() == raw_low
+            or (loc_part and _safe_str(cit.get("section_path")).casefold() == loc_part)
+        ]
+
+    if ref.loc_type == "section":
+        sec_low = (ref.section_path or "").strip().casefold()
+        raw_low = ref.raw_label.casefold()
+        hits = [
+            idx
+            for idx, cit in grp
+            if _safe_str(cit.get("label")).casefold() == raw_low
+            or (sec_low and _safe_str(cit.get("section_path")).casefold() == sec_low)
+        ]
+        if hits:
+            return hits
+        # Container-only tabular reference (e.g. [file.xlsx | Sheet BT2026])
+        if ref.section_path:
+            c_prefix, c_name = _parse_container_part(ref.section_path)
+            if c_prefix and c_name and c_prefix in authority.per_file_containers.get(f_key, set()):
+                c_low = c_name.casefold()
+                return [idx for idx, cit in grp if _cit_sheet_name(cit) == c_low]
+        return []
+
+    return []
+
+
 def resolve_citation(label: str, citations: Sequence[dict[str, Any]]) -> CitationResolution:
     """Resolve a citation label strictly against the current turn's `citations` evidence."""
     if not isinstance(label, str):
@@ -352,47 +607,54 @@ def resolve_citation(label: str, citations: Sequence[dict[str, Any]]) -> Citatio
             CitationRef(raw_label="", title=None, loc_type="unknown", is_valid_syntax=False),
             "Nhãn trích dẫn không hợp lệ.",
         )
-    ref = parse_citation_ref(label)
+
+    authority = _build_evidence_authority(citations)
+    raw_ref = parse_citation_ref(label)
+    ref = _refine_with_authority(raw_ref, authority)
+
     if not citations:
         return _invalid_resolution(ref, "Không có bằng chứng nào trong lượt hiện tại.")
 
     if not ref.is_valid_syntax or ref.loc_type == "unknown":
-        return _invalid_resolution(ref, "Cú pháp hoặc dải trang/dòng của trích dẫn không hợp lệ.")
+        return _invalid_resolution(ref, "Cú pháp hoặc dải vị trí trích dẫn không hợp lệ.")
 
     if ref.title is None:
-        if ref.loc_type == "page" and ref.span_start is not None and ref.span_end is not None:
-            return _resolve_titleless_interval(
-                ref=ref,
-                citations=citations,
-                predicate=_is_pdf_evidence,
-                start_key="page_start",
-                end_key="page_end",
-                kind_label="PDF",
-                no_source_reason="Bằng chứng lượt hiện tại không có tài liệu PDF.",
-                missing_span_reason=(
-                    "Trang hoặc dải trang không nằm trong bằng chứng lượt hiện tại."
-                ),
-            )
-
-        if ref.loc_type == "line" and ref.span_start is not None and ref.span_end is not None:
-            return _resolve_titleless_interval(
-                ref=ref,
-                citations=citations,
-                predicate=_is_line_evidence,
-                start_key="line_start",
-                end_key="line_end",
-                kind_label="văn bản",
-                no_source_reason="Bằng chứng lượt hiện tại không có vị trí dòng văn bản.",
-                missing_span_reason="Dải dòng không nằm trong bằng chứng lượt hiện tại.",
-            )
-
+        if ref.loc_prefix and ref.span_start is not None and ref.span_end is not None:
+            kinds = authority.global_span_kinds.get(ref.loc_prefix, set())
+            if not kinds:
+                return _invalid_resolution(
+                    ref, "Nhãn trích dẫn không khớp định dạng bằng chứng lượt hiện tại."
+                )
+            if kinds == {"page"} and ref.span_start >= 1:
+                return _resolve_titleless_interval(
+                    ref=ref,
+                    citations=citations,
+                    predicate=_is_pdf_evidence,
+                    start_key="page_start",
+                    end_key="page_end",
+                    kind_label="PDF",
+                    no_source_reason="Bằng chứng lượt hiện tại không có tài liệu PDF.",
+                    missing_span_reason=(
+                        "Vị trí hoặc dải vị trí không nằm trong bằng chứng lượt hiện tại."
+                    ),
+                )
+            if kinds == {"line"} and ref.span_start >= 1:
+                return _resolve_titleless_interval(
+                    ref=ref,
+                    citations=citations,
+                    predicate=_is_line_evidence,
+                    start_key="line_start",
+                    end_key="line_end",
+                    kind_label="văn bản",
+                    no_source_reason="Bằng chứng lượt hiện tại không có vị trí dòng văn bản.",
+                    missing_span_reason="Dải dòng không nằm trong bằng chứng lượt hiện tại.",
+                )
         return _invalid_resolution(ref, "Trích dẫn thiếu tên tài liệu.")
 
-    # Title-qualified citation
-    target_title = ref.title.strip().lower()
+    target_title = ref.title.strip().casefold()
     file_groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     for idx, cit in enumerate(citations):
-        if isinstance(cit, dict) and _safe_str(cit.get("title")).lower() == target_title:
+        if isinstance(cit, dict) and _safe_str(cit.get("title")).casefold() == target_title:
             file_groups.setdefault(_file_identity(cit), []).append((idx, cit))
 
     if not file_groups:
@@ -401,49 +663,8 @@ def resolve_citation(label: str, citations: Sequence[dict[str, Any]]) -> Citatio
         )
 
     matched_file_groups: list[list[int]] = []
-    for grp in file_groups.values():
-        hits: list[int] = []
-        if ref.loc_type == "page" and ref.span_start is not None and ref.span_end is not None:
-            hits = _resolve_interval_group(
-                grp, (ref.span_start, ref.span_end), "page_start", "page_end"
-            )
-        elif ref.loc_type == "line" and ref.span_start is not None and ref.span_end is not None:
-            hits = _resolve_interval_group(
-                grp, (ref.span_start, ref.span_end), "line_start", "line_end"
-            )
-        elif ref.loc_type == "tabular":
-            sheet_low = (ref.sheet_name or "").strip().lower()
-
-            def _cit_sheet(cit: dict[str, Any]) -> str:
-                direct = _safe_str(cit.get("sheet_name")).lower()
-                if direct:
-                    return direct
-                parsed_lbl = parse_citation_ref(_safe_str(cit.get("label")))
-                return (parsed_lbl.sheet_name or "").strip().lower()
-
-            tab_grp = [
-                (idx, cit) for idx, cit in grp if not sheet_low or _cit_sheet(cit) == sheet_low
-            ]
-            if ref.span_start is not None and ref.span_end is not None:
-                hits = _resolve_interval_group(
-                    tab_grp, (ref.span_start, ref.span_end), "row_index", "row_index"
-                )
-            else:
-                hits = [idx for idx, _ in tab_grp]
-        elif ref.loc_type == "chunk" and ref.chunk_id is not None:
-            hits = [idx for idx, cit in grp if _coerce_int(cit.get("chunk_id")) == ref.chunk_id]
-        elif ref.loc_type == "section":
-            sec_low = (ref.section_path or "").strip().lower()
-            raw_low = ref.raw_label.lower()
-            hits = [
-                idx
-                for idx, cit in grp
-                if _safe_str(cit.get("label")).lower() == raw_low
-                or (sec_low and _safe_str(cit.get("section_path")).lower() == sec_low)
-            ]
-        elif ref.loc_type == "file":
-            hits = [idx for idx, _ in grp]
-
+    for f_key, grp in file_groups.items():
+        hits = _resolve_file_group(f_key=f_key, grp=grp, ref=ref, authority=authority)
         if hits:
             matched_file_groups.append(hits)
 
