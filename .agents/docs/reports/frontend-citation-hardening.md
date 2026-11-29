@@ -125,3 +125,36 @@
    - Trong worktree có `frontend/node_modules` là NTFS junction trỏ ra ngoài `frontend/`, `next build` mặc định (Turbopack) báo không tìm thấy `next/package.json` ngoài `turbopack.root`, trong khi `./node_modules/.bin/next build --webpack` build thành công hoàn toàn. Ở repo chính có `node_modules` thật (hoặc khi chạy `--webpack`), cần chạy lại `npm run build` sau khi merge.
 4. **QA focus:**
    - Kiểm thử E2E trên trình duyệt luồng click `[Trang 5]` (1 PDF vs 2 PDF), `[doc.pdf | Trang 5-99]` (báo toast cảnh báo, không mở Inspector sai), câu trả lời >4000 ký tự hoặc >16 citations hiển thị badge vàng `"Mới đối chiếu một phần"`, và message cũ thiếu `coverage` không hiển thị badge xanh.
+
+---
+
+## 10. Wave 2 — Hardening Citation Payload + Hỗ trợ M3 Pha A & M6 Pha B (`fix/citation-coverage-hardening`)
+
+- **Base tích hợp Wave 2:** `bc25019` (`bc250191071775315777bcb6a64aa3bd1de2d4f4`)
+- **Các commit Wave 2:**
+  1. `c4ae602` (`c4ae60235ff8f282c148665f3dcf8f13094119b7`): `fix(citation): harden citation_ref against malformed payload types`
+  2. `162f731` (`162f7315c63f9ee7e2cfe5c003f76d2e9e747b27`): `feat(hierarchy): add M3 phase A backward resolver and TabularStore parent_row_index support`
+  3. `820d49c` (`820d49ca41e5eb8484c470ecc1fdae960045f0ae`): `feat(ingest): implement M6 2-pass hierarchy ingest and Phase A/B differential parity`
+
+### 10.1. Thay đổi Wave 2
+- **Hardening `citation_ref.py` (`c4ae602`):**
+  - Thêm `_safe_str`, `_coerce_int`, `_coerce_positive_int` trong [citation_ref.py](../../../myrag/rag/citation_ref.py) để từ chối an toàn các giá trị sai kiểu (`bool`, `float`, chuỗi không phải số, số `<= 0`, phần tử không phải `dict` hoặc thiếu `title`/`file_id`) thay vì `ValueError`/`TypeError` hay HTTP 500 trên `POST /api/chat/resolve-citation`.
+  - Hợp nhất logic resolve khoảng không kèm tên file vào helper `_resolve_titleless_interval`, giảm trùng lặp giữa nhánh `page` và `line`, giữ nguyên ADR-05 (không thêm regex miền/ngôn ngữ mới, không bung range).
+- **M3 Pha A (`162f731`):**
+  - Tạo [hierarchy.py](../../../myrag/rag/hierarchy.py) cung cấp `async resolve_parent_context(*, tabular_store, table_name, row, scan_cap=10000) -> list[str]`: quét lùi theo batch qua `TabularStore.fetch_preceding_rows` theo độ sâu dấu gạch `-` giảm dần, dừng ở gốc depth 0 hoặc `scan_cap`, trả chuỗi `[root, ..., direct_parent]` (không gồm dòng hiện tại) hoặc `[]` khi không có cha thật (note/orphan/số âm).
+  - Thêm `TabularStore.fetch_preceding_rows` (DuckDB read-only, `WHERE row_index < ? ORDER BY row_index DESC LIMIT ?`) và lưu cột `parent_row_index` kiểu `INTEGER` nullable + `COALESCE(parent_context, '')` trong [tabular_store.py](../../../myrag/db/tabular_store.py), giữ 100% user columns.
+- **M6 Pha B (`820d49c`):**
+  - Đặt bộ phân loại cấu trúc thuần (`classify_hierarchy_row`, `assign_hierarchy_pass`) tại [track_a_tabular.py](../../../myrag/ingest/track_a_tabular.py) và tái sử dụng lại trong `hierarchy.py` (tránh circular import `ingest -> rag.__init__ -> chat_engine -> vault_sync` và giữ worker `ProcessPoolExecutor` sạch).
+  - Bỏ rule `non_empty_cnt <= 3`, dùng 2-pass gán `parent_row_index` + `parent_context` chỉ cho dòng `-`, bỏ qua dòng ghi chú 1 cột hoặc ngoặc đơn `(...)`, bảo vệ tên cột `parent_row_index` khỏi đụng độ với cột người dùng (`parent_row_index_2`).
+  - Không sửa `tabular_query.py`, `chat_engine.py`, `query_planner.py`, `store.py`, `telemetry`, `tests/acceptance/`, hay `test_sync_jobs.py`.
+
+### 10.2. Bằng chứng Red / Green & Validation Wave 2
+- **Citation malformed RED → GREEN:** Thêm test malformed payload trong [test_citation_ref.py](../../../tests/citations/test_citation_ref.py) → RED (`ValueError`/`AttributeError` trước khi sửa) → GREEN (`26 passed in 5.75s` gồm `tests/citations/` + `tests/acceptance/test_citation_coverage.py`).
+- **M3/M6 RED → GREEN:** Thêm [test_hierarchy.py](../../../tests/rag/test_hierarchy.py) và [test_track_a_hierarchy.py](../../../tests/ingest/test_track_a_hierarchy.py) (fixtures `note`, `orphan`, `4-column-root`, `3depth`, `30siblings`, `non-tax`, `negative numbers`, `collision`, `differential A/B`) → RED (`ModuleNotFoundError: myrag.rag.hierarchy`) → GREEN (`48 passed, 1 warning in 89.09s` trên toàn bộ nhóm hierarchy/ingest/tabular/citations/verifier/system_one/api/acceptance citation & safety).
+- **Acceptance hierarchy (`tests/acceptance/test_hierarchy.py`):** `3 passed, 2 failed in 2.30s` — cả 3 test ingest (`note/orphan`, `3 depths`, `parent_row_index`) đều PASS; 2 ca `test_query_hierarchy_survives_thirty_siblings_and_result_size[single-row|six-rows]` **expected RED** tới khi TechLead nối `resolve_parent_context` vào `tabular_query.py` sau merge.
+- **Chất lượng mã nguồn:** `ruff check myrag tests` → `All checks passed!`; `mypy myrag` → `Success: no issues found in 53 source files`; `node --test tests/verification.test.mjs` → `4 passed`.
+
+### 10.3. Hạng mục mở (Open Gates / Chưa tự chạy)
+1. **Nối `resolve_parent_context` vào `tabular_query.py`:** Nhánh Y giữ nguyên `tabular_query.py` theo ownership; TechLead nối `resolve_parent_context` sau merge để đóng 2 ca query trong `tests/acceptance/test_hierarchy.py`.
+2. **Differential mẫu thực tế (`BT2026`) & Controlled Re-index:** Chỉ thực hiện differential trên temp fixtures tổng hợp; chưa chạy trên dữ liệu thật hay re-index DB thật. Không bỏ đường Pha A khi chưa có differential trên mẫu thật và controlled re-index/rollback đã kiểm chứng.
+3. **Full `chat_engine.py` `full_doc` coverage & Live Browser E2E:** Cần BE cập nhật phía `chat_engine.py` cho `full_doc > 16` và QA kiểm thử E2E trên trình duyệt sau tích hợp.
