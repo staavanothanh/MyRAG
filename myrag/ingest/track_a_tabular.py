@@ -27,8 +27,143 @@ from myrag.utils.text_utils import norm_unicode_for_fts
 TRACK_A_EXTENSIONS = {".xlsx", ".xls", ".csv"}
 _MERGE_REF_RE = re.compile(rb'<mergeCell[^>]*\bref="([A-Za-z]+\d+:[A-Za-z]+\d+)"')
 _CELL_REF_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
-_DASH_PREFIX_RE = re.compile(r"^(?:-\s*)+")
 _PROCESS_POOL_THRESHOLD_BYTES = 256 * 1024
+_METADATA_COLS = frozenset({"row_index", "parent_context", "parent_row_index"})
+
+
+@dataclass(frozen=True, slots=True)
+class RowHierarchyNode:
+    """Structural hierarchy classification for a single tabular row."""
+
+    depth: int
+    label: str
+    is_dash: bool
+
+
+def coerce_positive_int(val: Any) -> int | None:
+    if val is None or isinstance(val, (bool, float)):
+        return None
+    if isinstance(val, int):
+        return val if val >= 1 else None
+    if isinstance(val, str):
+        clean = val.strip()
+        if clean.isdigit():
+            parsed = int(clean)
+            return parsed if parsed >= 1 else None
+    return None
+
+
+def _is_numeric_only_text(text: str) -> bool:
+    """Return True if stripped cell text is a standalone integer, decimal, or percent value."""
+    clean = text.strip()
+    if clean.endswith("%"):
+        clean = clean[:-1]
+    if clean.startswith("-"):
+        clean = clean[1:]
+    if not clean:
+        return False
+    for sep in (".", ","):
+        if sep in clean:
+            head, tail = clean.split(sep, 1)
+            return head.isdigit() and tail.isdigit()
+    return clean.isdigit()
+
+
+def parse_dash_depth_and_text(text: str) -> tuple[int, str] | None:
+    """Extract leading dash-hierarchy depth (>=1) and clean label, ignoring negative numbers."""
+    stripped = text.strip()
+    if not stripped.startswith("-"):
+        return None
+    if _is_numeric_only_text(stripped):
+        return None
+    depth = 0
+    idx = 0
+    length = len(stripped)
+    while idx < length:
+        ch = stripped[idx]
+        if ch == "-":
+            depth += 1
+            idx += 1
+        elif ch.isspace():
+            idx += 1
+        else:
+            break
+    rest = stripped[idx:].strip()
+    if depth < 1 or not rest:
+        return None
+    if depth == 1 and idx == 1 and rest[0].isdigit():
+        return None
+    return (depth, rest)
+
+
+def classify_hierarchy_row(
+    row: dict[str, Any],
+    *,
+    data_col_count: int | None = None,
+) -> RowHierarchyNode | None:
+    """Classify a tabular row as dash child (depth>=1), structural root (depth=0), or note."""
+    data_items = [(k, v) for k, v in row.items() if k not in _METADATA_COLS]
+    total_cols = data_col_count if data_col_count is not None else len(data_items)
+    non_empty = [str(v).strip() for _, v in data_items if v is not None and str(v).strip() != ""]
+    if not non_empty:
+        return None
+
+    for cell in non_empty:
+        parsed = parse_dash_depth_and_text(cell)
+        if parsed is not None:
+            depth, clean_label = parsed
+            return RowHierarchyNode(depth=depth, label=clean_label[:160], is_dash=True)
+
+    # Multi-column sheets: a single non-empty cell row is a note/banner, not a structural root.
+    min_non_empty = 2 if total_cols >= 2 else 1
+    if len(non_empty) < min_non_empty:
+        return None
+
+    desc_candidates = [s for s in non_empty if not _is_numeric_only_text(s)]
+    if not desc_candidates:
+        return None
+    longest_text = max(desc_candidates, key=len)
+    if longest_text.startswith("("):
+        return None
+    return RowHierarchyNode(depth=0, label=longest_text[:160], is_dash=False)
+
+
+def assign_hierarchy_pass(
+    records: list[dict[str, Any]],
+    *,
+    data_columns: list[str],
+) -> list[dict[str, Any]]:
+    """Two-pass structural hierarchy assignment setting `parent_row_index` & `parent_context`."""
+    data_col_count = len(data_columns)
+    classified = [classify_hierarchy_row(rec, data_col_count=data_col_count) for rec in records]
+
+    stack: list[tuple[int, int, str]] = []
+    for rec, node in zip(records, classified, strict=True):
+        ridx = coerce_positive_int(rec.get("row_index"))
+        if node is None or ridx is None:
+            rec["parent_row_index"] = None
+            rec["parent_context"] = ""
+            continue
+
+        if not node.is_dash:
+            rec["parent_row_index"] = None
+            rec["parent_context"] = ""
+            stack = [(0, ridx, node.label)]
+            continue
+
+        while stack and stack[-1][0] >= node.depth:
+            stack.pop()
+
+        if stack:
+            rec["parent_row_index"] = stack[-1][1]
+            rec["parent_context"] = " > ".join(item[2] for item in stack)
+        else:
+            rec["parent_row_index"] = None
+            rec["parent_context"] = ""
+
+        stack.append((node.depth, ridx, node.label))
+
+    return records
 
 
 @dataclass(slots=True)
@@ -197,7 +332,7 @@ def _infer_sheet_records(
                 data_start += 1
 
     sql_cols: list[str] = []
-    used: set[str] = {"row_index", "parent_context"}
+    used: set[str] = {"row_index", "parent_context", "parent_row_index"}
     for i, dh in enumerate(display_headers):
         base = _slugify_ascii(dh, f"col_{i + 1}")
         name = base
@@ -209,34 +344,17 @@ def _infer_sheet_records(
         sql_cols.append(name)
 
     records: list[dict[str, Any]] = []
-    stack: list[tuple[int, str]] = []
     for r_idx in range(data_start, len(rows)):
         raw_row = rows[r_idx]
         if not any(v is not None and str(v).strip() != "" for v in raw_row):
             continue
         rec: dict[str, Any] = {"row_index": r_idx + 1}
-        longest_text = ""
         for c in range(max_cols):
             val = raw_row[c] if c < len(raw_row) else None
-            sval = str(val).strip() if val is not None else ""
-            rec[sql_cols[c]] = sval
-            if len(sval) > len(longest_text) and not sval.replace(".", "").isdigit():
-                longest_text = sval
-
-        if longest_text.startswith("- "):
-            dash_match = _DASH_PREFIX_RE.match(longest_text)
-            depth = len(dash_match.group(0).replace(" ", "")) if dash_match else 1
-            while stack and stack[-1][0] >= depth:
-                stack.pop()
-            stack.append((depth, longest_text.lstrip("- ").strip()[:120]))
-        elif longest_text and not longest_text.startswith("("):
-            non_empty_cnt = sum(1 for c in range(max_cols) if rec[sql_cols[c]])
-            if non_empty_cnt <= 3:
-                stack = [(0, longest_text[:120])]
-
-        rec["parent_context"] = " > ".join(item[1] for item in stack[:-1]) if len(stack) > 1 else ""
+            rec[sql_cols[c]] = str(val).strip() if val is not None else ""
         records.append(rec)
 
+    assign_hierarchy_pass(records, data_columns=sql_cols)
     return sql_cols, display_headers, banner_text, data_start + 1, records
 
 
@@ -316,6 +434,7 @@ def _parse_tabular_worker(
         trimmed_rows = [
             {
                 "row_index": rec["row_index"],
+                "parent_row_index": rec.get("parent_row_index"),
                 "parent_context": rec["parent_context"],
                 **{col: rec[col] for col in active_sql},
             }
@@ -324,8 +443,8 @@ def _parse_tabular_worker(
         sample_rows = [
             {
                 k: rec[k]
-                for k in ["row_index", "parent_context", *active_sql[:12]]
-                if rec.get(k, "") != ""
+                for k in ["row_index", "parent_row_index", "parent_context", *active_sql[:12]]
+                if rec.get(k) not in ("", None)
             }
             for rec in trimmed_rows[:5]
         ]

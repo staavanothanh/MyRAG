@@ -20,6 +20,9 @@ from loguru import logger
 from myrag.db.store import RetrievedChunk
 from myrag.exceptions import ConfigurationError, ExternalServiceError, RateLimitError
 
+CHOT3_MAX_EVIDENCE_ITEMS = 16
+CHOT3_MAX_ANSWER_CHARS = 4000
+
 CHOT1_QUESTIONS: dict[str, dict[str, Any]] = {
     "needs_retrieval": {
         "type": "noul",
@@ -307,6 +310,8 @@ class Chot3JudgeScores:
     risk: float
     latency_ms: float
     model: str
+    answer_checked_chars: int = 0
+    answer_total_chars: int = 0
 
 
 @dataclass(slots=True)
@@ -822,10 +827,13 @@ class SystemOneJudge:
     ) -> Chot3JudgeScores:
         """Chốt 3: measure groundedness and citation accuracy against accepted evidence."""
         t0 = time.perf_counter()
+        answer_total_chars = len(answer)
+        checked_answer = answer[:CHOT3_MAX_ANSWER_CHARS]
+        answer_checked_chars = len(checked_answer)
         state = {
             "question": question,
-            "evidence": evidence_items[:16],
-            "answer": answer[:4000],
+            "evidence": evidence_items[:CHOT3_MAX_EVIDENCE_ITEMS],
+            "answer": checked_answer,
         }
         scores = await self.adapter.ask(state, CHOT3_QUESTIONS)
         answerable = scores["answerable"]
@@ -849,6 +857,8 @@ class SystemOneJudge:
             risk=round(risk, 4),
             latency_ms=(time.perf_counter() - t0) * 1000.0,
             model=self.adapter.model,
+            answer_checked_chars=answer_checked_chars,
+            answer_total_chars=answer_total_chars,
         )
 
     async def check_durable_memory(self, *, query: str, answer: str) -> DurableFactDecision:

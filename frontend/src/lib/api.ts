@@ -103,6 +103,13 @@ export interface CitationItem {
   is_conflict: boolean;
 }
 
+export interface VerificationCoverage {
+  checked: number;
+  total: number;
+  answer_checked_chars: number;
+  answer_total_chars: number;
+}
+
 export interface VerificationResult {
   status: "verifying" | "verified" | "caution" | "error";
   risk?: number;
@@ -112,6 +119,16 @@ export interface VerificationResult {
     matched_count: number;
     unmatched_labels: string[];
   };
+  coverage?: VerificationCoverage;
+}
+
+export interface ResolveCitationResponse {
+  state: "resolved" | "ambiguous" | "invalid";
+  indices: number[];
+  primary_index: number | null;
+  evidence_refs: CitationItem[];
+  parsed?: Record<string, unknown> | null;
+  reason: string;
 }
 
 export interface MemoryItem {
@@ -452,6 +469,11 @@ export const myragApi = {
     }),
   listMessages: (sessionId: string) =>
     apiFetch<ChatMessage[]>(`/api/chat/sessions/${sessionId}/messages`),
+  resolveCitation: (label: string, citations: CitationItem[]) =>
+    apiFetch<ResolveCitationResponse>("/api/chat/resolve-citation", {
+      method: "POST",
+      body: JSON.stringify({ label, citations }),
+    }),
   getSettings: () => apiFetch<SettingsResponse>("/api/settings"),
   updateSettings: (payload: SettingsUpdatePayload) =>
     apiFetch<SettingsResponse>("/api/settings", {

@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+import duckdb
 from loguru import logger
 
 from myrag.ai.llm import LLMAdapter
 from myrag.db.store import LocalStore
 from myrag.db.tabular_store import TabularQueryResult, TabularStore
 from myrag.exceptions import DatabaseOperationError, InvalidInputError
+from myrag.rag.hierarchy import resolve_parent_context
+from myrag.rag.sheet_ref import SheetRef
 from myrag.utils.text_utils import clean_thinking_content
 
 _SQL_FENCE_RE = re.compile(r"^```(?:sql)?\s*|```$", re.IGNORECASE | re.MULTILINE)
@@ -54,51 +59,45 @@ def _strip_sql_fences(raw_sql: str) -> str:
     return cleaned.rstrip(";").strip()
 
 
-def _pick_target_sheet(sql: str, catalog: list[dict[str, Any]]) -> dict[str, Any]:
-    lowered = sql.lower()
-    ordered = sorted(catalog, key=lambda sh: len(str(sh["table_name"])), reverse=True)
-    for sheet in ordered:
-        tname = str(sheet["table_name"]).lower()
-        if re.search(rf"(?<![a-z0-9_]){re.escape(tname)}(?![a-z0-9_])", lowered):
+def _validate_target_sql_sync(sql: str, allowed: set[str]) -> str:
+    """Parse SQL before execution; never bind external table functions or other tables."""
+    try:
+        with duckdb.connect(config={"enable_external_access": "false"}) as con:
+            result = con.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()
+            if result is None:
+                raise InvalidInputError("Invalid SQL")
+            tree = json.loads(result[0])
+            if tree.get("error") or len(tree.get("statements", [])) != 1:
+                raise InvalidInputError("Invalid SQL")
+
+            def inspect(node: Any) -> None:
+                if isinstance(node, dict):
+                    if node.get("type") == "TABLE_FUNCTION":
+                        raise InvalidInputError("Table functions are not allowed")
+                    if node.get("type") == "BASE_TABLE" and (
+                        node.get("schema_name") or node.get("catalog_name")
+                    ):
+                        raise InvalidInputError("Qualified tables are not allowed")
+                    for value in node.values():
+                        inspect(value)
+                elif isinstance(node, list):
+                    for value in node:
+                        inspect(value)
+
+            inspect(tree)
+            names = {name.casefold() for name in con.get_table_names(sql)}
+            if len(names) != 1 or not names.issubset({name.casefold() for name in allowed}):
+                raise InvalidInputError("SQL must use exactly one selected sheet")
+            return next(iter(names))
+    except duckdb.Error as exc:
+        raise InvalidInputError("Invalid or unsupported SQL") from exc
+
+
+def _pick_target_sheet(table_name: str, catalog: list[dict[str, Any]]) -> dict[str, Any]:
+    for sheet in catalog:
+        if str(sheet["table_name"]).casefold() == table_name:
             return sheet
-    return catalog[0]
-
-
-def _leading_dash_depth(text: str) -> int | None:
-    stripped = text.strip()
-    if not stripped.startswith("-"):
-        return 0
-    depth = 0
-    for part in stripped.split():
-        if part == "-":
-            depth += 1
-        elif part.startswith("-"):
-            depth += len(part) - len(part.lstrip("-"))
-            break
-        else:
-            break
-    return depth
-
-
-def _row_hierarchy_text(row: dict[str, Any]) -> tuple[int, str] | None:
-    """Extract hierarchy dash depth and concise label from a spreadsheet row."""
-    candidates: list[str] = []
-    for k, v in row.items():
-        if k in {"row_index", "parent_context"} or v in ("", None):
-            continue
-        s = str(v).strip()
-        if len(s) >= 2 and not s.replace(".", "", 1).isdigit():
-            candidates.append(s)
-    for txt in candidates:
-        if txt.startswith("-"):
-            depth = _leading_dash_depth(txt) or 1
-            return depth, txt
-    if candidates:
-        code = next((c for c in candidates if _CODE_TOKEN_RE.search(c) and len(c) <= 20), "")
-        desc = max(candidates, key=len)
-        label = f"{code}: {desc}" if code and code not in desc else desc
-        return 0, label[:160]
-    return None
+    raise InvalidInputError("Validated table not found in catalog")
 
 
 def _build_header_labels(sheet: dict[str, Any]) -> dict[str, str]:
@@ -141,15 +140,33 @@ class TabularQueryEngine:
     def _select_candidate_catalog(
         catalog: list[dict[str, Any]],
         user_query: str,
-        target_sheets: list[str] | None,
+        target_sheets: Sequence[SheetRef | str] | None,
     ) -> list[dict[str, Any]]:
         if target_sheets:
-            by_lower = {str(sh["sheet_name"]).strip().lower(): sh for sh in catalog}
             picked: list[dict[str, Any]] = []
             for name in target_sheets:
-                matched = by_lower.get(name.strip().lower())
-                if matched is not None and matched not in picked:
-                    picked.append(matched)
+                matches = (
+                    [
+                        sh
+                        for sh in catalog
+                        if (
+                            str(sh["file_id"]) == name.file_id
+                            and str(sh["sheet_name"]) == name.sheet_name
+                        )
+                        if isinstance(name, SheetRef)
+                    ]
+                    if isinstance(name, SheetRef)
+                    else [
+                        sh
+                        for sh in catalog
+                        if str(sh["sheet_name"]).strip().casefold() == name.strip().casefold()
+                    ]
+                )
+                # Never silently pick a workbook for a missing or ambiguous name.
+                if len(matches) != 1:
+                    return []
+                if matches[0] not in picked:
+                    picked.append(matches[0])
             if picked:
                 return [
                     {
@@ -161,8 +178,9 @@ class TabularQueryEngine:
                         "columns": sh["columns"],
                         "sample_rows": sh["sample_rows"][:3],
                     }
-                    for sh in picked[:3]
+                    for sh in picked
                 ]
+            return []
 
         q_terms = {t for t in re.findall(r"[0-9a-zA-Z]+", user_query.lower()) if len(t) >= 2}
 
@@ -197,52 +215,23 @@ class TabularQueryEngine:
         )
         return _strip_sql_fences(raw_sql)
 
-    async def _enrich_parent_context(
-        self,
-        table_name: str,
-        row_index: int,
-        row: dict[str, Any],
-    ) -> str:
-        """Fetch preceding hierarchy rows inside `row_index - 6 .. row_index - 1` when indented."""
-        info = _row_hierarchy_text(row)
-        if info is None or info[0] <= 0:
-            return ""
-        cur_depth = info[0]
-        try:
-            win = await self.tabular_store.fetch_row_window(table_name, row_index, radius=6)
-        except Exception:
-            return ""
-
-        ancestors: list[str] = []
-        min_depth = cur_depth
-        earlier = [r for r in win.rows if int(r.get("row_index") or 0) < row_index]
-        for prev_row in reversed(earlier):
-            prev_info = _row_hierarchy_text(prev_row)
-            if prev_info is None:
-                continue
-            p_depth, p_label = prev_info
-            if p_depth < min_depth:
-                ancestors.append(p_label)
-                min_depth = p_depth
-                if min_depth == 0:
-                    break
-        if not ancestors:
-            return ""
-        return " > ".join(reversed(ancestors))
-
     async def query(
         self,
         user_query: str,
         *,
         collections: list[str] | None = None,
         file_ids: list[str] | None = None,
-        target_sheets: list[str] | None = None,
+        target_sheets: Sequence[SheetRef | str] | None = None,
     ) -> TabularLookupBundle:
+        if file_ids is not None and not any(file_ids):
+            return TabularLookupBundle(error="No files in the requested scope")
         catalog = await self.store.list_tabular_catalog(collections=collections, file_ids=file_ids)
         if not catalog:
             return TabularLookupBundle()
 
         compact_catalog = self._select_candidate_catalog(catalog, user_query, target_sheets)
+        if target_sheets and not compact_catalog:
+            return TabularLookupBundle(error="Requested sheet is unknown or ambiguous")
         prompt = (
             "You are a DuckDB SQL generator. Given the JSON Sheet Catalog "
             "(where `row_index` is INTEGER and data columns are VARCHAR) and a user question, "
@@ -266,12 +255,17 @@ class TabularQueryEngine:
 
         qres: TabularQueryResult | None = None
         last_err = ""
+        allowed_tables = {str(sh["table_name"]) for sh in compact_catalog}
+        try:
+            table_name = await asyncio.to_thread(_validate_target_sql_sync, sql, allowed_tables)
+        except InvalidInputError as exc:
+            return TabularLookupBundle(error=str(exc))
         try:
             qres = await self.tabular_store.query_readonly(sql, max_rows=self.max_rows)
         except (InvalidInputError, DatabaseOperationError) as exc:
             last_err = str(exc)
             logger.warning("Tabular SQL failed (retrying 1x): {} | sql={}", exc, sql)
-            failed_sheet = _pick_target_sheet(sql, catalog)
+            failed_sheet = _pick_target_sheet(table_name, catalog)
             failed_schema = json.dumps(
                 {
                     "table_name": failed_sheet["table_name"],
@@ -293,6 +287,9 @@ class TabularQueryEngine:
             if repaired_sql:
                 sql = repaired_sql
                 try:
+                    table_name = await asyncio.to_thread(
+                        _validate_target_sql_sync, sql, allowed_tables
+                    )
                     qres = await self.tabular_store.query_readonly(sql, max_rows=self.max_rows)
                     last_err = ""
                 except (InvalidInputError, DatabaseOperationError) as exc2:
@@ -306,7 +303,7 @@ class TabularQueryEngine:
         # 1x code-normalization retry if 0 rows returned on a specific dotted/undotted code query
         if not qres.rows and _CODE_TOKEN_RE.search(user_query) and "replace(" not in sql.lower():
             logger.info("Tabular SQL returned 0 rows (retrying code normalization): sql={}", sql)
-            chosen = _pick_target_sheet(sql, catalog)
+            chosen = _pick_target_sheet(table_name, catalog)
             chosen_schema = json.dumps(
                 {
                     "table_name": chosen["table_name"],
@@ -326,11 +323,15 @@ class TabularQueryEngine:
             retried_sql = await self._generate_sql(code_retry_prompt)
             if retried_sql:
                 try:
+                    retried_table = await asyncio.to_thread(
+                        _validate_target_sql_sync, retried_sql, allowed_tables
+                    )
                     retried_res = await self.tabular_store.query_readonly(
                         retried_sql, max_rows=self.max_rows
                     )
                     if retried_res.rows:
                         sql = retried_sql
+                        table_name = retried_table
                         qres = retried_res
                 except (InvalidInputError, DatabaseOperationError) as exc3:
                     logger.warning("Tabular code-normalization retry error: {}", exc3)
@@ -338,9 +339,8 @@ class TabularQueryEngine:
         if not qres.rows:
             return TabularLookupBundle(sql=sql, columns=qres.columns, rows=[])
 
-        target = _pick_target_sheet(sql, catalog)
+        target = _pick_target_sheet(table_name, catalog)
         header_map = _build_header_labels(target)
-        enrich_hier = len(qres.rows) <= 5
         evidences: list[TabularEvidence] = []
 
         for row in qres.rows:
@@ -360,12 +360,16 @@ class TabularQueryEngine:
             kv_parts = [
                 f"{header_map.get(k, k)}={v}"
                 for k, v in row.items()
-                if k != "parent_context" and v not in ("", None)
+                if k not in {"parent_context", "parent_row_index"} and v not in ("", None)
             ]
             parent_chain = ""
-            if enrich_hier and ridx is not None:
-                parent_chain = await self._enrich_parent_context(
-                    str(target["table_name"]), ridx, row
+            if ridx is not None:
+                parent_chain = " > ".join(
+                    await resolve_parent_context(
+                        tabular_store=self.tabular_store,
+                        table_name=str(target["table_name"]),
+                        row=row,
+                    )
                 )
             prefix = f"Ngữ cảnh mục cha: {parent_chain} | " if parent_chain else ""
             kv = prefix + ", ".join(kv_parts)

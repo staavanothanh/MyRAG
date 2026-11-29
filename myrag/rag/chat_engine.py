@@ -12,7 +12,8 @@ Pipeline:
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import json
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,6 +32,7 @@ from myrag.exceptions import ExternalServiceError, RateLimitError
 from myrag.rag.conflict_resolver import ConflictResolver
 from myrag.rag.memory_manager import MemoryManager
 from myrag.rag.query_planner import QueryPlan, QueryPlanner
+from myrag.rag.route_metrics import RouteTrace
 from myrag.rag.tabular_query import TabularEvidence, TabularLookupBundle, TabularQueryEngine
 from myrag.rag.tree_navigator import TreeNavigator
 from myrag.rag.verifier import AnswerVerifier
@@ -828,11 +830,10 @@ class UnifiedChatRAG:
 
         full_answer = "".join(tokens).strip()
         pending_fids = await self.store.list_pending_conflict_file_ids()
-        citations_payload = _select_full_doc_citations(
-            safe_chunks,
-            full_answer,
-            is_conflict=(file_id in pending_fids),
-        )
+        citations_payload = [
+            _full_doc_chunk_citation_payload(ch, is_conflict=(file_id in pending_fids))
+            for ch in safe_chunks
+        ]
         yield ChatStreamEvent(event="citations", data={"citations": citations_payload})
 
         verification_meta: dict[str, Any] | None = None
@@ -903,12 +904,66 @@ class UnifiedChatRAG:
         collections: list[str] | None = None,
         file_ids: list[str] | None = None,
     ) -> AsyncIterator[ChatStreamEvent]:
+        """Measure the public stream, including early returns, failure and cancellation."""
+        trace = RouteTrace()
+        outcome = "incomplete"
+        persisted = False
+        stream = self._stream_answer(
+            session_id=session_id,
+            user_query=user_query,
+            collections=collections,
+            file_ids=file_ids,
+            trace=trace,
+        )
+        try:
+            async for event in stream:
+                if event.event == "token" and event.data.get("text"):
+                    trace.mark_first_token()
+                elif event.event == "citations":
+                    citations = event.data.get("citations", [])
+                    trace.citation_count = len(citations)
+                    trace.citation_payload_bytes = len(
+                        json.dumps(citations, ensure_ascii=False).encode("utf-8")
+                    )
+                elif event.event == "error":
+                    outcome = "error"
+                elif event.event == "done":
+                    outcome = "completed" if outcome != "error" else outcome
+                    await self.store.log_route_telemetry(
+                        session_id=session_id, metadata=trace.finish(outcome=outcome)
+                    )
+                    persisted = True
+                yield event
+        finally:
+            await stream.aclose()
+            if not persisted:
+                await self.store.log_route_telemetry(
+                    session_id=session_id, metadata=trace.finish(outcome=outcome)
+                )
+
+    async def _stream_answer(
+        self,
+        *,
+        session_id: str,
+        user_query: str,
+        collections: list[str] | None,
+        file_ids: list[str] | None,
+        trace: RouteTrace,
+    ) -> AsyncGenerator[ChatStreamEvent, None]:
         clean_query = user_query.strip()
         if not clean_query:
             yield ChatStreamEvent(
                 event="error",
                 data={"detail": "Query must not be empty", "error_code": "invalid_input"},
             )
+            return
+
+        if file_ids is not None and not any(file_ids):
+            yield ChatStreamEvent(
+                event="error",
+                data={"detail": "No files in the requested scope", "error_code": "invalid_input"},
+            )
+            yield ChatStreamEvent(event="done", data={"abstained": True, "route": "clarify"})
             return
 
         session = await self.store.get_session(session_id)
@@ -1065,6 +1120,10 @@ class UnifiedChatRAG:
             structured_trees_summary=trees_summary,
             thresholds=thresholds,
         )
+        trace.chot1_action = chot1.action
+        trace.chot1_route = chot1.route
+        trace.executed_action = chot1.action
+        trace.executed_route = chot1.route if chot1.action == "retrieve" else chot1.action
         await self.store.log_system_one_telemetry(
             session_id=session_id,
             query=clean_query,
@@ -1171,12 +1230,43 @@ class UnifiedChatRAG:
                     if f.get("track") != "track_a"
                     and f.get("lifecycle_status", "active") == "active"
                 ]
-            query_plan = await self.query_planner.plan(
-                query=clean_query,
-                recent_history=recent_hist,
-                vault_files=vault_files,
-                tabular_catalog=tabular_catalog,
-            )
+            trace.planner_calls += 1
+            planner_started = trace.clock()
+            try:
+                query_plan = await self.query_planner.plan(
+                    query=clean_query,
+                    recent_history=recent_hist,
+                    vault_files=vault_files,
+                    tabular_catalog=tabular_catalog,
+                )
+            finally:
+                trace.planner_latency_ms += (trace.clock() - planner_started) * 1000
+            if (
+                query_plan.catalog_truncated
+                or query_plan.invalid_target
+                or (query_plan.mode in {"tabular", "multi_source"} and not query_plan.target_sheets)
+            ):
+                trace.executed_action = "clarify"
+                trace.executed_route = "clarify"
+                message = (
+                    "Kho có quá nhiều sheet để chọn nguồn an toàn trong một lượt. "
+                    "Bạn vui lòng chọn phạm vi tài liệu hẹp hơn rồi thử lại."
+                )
+                saved = await self.store.add_message(
+                    session_id=session_id,
+                    role="assistant",
+                    content=message,
+                    citations=[],
+                    metadata={"route": "clarify", "catalog_truncated": True},
+                )
+                yield ChatStreamEvent(event="token", data={"text": message})
+                yield ChatStreamEvent(event="citations", data={"citations": []})
+                yield ChatStreamEvent(
+                    event="done",
+                    data={"message_id": saved["id"], "abstained": True, "route": "clarify"},
+                )
+                return
+            trace.planner_used = True
             effective_query = query_plan.standalone_query
             if query_plan.target_files:
                 target_set = set(query_plan.target_files)
@@ -1193,6 +1283,7 @@ class UnifiedChatRAG:
                     ]
 
             if query_plan.mode == "full_doc" and len(non_tabular_target_ids) == 1:
+                trace.executed_route = "full_doc"
                 async for evt in self._stream_full_doc_answer(
                     session_id=session_id,
                     clean_query=clean_query,
@@ -1218,6 +1309,7 @@ class UnifiedChatRAG:
                 effective_route = "hybrid_chunks"
 
         # Retrieval stage according to Strategy Brain (`query_plan`) or Chốt 1 route
+        trace.executed_route = effective_route
         decision = Chot2Decision(
             accepted=[], conflicting=[], rejected=[], latency_ms=0.0, model=self.judge.adapter.model
         )
@@ -1233,10 +1325,11 @@ class UnifiedChatRAG:
             tab_bundle = await self.tabular_engine.query(
                 effective_query,
                 collections=collections,
-                file_ids=scoped_file_ids,
+                file_ids=target_file_ids or None,
                 target_sheets=planned_sheets or None,
             )
             if not tab_bundle.evidences and not planned_sheets:
+                trace.executed_route = "hybrid_chunks"
                 yield ChatStreamEvent(
                     event="status",
                     data={"message": "Chưa thấy dòng bảng phù hợp, chuyển sang tìm trong văn bản…"},
@@ -1266,7 +1359,7 @@ class UnifiedChatRAG:
             tab_task = self.tabular_engine.query(
                 effective_query,
                 collections=collections,
-                file_ids=scoped_file_ids,
+                file_ids=target_file_ids or None,
                 target_sheets=planned_sheets or None,
             )
             text_target_ids = non_tabular_target_ids if non_tabular_target_ids else target_file_ids

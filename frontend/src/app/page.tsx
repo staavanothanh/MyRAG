@@ -30,7 +30,9 @@ export default function HomePage() {
   const [inspectorState, setInspectorState] = useState<{
     citations: CitationItem[];
     index: number;
+    ambiguityNotice?: string | null;
   } | null>(null);
+  const resolveSeqRef = useRef(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [memoriesOpen, setMemoriesOpen] = useState(false);
   const [conflictsOpen, setConflictsOpen] = useState(false);
@@ -365,6 +367,45 @@ export default function HomePage() {
     abortControllerRef.current?.abort();
   }, []);
 
+  const handleResolveCitation = useCallback(
+    async (citations: CitationItem[], label: string) => {
+      const seq = ++resolveSeqRef.current;
+      try {
+        const res = await myragApi.resolveCitation(label, citations);
+        if (seq !== resolveSeqRef.current) return;
+        if (
+          res.state === "resolved" &&
+          res.primary_index !== null &&
+          res.primary_index >= 0 &&
+          res.primary_index < citations.length
+        ) {
+          setInspectorState({
+            citations,
+            index: res.primary_index,
+            ambiguityNotice: null,
+          });
+          return;
+        }
+        if (res.state === "ambiguous" && res.evidence_refs.length > 0) {
+          toast.warning(res.reason || "Trích dẫn có thể khớp nhiều tài liệu trong lượt này.");
+          setInspectorState({
+            citations: res.evidence_refs,
+            index: 0,
+            ambiguityNotice:
+              res.reason ||
+              "Trích dẫn thiếu tên tài liệu và có nhiều nguồn ứng viên; vui lòng tự kiểm tra từng nguồn.",
+          });
+          return;
+        }
+        toast.warning(res.reason || "Trích dẫn không khớp bằng chứng trong lượt hiện tại.");
+      } catch (err) {
+        if (seq !== resolveSeqRef.current) return;
+        toast.error(err instanceof Error ? err.message : "Không thể kiểm tra trích dẫn.");
+      }
+    },
+    []
+  );
+
   const handleSaveSettings = async (payload: SettingsUpdatePayload) => {
     await myragApi.updateSettings(payload);
     await queryClient.invalidateQueries({ queryKey: ["app-settings"] });
@@ -466,7 +507,10 @@ export default function HomePage() {
         isStreaming={isStreaming}
         onSendMessage={handleSendMessage}
         onStopStreaming={handleStopStreaming}
-        onSelectCitation={(cits, idx) => setInspectorState({ citations: cits, index: idx })}
+        onSelectCitation={(cits, idx) =>
+          setInspectorState({ citations: cits, index: idx, ambiguityNotice: null })
+        }
+        onResolveCitation={handleResolveCitation}
         selectedChunkId={selectedCitation?.chunk_id ?? null}
         onToggleSidebar={() => setMobileSidebarOpen((v) => !v)}
         desktopSidebarOpen={desktopSidebarOpen}
@@ -483,6 +527,7 @@ export default function HomePage() {
         fullContent={chunkDetail?.content}
         pageImageUrl={chunkDetail?.page_image_url}
         tabularPreview={tabularPreview}
+        ambiguityNotice={inspectorState?.ambiguityNotice}
         onClose={() => setInspectorState(null)}
       />
 

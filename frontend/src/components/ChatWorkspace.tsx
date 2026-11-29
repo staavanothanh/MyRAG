@@ -41,6 +41,7 @@ import type {
   VaultFileItem,
   VerificationResult,
 } from "@/lib/api";
+import { getVerificationDisplay } from "@/lib/verification";
 import { cn } from "@/lib/utils";
 
 interface ChatWorkspaceProps {
@@ -63,6 +64,7 @@ interface ChatWorkspaceProps {
   onSendMessage: (query: string) => void;
   onStopStreaming: () => void;
   onSelectCitation: (citations: CitationItem[], index: number) => void;
+  onResolveCitation: (citations: CitationItem[], label: string) => void;
   selectedChunkId: number | null;
   onToggleSidebar: () => void;
   desktopSidebarOpen: boolean;
@@ -166,51 +168,59 @@ function formatCitationLocation(c: CitationItem): string {
   return c.section_path || c.label;
 }
 
-function findMatchingCitationIndex(
-  rawFile: string,
-  rawLoc: string,
-  citations: CitationItem[]
-): number {
-  if (citations.length === 0) return -1;
-  const fNorm = rawFile.trim().toLowerCase();
-  const lNorm = rawLoc.trim().toLowerCase();
-  const pageMatch = lNorm.match(/trang\s*(\d+)/i);
-  const rowMatch = lNorm.match(/dòng\s*(\d+)/i);
+const KNOWN_CITATION_EXTS = [".pdf", ".md", ".txt", ".docx", ".xlsx", ".csv"];
+const STRUCTURAL_SPAN_RE = /^([^\d,\[\]|]+?)\s*#?\s*\d+(?:\s*[-–]\s*\d+)?$/;
+const TRAILING_SPAN_RE = /\s*#?\s*\d+(?:\s*[-–]\s*\d+)?$/;
 
-  for (let i = 0; i < citations.length; i++) {
-    const c = citations[i];
-    const lbl = c.label.toLowerCase();
-    const titleLow = c.title.toLowerCase();
-    const fileMatch =
-      titleLow === fNorm || titleLow.includes(fNorm) || fNorm.includes(titleLow) || lbl.includes(fNorm);
-    if (!fileMatch) continue;
-    if (lbl.includes(lNorm)) return i;
-    if (pageMatch && c.page_start === Number(pageMatch[1])) return i;
-    if (rowMatch && c.row_index === Number(rowMatch[1])) return i;
+function extractEvidencePrefixes(citations: CitationItem[]): {
+  titles: Set<string>;
+  prefixes: Set<string>;
+} {
+  const titles = new Set<string>();
+  const prefixes = new Set<string>();
+  for (const c of citations) {
+    const title = (c.title ?? "").trim().toLowerCase();
+    if (title) titles.add(title);
+    const lbl = (c.label ?? "").trim();
+    if (!lbl) continue;
+    const loc = lbl.includes("|") ? lbl.slice(lbl.indexOf("|") + 1).trim() : lbl;
+    const spanPart = loc.includes(",") ? loc.slice(loc.lastIndexOf(",") + 1).trim() : loc;
+    const prefix = spanPart.replace(TRAILING_SPAN_RE, "").replace(/#$/, "").trim().toLowerCase();
+    if (prefix) prefixes.add(prefix);
   }
+  return { titles, prefixes };
+}
 
-  for (let i = 0; i < citations.length; i++) {
-    const c = citations[i];
-    if (pageMatch && c.page_start === Number(pageMatch[1])) return i;
-    if (rowMatch && c.row_index === Number(rowMatch[1])) return i;
+function isCitationBracketCandidate(
+  inner: string,
+  authority: { titles: Set<string>; prefixes: Set<string> }
+): boolean {
+  if (inner.includes("|")) return true;
+  const low = inner.toLowerCase();
+  if (KNOWN_CITATION_EXTS.some((ext) => low.includes(ext))) return true;
+  if (authority.titles.has(low)) return true;
+  const spanMatch = inner.match(STRUCTURAL_SPAN_RE);
+  if (spanMatch) {
+    const prefix = spanMatch[1].replace(/#$/, "").trim().toLowerCase();
+    return authority.prefixes.has(prefix);
   }
-  return -1;
+  return false;
 }
 
 function linkifyInlineCitations(markdown: string, citations: CitationItem[]): string {
   if (!citations.length || !markdown.includes("[")) return markdown;
+  const authority = extractEvidencePrefixes(citations);
   const codeSegments = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
   return codeSegments
     .map((seg, idx) => {
       if (idx % 2 === 1) return seg;
-      return seg.replace(
-        /\[([^\]\n|]{2,120})\|([^\]\n]{1,80})\](?!\()/g,
-        (full, rawFile: string, rawLoc: string) => {
-          const matchedIdx = findMatchingCitationIndex(rawFile, rawLoc, citations);
-          if (matchedIdx < 0) return full;
-          return `[${rawLoc.trim()}](#cite-${matchedIdx})`;
-        }
-      );
+      return seg.replace(/\[([^\]\n]{3,160})\](?!\()/g, (full, rawInner: string) => {
+        const clean = rawInner.trim();
+        if (!isCitationBracketCandidate(clean, authority)) return full;
+        const pipeIdx = clean.indexOf("|");
+        const display = pipeIdx >= 0 ? clean.slice(pipeIdx + 1).trim() || clean : clean;
+        return `[${display}](#cite-resolve:${encodeURIComponent(clean)})`;
+      });
     })
     .join("");
 }
@@ -265,11 +275,11 @@ function buildStarterPrompts(
 function MarkdownContent({
   content,
   citations,
-  onOpenCitation,
+  onResolveCitation,
 }: {
   content: string;
   citations: CitationItem[];
-  onOpenCitation?: (index: number) => void;
+  onResolveCitation?: (label: string) => void;
 }) {
   const rendered = citations.length > 0 ? linkifyInlineCitations(content, citations) : content;
   return (
@@ -279,20 +289,18 @@ function MarkdownContent({
         components={{
           ...MARKDOWN_COMPONENTS,
           a: ({ href, children, ...props }) => {
-            if (href && href.startsWith("#cite-") && onOpenCitation) {
-              const idx = Number.parseInt(href.slice(6), 10);
-              if (Number.isFinite(idx) && idx >= 0 && idx < citations.length) {
-                return (
-                  <button
-                    type="button"
-                    onClick={() => onOpenCitation(idx)}
-                    title={citations[idx]?.label}
-                    className="inline-flex items-center rounded border border-teal/35 bg-teal-tint/70 px-1.5 py-0 mx-0.5 text-xs font-medium text-teal-deep hover:bg-teal-tint hover:underline cursor-pointer align-baseline"
-                  >
-                    {children}
-                  </button>
-                );
-              }
+            if (href && href.startsWith("#cite-resolve:") && onResolveCitation) {
+              const rawLabel = decodeURIComponent(href.slice("#cite-resolve:".length));
+              return (
+                <button
+                  type="button"
+                  onClick={() => onResolveCitation(rawLabel)}
+                  title={`Kiểm tra và mở nguồn: [${rawLabel}]`}
+                  className="inline-flex items-center rounded border border-teal/35 bg-teal-tint/70 px-1.5 py-0 mx-0.5 text-xs font-medium text-teal-deep hover:bg-teal-tint hover:underline cursor-pointer align-baseline"
+                >
+                  {children}
+                </button>
+              );
             }
             return (
               <a href={href} target="_blank" rel="noreferrer" {...props}>
@@ -316,46 +324,67 @@ function SlashCommandIcon({ kind }: { kind: SlashCommandOption["icon"] }) {
 }
 
 function VerificationBadge({ verification }: { verification: VerificationResult }) {
-  if (verification.status === "verifying") {
+  const display = getVerificationDisplay(verification);
+
+  if (display.kind === "verifying") {
     return (
       <span
         className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/60 px-2.5 py-0.5 text-xs text-muted-foreground"
-        title="Đang đối chiếu câu trả lời với tài liệu gốc"
+        title={display.tooltip}
       >
         <span className="h-1.5 w-1.5 rounded-full bg-teal animate-pulse" />
-        Đang kiểm tra nguồn…
+        {display.label}
       </span>
     );
   }
-  if (verification.status === "verified") {
+  if (display.kind === "verified") {
     return (
       <span
         className="inline-flex items-center gap-1.5 rounded-full border border-fern/30 bg-fern-tint px-2.5 py-0.5 text-xs font-medium text-fern-deep"
-        title={verification.reason ?? "Nội dung đã được đối chiếu với tài liệu gốc"}
+        title={display.tooltip}
       >
         <ShieldCheck className="h-3.5 w-3.5" />
-        Đã đối chiếu nguồn
+        {display.label}
       </span>
     );
   }
-  if (verification.status === "error") {
+  if (display.kind === "error") {
     return (
       <span
         className="inline-flex items-center gap-1.5 rounded-full border border-destructive/35 bg-destructive-tint px-2.5 py-0.5 text-xs font-medium text-destructive"
-        title={verification.reason ?? "Chưa thể kiểm chứng tự động"}
+        title={display.tooltip}
       >
         <ShieldAlert className="h-3.5 w-3.5" />
-        Chưa kiểm chứng được
+        {display.label}
+      </span>
+    );
+  }
+  if (display.kind === "partial" || display.kind === "legacy_unverified_coverage") {
+    return (
+      <span
+        className="inline-flex items-center gap-1.5 rounded-full border border-gold/40 bg-gold-tint px-2.5 py-0.5 text-xs font-medium text-gold-deep"
+        title={display.tooltip}
+        aria-label={
+          display.coverageSummary
+            ? `${display.label} (${display.coverageSummary})`
+            : display.label
+        }
+      >
+        <ShieldAlert className="h-3.5 w-3.5" />
+        <span>{display.label}</span>
+        {display.coverageSummary && (
+          <span className="font-mono text-[11px] opacity-80">({display.coverageSummary})</span>
+        )}
       </span>
     );
   }
   return (
     <span
       className="inline-flex items-center gap-1.5 rounded-full border border-warn/35 bg-warn-tint px-2.5 py-0.5 text-xs font-medium text-warn-deep"
-      title={verification.reason ?? "Một phần trích dẫn cần xem lại trực tiếp"}
+      title={display.tooltip}
     >
       <ShieldAlert className="h-3.5 w-3.5" />
-      Cần xem lại nguồn
+      {display.label}
     </span>
   );
 }
@@ -380,6 +409,7 @@ export function ChatWorkspace({
   onSendMessage,
   onStopStreaming,
   onSelectCitation,
+  onResolveCitation,
   selectedChunkId,
   onToggleSidebar,
   desktopSidebarOpen,
@@ -673,7 +703,7 @@ export function ChatWorkspace({
                     <MarkdownContent
                       content={m.content}
                       citations={allCits}
-                      onOpenCitation={(citIdx) => onSelectCitation(allCits, citIdx)}
+                      onResolveCitation={(label) => onResolveCitation(allCits, label)}
                     />
                   </div>
 

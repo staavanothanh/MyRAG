@@ -99,6 +99,7 @@ interface CitationInspectorProps {
   fullContent?: string;
   pageImageUrl?: string | null;
   tabularPreview?: TabularPreviewResponse | null;
+  ambiguityNotice?: string | null;
   onClose: () => void;
 }
 
@@ -109,6 +110,7 @@ export function CitationInspector({
   fullContent,
   pageImageUrl,
   tabularPreview,
+  ambiguityNotice,
   onClose,
 }: CitationInspectorProps) {
   const [expandedImage, setExpandedImage] = useState(false);
@@ -211,6 +213,16 @@ export function CitationInspector({
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-3 text-xs">
+          {ambiguityNotice && (
+            <div
+              role="status"
+              className="flex items-start gap-2 rounded-md border border-warn/40 bg-warn-tint p-2.5 text-warn-deep"
+            >
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <span>{ambiguityNotice}</span>
+            </div>
+          )}
+
           <div className="space-y-1">
             <div className="font-semibold text-sm text-foreground break-words">
               {citation.title}
