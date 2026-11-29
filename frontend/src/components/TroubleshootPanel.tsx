@@ -61,8 +61,9 @@ export function TroubleshootPanel({ totalFiles, lastSyncedTimeText }: Troublesho
           <div className="space-y-1 text-foreground/90 leading-relaxed">
             <div>{state.sourceSafetyNote}</div>
             <div>
-              Các lựa chọn mâu thuẫn đã lưu và lịch sử trò chuyện vẫn được giữ; tài liệu có nội dung
-              đổi sẽ được đánh dấu cần xem lại.
+              {state.actionEnabled
+                ? "Các lựa chọn mâu thuẫn đã lưu và lịch sử trò chuyện vẫn được giữ; tài liệu có nội dung đổi sẽ được đánh dấu cần xem lại."
+                : "Yêu cầu bắt buộc trước khi mở khóa: máy chủ phải chứng minh giữ được lịch sử trò chuyện, lựa chọn mâu thuẫn và khôi phục an toàn nếu lỗi."}
             </div>
           </div>
         </div>

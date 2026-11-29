@@ -15,6 +15,7 @@ import {
   type CitationItem,
   type ConflictEventPayload,
   formatFriendlyError,
+  isSyncOutcomeUnknownError,
   type MemoryEventPayload,
   myragApi,
   type SettingsUpdatePayload,
@@ -24,6 +25,7 @@ import {
 } from "@/lib/api";
 import {
   deriveVaultStatusDisplay,
+  isSyncRunningStale,
   shouldCheckDiffOnFocus,
 } from "@/lib/knowledgeMaintenance";
 
@@ -199,11 +201,24 @@ export default function HomePage() {
 
   const sawRunningJobRef = useRef<string | null>(null);
   const notifiedJobRef = useRef<string | null>(null);
+  const [syncOutcomeUnknownState, setSyncOutcomeUnknownState] = useState<{
+    message: string;
+    jobIdSnapshot: string | null;
+    updatedAtSnapshot: string | null;
+  } | null>(null);
 
-  const { data: syncStatus } = useQuery({
+  const { data: syncStatus, dataUpdatedAt: syncStatusUpdatedAt } = useQuery({
     queryKey: ["vault-sync-status"],
     queryFn: myragApi.getVaultSyncStatus,
-    refetchInterval: (query) => (query.state.data?.status === "running" ? 1500 : false),
+    refetchInterval: (query) => {
+      const data = query.state.data;
+      if (data?.status !== "running") return false;
+      const stale = isSyncRunningStale(
+        data,
+        query.state.dataUpdatedAt > 0 ? query.state.dataUpdatedAt : undefined
+      );
+      return stale ? 10000 : 1500;
+    },
   });
 
   useEffect(() => {
@@ -217,7 +232,9 @@ export default function HomePage() {
       notifiedJobRef.current !== syncStatus.job_id &&
       (syncStatus.status === "completed" ||
         syncStatus.status === "completed_with_errors" ||
-        syncStatus.status === "failed")
+        syncStatus.status === "failed" ||
+        syncStatus.status === "interrupted" ||
+        syncStatus.status === "unknown")
     ) {
       notifiedJobRef.current = syncStatus.job_id;
       queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
@@ -261,30 +278,64 @@ export default function HomePage() {
             syncStatus.detail || "Một số tệp hoặc thư mục gặp lỗi trong quá trình cập nhật.",
           duration: 10000,
         });
-      } else if (syncStatus.status === "failed") {
+      } else if (syncStatus.status === "unknown") {
+        toast.warning("Chưa xác định được kết quả cập nhật kho", {
+          description:
+            "Hệ thống không tự chạy lại để tránh sai dữ liệu hoặc phát sinh chi phí lặp.",
+          duration: 10000,
+        });
+      } else if (syncStatus.status === "failed" || syncStatus.status === "interrupted") {
         const label =
-          syncStatus.phase === "cancelled" ? "Cập nhật kho bị gián đoạn" : "Lỗi cập nhật kho";
+          syncStatus.status === "interrupted" || syncStatus.phase === "cancelled"
+            ? "Cập nhật kho bị gián đoạn"
+            : "Lỗi cập nhật kho";
         toast.error(`${label}: ${syncStatus.error || "Không xác định"}`);
       }
     }
   }, [syncStatus, queryClient, triggerInspect]);
 
+  const handleSyncUnknownConflict = useCallback(
+    (err: Error, actionLabel: string) => {
+      setSyncOutcomeUnknownState({
+        message: `${actionLabel} bị chặn (HTTP 409 sync_outcome_unknown): ${err.message}`,
+        jobIdSnapshot: syncStatus?.job_id ?? null,
+        updatedAtSnapshot: syncStatus?.updated_at ?? null,
+      });
+      void queryClient.invalidateQueries({ queryKey: ["vault-sync-status"] });
+      triggerInspect(false);
+      toast.warning("Chưa xác định được kết quả cập nhật trước", {
+        description:
+          "Có tiến trình khác đang chạy hoặc phiên trước dừng đột ngột. Hệ thống không tự chạy lại để tránh lặp chi phí.",
+        duration: 10000,
+      });
+    },
+    [queryClient, syncStatus?.job_id, syncStatus?.updated_at, triggerInspect]
+  );
+
   const syncMutation = useMutation({
     mutationFn: myragApi.startVaultSync,
+    retry: false,
     onSuccess: (job) => {
+      setSyncOutcomeUnknownState(null);
       if (job.job_id) {
         sawRunningJobRef.current = job.job_id;
       }
       queryClient.setQueryData(["vault-sync-status"], job);
     },
     onError: (err: Error) => {
+      if (isSyncOutcomeUnknownError(err)) {
+        handleSyncUnknownConflict(err, "Cập nhật kho");
+        return;
+      }
       toast.error(`Lỗi đồng bộ kho: ${err.message}`);
     },
   });
 
   const gdriveMutation = useMutation({
     mutationFn: myragApi.syncGDrive,
+    retry: false,
     onSuccess: (rep) => {
+      setSyncOutcomeUnknownState(null);
       queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
       triggerInspect(false);
       toast.success(
@@ -292,13 +343,19 @@ export default function HomePage() {
       );
     },
     onError: (err: Error) => {
+      if (isSyncOutcomeUnknownError(err)) {
+        handleSyncUnknownConflict(err, "Đồng bộ Google Drive");
+        return;
+      }
       toast.error(`Lỗi Google Drive: ${err.message}`);
     },
   });
 
   const scanConflictsMutation = useMutation({
     mutationFn: myragApi.scanDocsUpdate,
+    retry: false,
     onSuccess: (rep) => {
+      setSyncOutcomeUnknownState(null);
       queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
       queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
       triggerInspect(false);
@@ -306,7 +363,13 @@ export default function HomePage() {
         `Đã quét xong: ${rep.new_conflicts.length} mâu thuẫn mới (${rep.total_pending_conflicts} đang chờ xem xét).`
       );
     },
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err: Error) => {
+      if (isSyncOutcomeUnknownError(err)) {
+        handleSyncUnknownConflict(err, "Quét mâu thuẫn");
+        return;
+      }
+      toast.error(err.message);
+    },
   });
 
   const createSessionMutation = useMutation({
@@ -558,6 +621,13 @@ export default function HomePage() {
     };
   }, [effectiveCheckedAtMs, isCheckingDiff, isSyncRunning, triggerInspect]);
 
+  const isSyncOutcomeUnknownActive =
+    syncOutcomeUnknownState !== null &&
+    (syncStatus?.status === "running" ||
+      syncStatus?.status === "unknown" ||
+      ((syncStatus?.job_id ?? null) === syncOutcomeUnknownState.jobIdSnapshot &&
+        (syncStatus?.updated_at ?? null) === syncOutcomeUnknownState.updatedAtSnapshot));
+
   const vaultStatus = deriveVaultStatusDisplay({
     tree,
     inspection,
@@ -567,6 +637,11 @@ export default function HomePage() {
     isCheckingDiff,
     lastCheckedAt: inspection?.checked_at ?? null,
     syncStatus,
+    syncOutcomeUnknown: isSyncOutcomeUnknownActive,
+    syncOutcomeUnknownMessage: isSyncOutcomeUnknownActive
+      ? syncOutcomeUnknownState?.message
+      : undefined,
+    nowMs: syncStatusUpdatedAt > 0 ? syncStatusUpdatedAt : undefined,
     pendingConflictsCount,
   });
 
@@ -604,6 +679,7 @@ export default function HomePage() {
           }}
           onSyncVault={() => syncMutation.mutate()}
           isSyncing={isSyncRunning}
+          isSyncStarting={syncMutation.isPending}
           syncProgress={syncStatus?.status === "running" ? syncStatus : null}
           vaultStatus={vaultStatus}
           isCheckingDiff={isCheckingDiff}

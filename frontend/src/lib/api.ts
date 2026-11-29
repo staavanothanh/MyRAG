@@ -42,7 +42,15 @@ export interface SyncResponse {
 
 export interface SyncJobStatusResponse {
   job_id: string;
-  status: "idle" | "running" | "completed" | "completed_with_errors" | "failed";
+  status:
+    | "idle"
+    | "running"
+    | "completed"
+    | "completed_with_errors"
+    | "failed"
+    | "interrupted"
+    | "unknown"
+    | (string & {});
   phase: string;
   current_file: string;
   processed_files: number;
@@ -419,6 +427,32 @@ export function buildAuthHeaders(extra?: HeadersInit): HeadersInit {
   };
 }
 
+export class ApiError extends Error {
+  readonly status: number;
+  readonly errorCode: string | null;
+
+  constructor(message: string, status: number, errorCode: string | null = null) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.errorCode = errorCode;
+  }
+}
+
+export function isSyncOutcomeUnknownError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const maybe = err as { status?: unknown; errorCode?: unknown; message?: unknown };
+  if (maybe.errorCode === "sync_outcome_unknown") return true;
+  if (maybe.status === 409) {
+    return (
+      typeof maybe.errorCode !== "string" ||
+      maybe.errorCode === "" ||
+      maybe.errorCode === "sync_outcome_unknown"
+    );
+  }
+  return false;
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -429,13 +463,17 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let errorCode: string | null = null;
     try {
-      const errBody = (await res.json()) as { detail?: string };
+      const errBody = (await res.json()) as { detail?: string; error_code?: string };
       if (errBody.detail) msg = errBody.detail;
+      if (typeof errBody.error_code === "string" && errBody.error_code.trim()) {
+        errorCode = errBody.error_code.trim();
+      }
     } catch {
       // ignore non-json error body
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status, errorCode);
   }
   if (res.status === 204) {
     return undefined as T;

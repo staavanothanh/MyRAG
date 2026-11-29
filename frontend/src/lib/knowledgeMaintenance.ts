@@ -7,6 +7,7 @@ import type {
 } from "@/lib/api";
 
 export const FOCUS_RECHECK_COOLDOWN_MS = 5 * 60 * 1000;
+export const STALE_RUNNING_JOB_MS = 2 * 60 * 1000;
 
 export type InspectionStateKind =
   | "unknown"
@@ -43,6 +44,9 @@ export interface VaultStatusInput {
   isCheckingDiff: boolean;
   lastCheckedAt: string | null;
   syncStatus: SyncJobStatusResponse | undefined;
+  syncOutcomeUnknown?: boolean;
+  syncOutcomeUnknownMessage?: string;
+  nowMs?: number;
   pendingConflictsCount: number;
 }
 
@@ -66,9 +70,34 @@ export interface VaultStatusDisplay {
   unsupportedPaths: string[];
   fileErrorItems: InspectionFileError[];
   unknownDimensions: InspectionUnknownDimension[];
-  syncOutcome: "idle" | "running" | "completed" | "completed_with_errors" | "failed" | null;
+  syncOutcome:
+    | "idle"
+    | "running"
+    | "completed"
+    | "completed_with_errors"
+    | "failed"
+    | "interrupted"
+    | "unknown"
+    | null;
+  syncOutcomeUnknown: boolean;
+  isRunningStale: boolean;
   technicalErrors: string[];
   technicalJobId: string | null;
+}
+
+export function isSyncRunningStale(
+  syncStatus: SyncJobStatusResponse | undefined,
+  nowMs?: number,
+  thresholdMs = STALE_RUNNING_JOB_MS
+): boolean {
+  if (!syncStatus || syncStatus.status !== "running" || nowMs === undefined) {
+    return false;
+  }
+  const refIso = syncStatus.updated_at || syncStatus.started_at;
+  if (!refIso) return false;
+  const parsed = Date.parse(refIso);
+  if (!Number.isFinite(parsed)) return false;
+  return nowMs - parsed >= thresholdMs;
 }
 
 export function formatLocalTimeShort(isoOrDate: string | number | null | undefined): string | null {
@@ -193,21 +222,30 @@ export function deriveVaultStatusDisplay(input: VaultStatusInput): VaultStatusDi
     isCheckingDiff,
     lastCheckedAt,
     syncStatus,
+    syncOutcomeUnknown = false,
+    syncOutcomeUnknownMessage,
+    nowMs,
     pendingConflictsCount,
   } = input;
 
   const checkedTimeText = formatLocalTimeShort(inspection?.checked_at ?? lastCheckedAt);
   const liveHasActiveOutcome = syncStatus !== undefined && syncStatus.status !== "idle";
+  const isKnownStatus = (val: string | null | undefined): val is NonNullable<VaultStatusDisplay["syncOutcome"]> =>
+    val === "idle" ||
+    val === "running" ||
+    val === "completed" ||
+    val === "completed_with_errors" ||
+    val === "failed" ||
+    val === "interrupted" ||
+    val === "unknown";
+
   const effectiveOutcomeRaw = liveHasActiveOutcome
     ? syncStatus.result?.outcome ?? syncStatus.status
     : inspection?.last_sync_status ?? null;
-  const syncOutcome: VaultStatusDisplay["syncOutcome"] =
-    effectiveOutcomeRaw === "running" ||
-    effectiveOutcomeRaw === "completed" ||
-    effectiveOutcomeRaw === "completed_with_errors" ||
-    effectiveOutcomeRaw === "failed" ||
-    effectiveOutcomeRaw === "idle"
-      ? effectiveOutcomeRaw
+  const syncOutcome: VaultStatusDisplay["syncOutcome"] = isKnownStatus(effectiveOutcomeRaw)
+    ? effectiveOutcomeRaw
+    : effectiveOutcomeRaw
+      ? "unknown"
       : null;
 
   const liveSyncClean =
@@ -282,10 +320,22 @@ export function deriveVaultStatusDisplay(input: VaultStatusInput): VaultStatusDi
 
   const syncFailedOutcome =
     syncStatus?.status === "failed" ||
-    (!liveHasActiveOutcome && inspection?.last_sync_status === "failed");
+    syncStatus?.status === "interrupted" ||
+    (!liveHasActiveOutcome &&
+      (inspection?.last_sync_status === "failed" ||
+        inspection?.last_sync_status === "interrupted"));
 
   const isInterruptedFailure =
-    syncStatus?.status === "failed" && syncStatus?.phase === "cancelled";
+    syncStatus?.status === "interrupted" ||
+    (syncStatus?.status === "failed" && syncStatus?.phase === "cancelled") ||
+    (!liveHasActiveOutcome && inspection?.last_sync_status === "interrupted");
+
+  const syncUnknownOutcome =
+    syncOutcomeUnknown ||
+    syncOutcome === "unknown" ||
+    (liveHasActiveOutcome && !isKnownStatus(syncStatus?.status));
+
+  const runningStale = isSyncRunningStale(syncStatus, nowMs);
 
   let inspectionKind: InspectionStateKind = "unknown";
   if (isCheckingDiff) {
@@ -312,6 +362,8 @@ export function deriveVaultStatusDisplay(input: VaultStatusInput): VaultStatusDi
     indexingKind = "running";
   } else if (syncFailedOutcome) {
     indexingKind = "failed";
+  } else if (syncUnknownOutcome) {
+    indexingKind = "unknown";
   } else if (totalFailedFiles > 0 || syncPartialOutcome) {
     indexingKind = "partial_errors";
   } else if (totalUnsupportedFiles > 0) {
@@ -325,7 +377,15 @@ export function deriveVaultStatusDisplay(input: VaultStatusInput): VaultStatusDi
   }
 
   const rawTechnicalErrors: string[] = [];
-  if (syncStatus?.status === "failed" && syncStatus.error) {
+  if (syncOutcomeUnknown && syncOutcomeUnknownMessage) {
+    rawTechnicalErrors.push(syncOutcomeUnknownMessage);
+  }
+  if (
+    (syncStatus?.status === "failed" ||
+      syncStatus?.status === "interrupted" ||
+      syncStatus?.status === "unknown") &&
+    syncStatus.error
+  ) {
     rawTechnicalErrors.push(syncStatus.error);
   }
   rawTechnicalErrors.push(...jobErrors);
@@ -361,11 +421,34 @@ export function deriveVaultStatusDisplay(input: VaultStatusInput): VaultStatusDi
     fileErrorItems,
     unknownDimensions,
     syncOutcome,
+    syncOutcomeUnknown,
+    isRunningStale: runningStale,
     technicalErrors,
     technicalJobId: syncStatus?.job_id ?? null,
   };
 
+  if (syncOutcomeUnknown) {
+    return {
+      ...shared,
+      tone: "warn",
+      headline: "Chưa xác định được kết quả lượt cập nhật trước; không tự chạy lại",
+      detail:
+        "Phát hiện tiến trình cập nhật khác hoặc phiên trước dừng chưa rõ kết quả. Hệ thống không tự chạy lại để tránh lặp chi phí hoặc sai dữ liệu; bấm Kiểm tra thay đổi để đối chiếu thư mục.",
+      primaryAction: "check",
+    };
+  }
+
   if (indexingKind === "running") {
+    if (runningStale) {
+      return {
+        ...shared,
+        tone: "warn",
+        headline: "Trạng thái cập nhật trước chưa chắc chắn (không thấy tiến độ mới)",
+        detail:
+          "Tiến trình có thể đang chạy ở nơi khác hoặc đã dừng đột ngột. Hệ thống không tự chạy lại để tránh trùng lặp tốn phí; bấm Kiểm tra thay đổi để xem tệp trên máy.",
+        primaryAction: "check",
+      };
+    }
     const prog = formatSyncProgressLabel(syncStatus);
     return {
       ...shared,
@@ -395,9 +478,20 @@ export function deriveVaultStatusDisplay(input: VaultStatusInput): VaultStatusDi
         ? "Lần cập nhật gần nhất bị gián đoạn trước khi hoàn tất"
         : "Lần cập nhật gần nhất bị lỗi",
       detail: isInterruptedFailure
-        ? "Dữ liệu trước đó vẫn được giữ; không tự chạy tiếp. Kiểm tra rồi bấm Cập nhật kho tài liệu."
+        ? "Dữ liệu trước đó vẫn được giữ; không tự chạy lại để tránh lặp chi phí. Kiểm tra thư mục trước khi cập nhật lại."
         : "Dữ liệu trước đó vẫn được giữ. Xem chi tiết lỗi rồi bấm Cập nhật kho tài liệu.",
-      primaryAction: "retry",
+      primaryAction: isInterruptedFailure ? "check" : "retry",
+    };
+  }
+
+  if (syncUnknownOutcome) {
+    return {
+      ...shared,
+      tone: "warn",
+      headline: "Chưa xác định được kết quả lần cập nhật trước",
+      detail:
+        "Hệ thống không tự chạy lại để tránh sai dữ liệu hoặc phát sinh chi phí lặp. Hãy bấm Kiểm tra thay đổi để đối chiếu thư mục.",
+      primaryAction: "check",
     };
   }
 
@@ -571,7 +665,7 @@ export function getTroubleshootFlowState(params: {
       tone: "warn",
       headline: "Chưa kích hoạt trên phiên bản máy chủ hiện tại",
       blockerNotice:
-        "Chức năng sửa toàn kho đang chờ hoàn tất quy trình kiểm chứng an toàn phía máy chủ (chưa giả lập chạy thử trên dữ liệu thật). Bạn vẫn có thể dùng Cập nhật kho tài liệu.",
+        "Chức năng sửa toàn kho đang khóa vì máy chủ chưa chứng minh rollback và khôi phục an toàn (chưa có cutover, giữ lịch sử chat hay tương thích mô hình). Không tự sửa dữ liệu khi chưa sao lưu; bạn vẫn có thể dùng Kiểm tra thay đổi hoặc Cập nhật kho tài liệu.",
       canCancel: false,
     };
   }

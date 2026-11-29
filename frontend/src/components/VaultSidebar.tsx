@@ -51,6 +51,7 @@ interface VaultSidebarProps {
   onInspectFile: (file: VaultFileItem) => void;
   onSyncVault: () => void;
   isSyncing: boolean;
+  isSyncStarting?: boolean;
   syncProgress?: SyncJobStatusResponse | null;
   vaultStatus: VaultStatusDisplay;
   isCheckingDiff: boolean;
@@ -94,6 +95,7 @@ export function VaultSidebar({
   onInspectFile,
   onSyncVault,
   isSyncing,
+  isSyncStarting = false,
   syncProgress,
   vaultStatus,
   isCheckingDiff,
@@ -420,12 +422,28 @@ export function VaultSidebar({
             size="sm"
             className="h-11 md:h-7 px-2.5 text-xs gap-1"
             onClick={onSyncVault}
-            disabled={isSyncing}
+            disabled={
+              isSyncing ||
+              vaultStatus.syncOutcomeUnknown ||
+              vaultStatus.syncOutcome === "unknown"
+            }
           >
             <RefreshCw
-              className={cn("h-3 w-3", isSyncing && "animate-spin motion-reduce:animate-none")}
+              className={cn(
+                "h-3 w-3",
+                isSyncing &&
+                  !vaultStatus.isRunningStale &&
+                  !vaultStatus.syncOutcomeUnknown &&
+                  "animate-spin motion-reduce:animate-none"
+              )}
             />
-            {isSyncing ? "Đang cập nhật" : "Cập nhật kho tài liệu"}
+            {vaultStatus.syncOutcomeUnknown ||
+            vaultStatus.isRunningStale ||
+            vaultStatus.syncOutcome === "unknown"
+              ? "Đang khóa cập nhật"
+              : isSyncing
+                ? "Đang cập nhật"
+                : "Cập nhật kho tài liệu"}
           </Button>
         </div>
       </div>
@@ -461,29 +479,33 @@ export function VaultSidebar({
             </div>
           </div>
 
-          {syncProgress && syncProgress.status === "running" && (() => {
-            const prog = formatSyncProgressLabel(syncProgress);
-            return (
-              <div className="pt-1 space-y-1">
-                <div className="flex items-center justify-between text-[11px] text-foreground">
-                  <span className="truncate pr-2">{prog.label}</span>
-                  {prog.countLabel && (
-                    <span className="font-mono text-[11px] text-muted-foreground shrink-0">
-                      {prog.countLabel}
-                    </span>
+          {syncProgress &&
+            syncProgress.status === "running" &&
+            !vaultStatus.isRunningStale &&
+            !vaultStatus.syncOutcomeUnknown &&
+            (() => {
+              const prog = formatSyncProgressLabel(syncProgress);
+              return (
+                <div className="pt-1 space-y-1">
+                  <div className="flex items-center justify-between text-[11px] text-foreground">
+                    <span className="truncate pr-2">{prog.label}</span>
+                    {prog.countLabel && (
+                      <span className="font-mono text-[11px] text-muted-foreground shrink-0">
+                        {prog.countLabel}
+                      </span>
+                    )}
+                  </div>
+                  {prog.percent !== null && (
+                    <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+                      <div
+                        className="h-full bg-primary transition-all duration-300 motion-reduce:transition-none"
+                        style={{ width: `${prog.percent}%` }}
+                      />
+                    </div>
                   )}
                 </div>
-                {prog.percent !== null && (
-                  <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
-                    <div
-                      className="h-full bg-primary transition-all duration-300 motion-reduce:transition-none"
-                      style={{ width: `${prog.percent}%` }}
-                    />
-                  </div>
-                )}
-              </div>
-            );
-          })()}
+              );
+            })()}
 
           {vaultStatus.conflictsCount > 0 && (
             <button
@@ -505,7 +527,7 @@ export function VaultSidebar({
           <button
             type="button"
             onClick={onCheckDiff}
-            disabled={isCheckingDiff || isSyncing}
+            disabled={isCheckingDiff || isSyncStarting}
             className="inline-flex items-center gap-1 rounded px-1.5 py-1 hover:bg-accent hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             <RefreshCw

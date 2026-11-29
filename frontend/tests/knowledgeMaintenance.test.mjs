@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { ApiError, isSyncOutcomeUnknownError } from "../src/lib/api.ts";
 import {
   deriveVaultStatusDisplay,
   formatSyncProgressLabel,
@@ -583,6 +584,177 @@ test("BE shutdown interruption (status=failed, phase=cancelled) reports interrup
   assert.equal(state.indexingKind, "failed");
   assert.equal(state.tone, "destructive");
   assert.match(state.headline, /gián đoạn/i);
+  assert.equal(state.primaryAction, "check");
   assert.ok(state.technicalErrors.includes("Interrupted by server shutdown"));
   assertNoJargon(`${state.headline} ${state.detail}`);
+});
+
+test("HTTP 409 sync_outcome_unknown blocks auto-retry and stays non-green even if syncStatus is running", () => {
+  const state = deriveVaultStatusDisplay({
+    tree: { collections: [], total_files: 3, total_chunks: 12, last_indexed_at: "2026-11-30T01:00:00Z" },
+    inspection: undefined,
+    inspectionError: false,
+    isCheckingDiff: false,
+    lastCheckedAt: null,
+    syncStatus: {
+      job_id: "job-other",
+      status: "running",
+      phase: "indexing",
+      current_file: "b.pdf",
+      processed_files: 1,
+      total_files: 4,
+      detail: "Đang đọc b.pdf",
+      result: null,
+      error: "",
+      started_at: "2026-11-30T02:00:00Z",
+      updated_at: "2026-11-30T02:00:05Z",
+    },
+    syncOutcomeUnknown: true,
+    syncOutcomeUnknownMessage: "HTTP 409 (sync_outcome_unknown): Không thể xác định kết quả đồng bộ hiện tại; không tự chạy lại.",
+    nowMs: Date.parse("2026-11-30T02:00:10Z"),
+    pendingConflictsCount: 0,
+  });
+
+  assert.equal(state.syncOutcomeUnknown, true);
+  assert.equal(state.tone, "warn");
+  assert.equal(state.primaryAction, "check");
+  assert.match(state.headline, /Chưa xác định được kết quả.*không tự chạy lại/i);
+  assert.ok(state.technicalErrors.some((e) => e.includes("sync_outcome_unknown")));
+  assertNoJargon(`${state.headline} ${state.detail}`);
+});
+
+test("stale running job from crashed/other process switches from optimistic running to uncertain warn", () => {
+  const staleState = deriveVaultStatusDisplay({
+    tree: { collections: [], total_files: 3, total_chunks: 12, last_indexed_at: "2026-11-30T01:00:00Z" },
+    inspection: undefined,
+    inspectionError: false,
+    isCheckingDiff: false,
+    lastCheckedAt: null,
+    syncStatus: {
+      job_id: "job-crashed",
+      status: "running",
+      phase: "indexing",
+      current_file: "big.pdf",
+      processed_files: 1,
+      total_files: 5,
+      detail: "Đang đọc big.pdf",
+      result: null,
+      error: "",
+      started_at: "2026-11-30T01:00:00Z",
+      updated_at: "2026-11-30T01:00:05Z",
+    },
+    nowMs: Date.parse("2026-11-30T01:05:00Z"),
+    pendingConflictsCount: 0,
+  });
+
+  assert.equal(staleState.indexingKind, "running");
+  assert.equal(staleState.isRunningStale, true);
+  assert.equal(staleState.tone, "warn");
+  assert.equal(staleState.primaryAction, "check");
+  assert.match(staleState.headline, /chưa chắc chắn|không thấy tiến độ mới/i);
+  assertNoJargon(`${staleState.headline} ${staleState.detail}`);
+
+  const freshState = deriveVaultStatusDisplay({
+    tree: { collections: [], total_files: 3, total_chunks: 12, last_indexed_at: "2026-11-30T01:00:00Z" },
+    inspection: undefined,
+    inspectionError: false,
+    isCheckingDiff: false,
+    lastCheckedAt: null,
+    syncStatus: {
+      job_id: "job-live",
+      status: "running",
+      phase: "indexing",
+      current_file: "big.pdf",
+      processed_files: 1,
+      total_files: 5,
+      detail: "Đang đọc big.pdf",
+      result: null,
+      error: "",
+      started_at: "2026-11-30T01:00:00Z",
+      updated_at: "2026-11-30T01:00:20Z",
+    },
+    nowMs: Date.parse("2026-11-30T01:00:25Z"),
+    pendingConflictsCount: 0,
+  });
+
+  assert.equal(freshState.isRunningStale, false);
+  assert.equal(freshState.tone, "neutral");
+  assert.equal(freshState.primaryAction, "none");
+});
+
+test("BE sync status unknown and explicit interrupted never trigger auto-retry or green status", () => {
+  const unknownState = deriveVaultStatusDisplay({
+    tree: { collections: [], total_files: 3, total_chunks: 12, last_indexed_at: "2026-11-30T01:00:00Z" },
+    inspection: undefined,
+    inspectionError: false,
+    isCheckingDiff: false,
+    lastCheckedAt: null,
+    syncStatus: {
+      job_id: "job-unk",
+      status: "unknown",
+      phase: "indexing",
+      current_file: "",
+      processed_files: 2,
+      total_files: 5,
+      detail: "",
+      result: null,
+      error: "Process exited unexpectedly",
+      started_at: "2026-11-30T01:00:00Z",
+      updated_at: "2026-11-30T01:01:00Z",
+    },
+    pendingConflictsCount: 0,
+  });
+
+  assert.equal(unknownState.indexingKind, "unknown");
+  assert.equal(unknownState.tone, "warn");
+  assert.equal(unknownState.primaryAction, "check");
+  assert.equal(unknownState.syncOutcome, "unknown");
+  assert.match(unknownState.headline, /Chưa xác định được kết quả/i);
+  assertNoJargon(`${unknownState.headline} ${unknownState.detail}`);
+
+  const interruptedState = deriveVaultStatusDisplay({
+    tree: { collections: [], total_files: 3, total_chunks: 12, last_indexed_at: "2026-11-30T01:00:00Z" },
+    inspection: undefined,
+    inspectionError: false,
+    isCheckingDiff: false,
+    lastCheckedAt: null,
+    syncStatus: {
+      job_id: "job-interrupted",
+      status: "interrupted",
+      phase: "interrupted",
+      current_file: "",
+      processed_files: 2,
+      total_files: 5,
+      detail: "",
+      result: null,
+      error: "Worker terminated before commit",
+      started_at: "2026-11-30T01:00:00Z",
+      updated_at: "2026-11-30T01:01:00Z",
+    },
+    pendingConflictsCount: 0,
+  });
+
+  assert.equal(interruptedState.indexingKind, "failed");
+  assert.equal(interruptedState.tone, "destructive");
+  assert.equal(interruptedState.primaryAction, "check");
+  assert.equal(interruptedState.syncOutcome, "interrupted");
+  assert.match(interruptedState.headline, /gián đoạn/i);
+  assertNoJargon(`${interruptedState.headline} ${interruptedState.detail}`);
+});
+
+test("ApiError preserves HTTP 409 sync_outcome_unknown for non-retrying FE guard", () => {
+  const err409 = new ApiError(
+    "Không thể xác định kết quả đồng bộ hiện tại; không tự chạy lại.",
+    409,
+    "sync_outcome_unknown"
+  );
+  assert.equal(isSyncOutcomeUnknownError(err409), true);
+  assert.equal(err409 instanceof Error, true);
+
+  const err409NoCode = new ApiError("Conflict", 409, null);
+  assert.equal(isSyncOutcomeUnknownError(err409NoCode), true);
+
+  const err500 = new ApiError("Internal error", 500, "internal_error");
+  assert.equal(isSyncOutcomeUnknownError(err500), false);
+  assert.equal(isSyncOutcomeUnknownError(new Error("generic")), false);
 });
