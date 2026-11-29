@@ -82,7 +82,7 @@ class VerificationReport:
 
 def check_inline_citations(answer: str, citations: list[dict[str, Any]]) -> CodeCheckResult:
     """Check inline citations in `answer` using the common `CitationRef` resolver."""
-    cit_candidates = [raw for raw, _, _ in extract_citation_candidates(answer)]
+    cit_candidates = [raw for raw, _, _ in extract_citation_candidates(answer, citations)]
     if not cit_candidates:
         return CodeCheckResult(cited_count=0, matched_count=0, unmatched_labels=[])
 
@@ -120,7 +120,7 @@ def _select_prioritized_citations(
 
     cited_indices: set[int] = set()
     cited_with_digits: set[int] = set()
-    for raw_cit, start, end in extract_citation_candidates(answer):
+    for raw_cit, start, end in extract_citation_candidates(answer, citations):
         res = resolve_citation(raw_cit, citations)
         if not res.indices:
             continue

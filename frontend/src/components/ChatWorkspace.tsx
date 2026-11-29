@@ -169,24 +169,54 @@ function formatCitationLocation(c: CitationItem): string {
 }
 
 const KNOWN_CITATION_EXTS = [".pdf", ".md", ".txt", ".docx", ".xlsx", ".csv"];
-const STANDALONE_LOC_HINT_RE = /^(?:trang|page|dòng|dong|line|row|sheet|chunk)(?:\b|\d)/i;
+const STRUCTURAL_SPAN_RE = /^([^\d,\[\]|]+?)\s*#?\s*\d+(?:\s*[-–]\s*\d+)?$/;
+const TRAILING_SPAN_RE = /\s*#?\s*\d+(?:\s*[-–]\s*\d+)?$/;
 
-function isCitationBracketCandidate(inner: string): boolean {
+function extractEvidencePrefixes(citations: CitationItem[]): {
+  titles: Set<string>;
+  prefixes: Set<string>;
+} {
+  const titles = new Set<string>();
+  const prefixes = new Set<string>();
+  for (const c of citations) {
+    const title = (c.title ?? "").trim().toLowerCase();
+    if (title) titles.add(title);
+    const lbl = (c.label ?? "").trim();
+    if (!lbl) continue;
+    const loc = lbl.includes("|") ? lbl.slice(lbl.indexOf("|") + 1).trim() : lbl;
+    const spanPart = loc.includes(",") ? loc.slice(loc.lastIndexOf(",") + 1).trim() : loc;
+    const prefix = spanPart.replace(TRAILING_SPAN_RE, "").replace(/#$/, "").trim().toLowerCase();
+    if (prefix) prefixes.add(prefix);
+  }
+  return { titles, prefixes };
+}
+
+function isCitationBracketCandidate(
+  inner: string,
+  authority: { titles: Set<string>; prefixes: Set<string> }
+): boolean {
   if (inner.includes("|")) return true;
   const low = inner.toLowerCase();
   if (KNOWN_CITATION_EXTS.some((ext) => low.includes(ext))) return true;
-  return STANDALONE_LOC_HINT_RE.test(inner);
+  if (authority.titles.has(low)) return true;
+  const spanMatch = inner.match(STRUCTURAL_SPAN_RE);
+  if (spanMatch) {
+    const prefix = spanMatch[1].replace(/#$/, "").trim().toLowerCase();
+    return authority.prefixes.has(prefix);
+  }
+  return false;
 }
 
 function linkifyInlineCitations(markdown: string, citations: CitationItem[]): string {
   if (!citations.length || !markdown.includes("[")) return markdown;
+  const authority = extractEvidencePrefixes(citations);
   const codeSegments = markdown.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
   return codeSegments
     .map((seg, idx) => {
       if (idx % 2 === 1) return seg;
       return seg.replace(/\[([^\]\n]{3,160})\](?!\()/g, (full, rawInner: string) => {
         const clean = rawInner.trim();
-        if (!isCitationBracketCandidate(clean)) return full;
+        if (!isCitationBracketCandidate(clean, authority)) return full;
         const pipeIdx = clean.indexOf("|");
         const display = pipeIdx >= 0 ? clean.slice(pipeIdx + 1).trim() || clean : clean;
         return `[${display}](#cite-resolve:${encodeURIComponent(clean)})`;

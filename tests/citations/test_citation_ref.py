@@ -87,26 +87,35 @@ def _tab_cit(
 
 
 def test_parse_citation_ref_structures() -> None:
-    ref = parse_citation_ref("[doc.pdf | Trang 5]")
-    assert isinstance(ref, CitationRef)
+    raw_ref = parse_citation_ref("[doc.pdf | Trang 5]")
+    assert isinstance(raw_ref, CitationRef)
+    assert raw_ref.title == "doc.pdf"
+    assert raw_ref.loc_type == "span"
+    assert raw_ref.loc_prefix == "trang"
+    assert raw_ref.span_start == 5
+    assert raw_ref.span_end == 5
+
+    ev_pdf = [_pdf_cit("doc.pdf", 5, 99)]
+    ref = parse_citation_ref("[doc.pdf | Trang 5]", citations=ev_pdf)
     assert ref.title == "doc.pdf"
     assert ref.loc_type == "page"
     assert ref.span_start == 5
     assert ref.span_end == 5
 
-    short = parse_citation_ref("[Trang5]")
+    short = parse_citation_ref("[Trang5]", citations=ev_pdf)
     assert short.title is None
     assert short.loc_type == "page"
     assert short.span_start == 5
     assert short.span_end == 5
 
-    rng = parse_citation_ref("doc.pdf | Trang 5-99")
+    rng = parse_citation_ref("doc.pdf | Trang 5-99", citations=ev_pdf)
     assert rng.title == "doc.pdf"
     assert rng.loc_type == "page"
     assert rng.span_start == 5
     assert rng.span_end == 99
 
-    tab = parse_citation_ref("[BIEU_THUE.xlsx | Sheet BT2026, Dòng 8118]")
+    ev_tab = [_tab_cit("BIEU_THUE.xlsx", "BT2026", 8118)]
+    tab = parse_citation_ref("[BIEU_THUE.xlsx | Sheet BT2026, Dòng 8118]", citations=ev_tab)
     assert tab.title == "BIEU_THUE.xlsx"
     assert tab.loc_type == "tabular"
     assert tab.sheet_name == "BT2026"
@@ -370,3 +379,106 @@ def test_resolve_citation_handles_malformed_types_without_raising() -> None:
         assert res.indices == []
         assert res.primary_index is None
         assert res.evidence_refs == []
+
+
+def test_generic_evidence_resolution_across_languages_and_rejects_random_numbers() -> None:
+    # Japanese page citation format emitted by evidence (zero hard-coded words)
+    jp_pdf = {
+        "source_type": "chunk",
+        "chunk_id": 10,
+        "file_id": "fid-jp",
+        "title": "guide.pdf",
+        "rel_path": "docs/guide.pdf",
+        "label": "guide.pdf | ページ 5",
+        "page_start": 5,
+        "page_end": 5,
+        "content": "Content",
+    }
+    assert resolve_citation("[ページ 5]", [jp_pdf]).state == "resolved"
+    assert resolve_citation("[ページ5]", [jp_pdf]).state == "resolved"
+    assert resolve_citation("[guide.pdf | ページ 50]", [jp_pdf]).state == "invalid"
+    assert resolve_citation("[guide.pdf | ページ 5-99]", [jp_pdf]).state == "invalid"
+
+    # Two PDFs with non-VN/EN prefix -> ambiguous
+    jp_pdf_2 = {
+        **jp_pdf,
+        "file_id": "fid-jp2",
+        "title": "other.pdf",
+        "label": "other.pdf | ページ 2",
+        "page_start": 2,
+        "page_end": 2,
+    }
+    assert resolve_citation("[ページ 5]", [jp_pdf, jp_pdf_2]).state == "ambiguous"
+
+    # Arbitrary prefix or random number must NEVER match page 5
+    assert resolve_citation("[guide.pdf | Arbitrary 5]", [jp_pdf]).state == "invalid"
+    assert resolve_citation("[Figure 5]", [jp_pdf]).state == "invalid"
+    assert resolve_citation("[5]", [jp_pdf]).state == "invalid"
+
+    # Code-check ignores non-citation [Figure 5], accepts [ページ 5], flags [guide.pdf | Foo 5]
+    cc_ok = check_inline_citations("Xem [Figure 5] tại [ページ 5].", [jp_pdf])
+    assert (cc_ok.cited_count, cc_ok.matched_count, cc_ok.unmatched_labels) == (1, 1, [])
+    cc_bad = check_inline_citations("Xem [guide.pdf | Foo 5].", [jp_pdf])
+    assert (cc_bad.cited_count, cc_bad.matched_count, cc_bad.unmatched_labels) == (
+        1,
+        0,
+        ["guide.pdf | Foo 5"],
+    )
+
+    # French tabular & Spanish chunk & section labels
+    fr_tab = {
+        "source_type": "tabular",
+        "chunk_id": -42,
+        "file_id": "fid-fr",
+        "title": "tarifs.xlsx",
+        "rel_path": "tables/tarifs.xlsx",
+        "label": "tarifs.xlsx | Feuille T2026, Ligne 42",
+        "sheet_name": "T2026",
+        "row_index": 42,
+        "content": "Row 42",
+    }
+    assert resolve_citation("[tarifs.xlsx | Feuille T2026, Ligne 42]", [fr_tab]).state == "resolved"
+    assert resolve_citation("[tarifs.xlsx | Feuille T2026, Ligne 4]", [fr_tab]).state == "invalid"
+    assert resolve_citation("[tarifs.xlsx | Feuille T2026, Bogus 42]", [fr_tab]).state == "invalid"
+
+    es_chunk = {
+        "source_type": "chunk",
+        "chunk_id": 7,
+        "file_id": "fid-es",
+        "title": "notas.md",
+        "rel_path": "docs/notas.md",
+        "label": "notas.md | Bloque #7",
+        "content": "Nota",
+    }
+    assert resolve_citation("[notas.md | Bloque #7]", [es_chunk]).state == "resolved"
+    assert resolve_citation("[notas.md | Bloque #8]", [es_chunk]).state == "invalid"
+
+    sec_chunk = {
+        "source_type": "chunk",
+        "chunk_id": 9,
+        "file_id": "fid-sec",
+        "title": "manual.md",
+        "rel_path": "docs/manual.md",
+        "label": "manual.md | § 2.1 Overview",
+        "section_path": "§ 2.1 Overview",
+        "line_start": 10,
+        "line_end": 20,
+        "content": "Sec",
+    }
+    assert resolve_citation("[manual.md | § 2.1 Overview]", [sec_chunk]).state == "resolved"
+
+    # Minimal structured evidence payloads omitting "label" resolve cleanly without keywords
+    unlabeled_pdf = [{"title": "manual.pdf", "file_id": "f1", "page_start": 5, "page_end": 5}]
+    assert resolve_citation("Page 5", unlabeled_pdf).state == "resolved"
+    assert resolve_citation("[manual.pdf | Page 5]", unlabeled_pdf).state == "resolved"
+    assert resolve_citation("[5]", unlabeled_pdf).state == "invalid"
+    unlabeled_tab = [
+        {
+            "title": "rates.xlsx",
+            "file_id": "f2",
+            "source_type": "tabular",
+            "sheet_name": "Data",
+            "row_index": 2,
+        }
+    ]
+    assert resolve_citation("rates.xlsx | Sheet Data, Row 2", unlabeled_tab).state == "resolved"
