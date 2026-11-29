@@ -158,3 +158,47 @@
 1. **Nối `resolve_parent_context` vào `tabular_query.py`:** Nhánh Y giữ nguyên `tabular_query.py` theo ownership; TechLead nối `resolve_parent_context` sau merge để đóng 2 ca query trong `tests/acceptance/test_hierarchy.py`.
 2. **Differential mẫu thực tế (`BT2026`) & Controlled Re-index:** Chỉ thực hiện differential trên temp fixtures tổng hợp; chưa chạy trên dữ liệu thật hay re-index DB thật. Không bỏ đường Pha A khi chưa có differential trên mẫu thật và controlled re-index/rollback đã kiểm chứng.
 3. **Full `chat_engine.py` `full_doc` coverage & Live Browser E2E:** Cần BE cập nhật phía `chat_engine.py` cho `full_doc > 16` và QA kiểm thử E2E trên trình duyệt sau tích hợp.
+
+---
+
+## 11. Wave 3 — Đóng ADR-05 Parser, `scan_cap` & M6 Upgrade/Rollback Rehearsal (`fix/citation-coverage-hardening`)
+
+- **Base tích hợp Wave 3:** `f7b7ed3` (`f7b7ed3e2c8a5038a0150ca9ba8733be62e3eb90`)
+- **Các commit Wave 3:**
+  1. `9ba2325` (`9ba23250a763bedd8a049e61e5b8950f901c696f`): `fix(citations): make structural parser evidence-driven and ADR-05 agnostic`
+  2. `78ef4bb` (`78ef4bbd549fce1f596d966f4e7d08dbe72c209b`): `test(hierarchy): verify scan_cap missing root and old-to-new upgrade rollback rehearsal`
+  3. `d008972` (`d0089724fb2b4c04e5602ce4cd6788a9f2aba643`): `fix(citations): support unlabeled structured evidence payloads without keyword rules`
+
+### 11.1. Thay đổi Wave 3
+- **Đóng hard ADR-05 violation trong [citation_ref.py](../../../myrag/rag/citation_ref.py) & [verifier.py](../../../myrag/rag/verifier.py) & [ChatWorkspace.tsx](../../../frontend/src/components/ChatWorkspace.tsx):**
+  - Xóa toàn bộ regex phụ thuộc ngôn ngữ (`_PAGE_RE`, `_LINE_RE`, `_TABULAR_RE`, `_CHUNK_RE` ở BE và `STANDALONE_LOC_HINT_RE` ở FE). Không chuyển từ khóa sang config và không sửa/xóa test cũ.
+  - Thay bằng parser cấu trúc thuần (`_SPAN_RE`, `_parse_container_part`) kết hợp `_EvidenceAuthority` / `_build_evidence_authority(citations)` học ngữ pháp nhãn (`global_span_kinds`, `per_file_span_kinds`, `per_file_tabular_pairs`, `per_file_containers`, `known_titles`) trực tiếp từ danh sách `citations` trong lượt, kèm fallback theo trường cấu trúc (`unlabeled_file_kinds`, `unlabeled_title_kinds`, `unlabeled_global_kinds`) **chỉ khi** evidence lượt không phát trường `label` (bảo toàn compatibility với payload API tối giản ở `test_resolver_api_validation.py`).
+  - Nối `extract_citation_candidates(answer, citations)` vào `verifier.py` (`check_inline_citations`, `_select_prioritized_citations`) và `extractEvidencePrefixes(citations)` + `STRUCTURAL_SPAN_RE` vào `ChatWorkspace.tsx`.
+  - Xác nhận bằng test đa ngôn ngữ (`[ページ 5]`, `[tarifs.xlsx | Feuille T2026, Ligne 42]`, `[notas.md | Bloque #7]`, `[manual.md | § 2.1 Overview]`) lẫn negative cases (`[Figure 5]`, `[5]`, `[guide.pdf | Arbitrary 5]`, `[guide.pdf | Foo 5]`), đồng thời giữ toàn bộ behavior cũ (`[Trang 5]`/`[Trang5]`, ambiguity 2 PDF, `50 != 5`, dải lớn `5-999999999`, malformed types/HTTP API).
+- **`scan_cap` khi thiếu root (`test_hierarchy.py`):**
+  - Bổ sung `test_resolve_parent_context_missing_root_and_scan_cap_never_guesses_ancestors`: xác nhận dòng depth-1 không có root depth-0 dưới dòng note trả `[]` (không đoán note làm root), dòng depth-2 chỉ lấy tối đa cha thật depth-1 trong `scan_cap`, và trả `[]` khi `scan_cap` dừng trước cha thật.
+- **M6 Kiểm tra mẫu thực tế & Old -> New Upgrade / Rollback Rehearsal (`test_track_a_hierarchy.py`):**
+  - Kiểm tra repo gốc `D:/Learning_Programing/my-project/MyRAG/data/vault`: `Test-Path` trả `False` — mẫu `BT2026` thực tế không có sẵn trong workspace (`.myrag_index` chứa `page_cache`, `trees`, `myrag.duckdb`, `myrag.sqlite`, `myrag.sqlite-shm`, `myrag.sqlite-wal` được giữ nguyên vẹn). Không tự bịa dữ liệu `BT2026`.
+  - Thực hiện diễn tập đầy đủ `test_old_to_new_index_upgrade_reindex_and_rollback_rehearsal` trên temp Vault (`workbook.csv` chứa đồng thời cả 3 tên cột trùng metadata `row_index`, `parent_context`, `parent_row_index` + opening/interleaved notes + số âm `-10.5` + 32 siblings + `readme.md`):
+    1. Seed cặp index cũ `myrag.sqlite` + DuckDB table **thiếu cột `parent_row_index`** và mang giá trị `parent_context = "Opening note only"` từ logic cũ.
+    2. Sao lưu cặp `(myrag.sqlite, myrag.duckdb)` kèm SHA-256 trước nâng cấp.
+    3. Re-index có kiểm soát qua `VaultSync` → bảng mới có đủ `parent_row_index`, đổi tên cột người dùng (`row_index_2`, `parent_context_2`, `parent_row_index_2`), SQLite catalog cập nhật đủ cột, `ADJ (-10.5)` giữ `parent_row_index = None`, và 100% các dòng đạt parity giữa Pha A (`resolve_parent_context`) và Pha B (`parent_context`).
+    4. Rollback từ bản sao lưu → SHA-256 `(myrag.sqlite, myrag.duckdb)` khớp từng byte với snapshot cũ và truy vấn lại thấy schema cũ được phục hồi hoàn toàn.
+    5. SHA-256 của mọi file trong Vault giữ nguyên 100% trước và sau toàn bộ quy trình.
+
+### 11.2. Bằng chứng Validation Wave 3
+
+| Check | Command (cwd worktree `claude-y` / `frontend`) | Result | Evidence |
+|---|---|---|---|
+| Citation, Verifier, API & Acceptance Coverage | `pytest tests/citations/ tests/rag/test_verifier.py tests/acceptance/test_resolver_api_validation.py tests/acceptance/test_citation_coverage.py tests/acceptance/test_full_doc_stream_coverage.py -v` | PASS | `48 passed, 1 warning in 9.13s` |
+| Hierarchy `scan_cap`, TabularStore & M6 Upgrade/Rollback Rehearsal | `pytest tests/rag/test_hierarchy.py tests/ingest/test_track_a_hierarchy.py tests/db/test_tabular_store.py tests/ingest/test_track_a_tabular.py -v` | PASS | `9 passed in 16.65s` |
+| Full pytest suite | `pytest tests/ -q --tb=short` | PARTIAL (4 outside-ownership FAIL) | `4 failed, 153 passed, 1 warning in 145.87s`: 2 ca query `tests/acceptance/test_hierarchy.py` (chờ TechLead nối `tabular_query.py`) + 2 ca `query_planner` (`test_planner_sees_sheet_61`, `test_unified_query_planner_selects_mode_target_sheets_and_multi_source`) thuộc scope Q/X |
+| Ruff format & lint | `ruff format --check myrag tests` · `ruff check myrag tests` | PASS | `102 files already formatted` · `All checks passed!` |
+| Mypy typecheck | `mypy myrag` | PASS | `Success: no issues found in 54 source files` |
+| Frontend ESLint, TypeScript & Logic Test | `npm run lint` · `./node_modules/.bin/tsc --noEmit` · `node --test tests/verification.test.mjs` | PASS | ESLint exit 0 · `tsc` exit 0 · `tests 4, pass 4, fail 0` (sau commit code FE `9ba2325`) |
+| Frontend Next.js Build | `./node_modules/.bin/next build --webpack` | PASS | `Compiled successfully in 34.0s`, `Finished TypeScript in 11.7s`, static pages `5/5`, routes `/`, `/_not-found`, `/api/chat/stream` (sau `9ba2325`) |
+
+### 11.3. Open Gates & Bàn giao TechLead
+1. **Mẫu `BT2026` thực tế vắng mặt trong workspace (`data/vault` không tồn tại):** Khi Shinn/TechLead gắn Vault thật có `BT2026`, chạy lại differential Pha A/Pha B trên bản sao temp trước khi loại bỏ fallback Pha A.
+2. **Nối `resolve_parent_context` vào `tabular_query.py` và đóng 2 lỗi `query_planner`:** Nhánh Y giữ nguyên `tabular_query.py` và `query_planner.py` theo ranh giới ownership (`git diff --stat f7b7ed3..HEAD` chỉ gồm 6 file của Y).
+3. **Live Browser E2E:** Chưa chạy browser E2E với backend chạy thật ở wave này (đã khóa bằng `eslint`, `tsc --noEmit`, `next build --webpack`, `verification.test.mjs` và FastAPI `TestClient`).
