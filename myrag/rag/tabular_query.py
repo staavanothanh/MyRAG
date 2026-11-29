@@ -59,7 +59,7 @@ def _strip_sql_fences(raw_sql: str) -> str:
     return cleaned.rstrip(";").strip()
 
 
-def _validate_target_sql_sync(sql: str, allowed: set[str]) -> None:
+def _validate_target_sql_sync(sql: str, allowed: set[str]) -> str:
     """Parse SQL before execution; never bind external table functions or other tables."""
     try:
         with duckdb.connect(config={"enable_external_access": "false"}) as con:
@@ -88,18 +88,16 @@ def _validate_target_sql_sync(sql: str, allowed: set[str]) -> None:
             names = {name.casefold() for name in con.get_table_names(sql)}
             if len(names) != 1 or not names.issubset({name.casefold() for name in allowed}):
                 raise InvalidInputError("SQL must use exactly one selected sheet")
+            return next(iter(names))
     except duckdb.Error as exc:
         raise InvalidInputError("Invalid or unsupported SQL") from exc
 
 
-def _pick_target_sheet(sql: str, catalog: list[dict[str, Any]]) -> dict[str, Any]:
-    lowered = sql.lower()
-    ordered = sorted(catalog, key=lambda sh: len(str(sh["table_name"])), reverse=True)
-    for sheet in ordered:
-        tname = str(sheet["table_name"]).lower()
-        if re.search(rf"(?<![a-z0-9_]){re.escape(tname)}(?![a-z0-9_])", lowered):
+def _pick_target_sheet(table_name: str, catalog: list[dict[str, Any]]) -> dict[str, Any]:
+    for sheet in catalog:
+        if str(sheet["table_name"]).casefold() == table_name:
             return sheet
-    return catalog[0]
+    raise InvalidInputError("Validated table not found in catalog")
 
 
 def _build_header_labels(sheet: dict[str, Any]) -> dict[str, str]:
@@ -259,7 +257,7 @@ class TabularQueryEngine:
         last_err = ""
         allowed_tables = {str(sh["table_name"]) for sh in compact_catalog}
         try:
-            await asyncio.to_thread(_validate_target_sql_sync, sql, allowed_tables)
+            table_name = await asyncio.to_thread(_validate_target_sql_sync, sql, allowed_tables)
         except InvalidInputError as exc:
             return TabularLookupBundle(error=str(exc))
         try:
@@ -267,7 +265,7 @@ class TabularQueryEngine:
         except (InvalidInputError, DatabaseOperationError) as exc:
             last_err = str(exc)
             logger.warning("Tabular SQL failed (retrying 1x): {} | sql={}", exc, sql)
-            failed_sheet = _pick_target_sheet(sql, catalog)
+            failed_sheet = _pick_target_sheet(table_name, catalog)
             failed_schema = json.dumps(
                 {
                     "table_name": failed_sheet["table_name"],
@@ -289,7 +287,9 @@ class TabularQueryEngine:
             if repaired_sql:
                 sql = repaired_sql
                 try:
-                    await asyncio.to_thread(_validate_target_sql_sync, sql, allowed_tables)
+                    table_name = await asyncio.to_thread(
+                        _validate_target_sql_sync, sql, allowed_tables
+                    )
                     qres = await self.tabular_store.query_readonly(sql, max_rows=self.max_rows)
                     last_err = ""
                 except (InvalidInputError, DatabaseOperationError) as exc2:
@@ -303,7 +303,7 @@ class TabularQueryEngine:
         # 1x code-normalization retry if 0 rows returned on a specific dotted/undotted code query
         if not qres.rows and _CODE_TOKEN_RE.search(user_query) and "replace(" not in sql.lower():
             logger.info("Tabular SQL returned 0 rows (retrying code normalization): sql={}", sql)
-            chosen = _pick_target_sheet(sql, catalog)
+            chosen = _pick_target_sheet(table_name, catalog)
             chosen_schema = json.dumps(
                 {
                     "table_name": chosen["table_name"],
@@ -323,12 +323,15 @@ class TabularQueryEngine:
             retried_sql = await self._generate_sql(code_retry_prompt)
             if retried_sql:
                 try:
-                    await asyncio.to_thread(_validate_target_sql_sync, retried_sql, allowed_tables)
+                    retried_table = await asyncio.to_thread(
+                        _validate_target_sql_sync, retried_sql, allowed_tables
+                    )
                     retried_res = await self.tabular_store.query_readonly(
                         retried_sql, max_rows=self.max_rows
                     )
                     if retried_res.rows:
                         sql = retried_sql
+                        table_name = retried_table
                         qres = retried_res
                 except (InvalidInputError, DatabaseOperationError) as exc3:
                     logger.warning("Tabular code-normalization retry error: {}", exc3)
@@ -336,7 +339,7 @@ class TabularQueryEngine:
         if not qres.rows:
             return TabularLookupBundle(sql=sql, columns=qres.columns, rows=[])
 
-        target = _pick_target_sheet(sql, catalog)
+        target = _pick_target_sheet(table_name, catalog)
         header_map = _build_header_labels(target)
         evidences: list[TabularEvidence] = []
 

@@ -1,4 +1,22 @@
-# Backend hardening — wave 3 checkpoint
+# Backend hardening — review artifact cca3ac4
+
+## Review Spec và SQL adversarial
+
+- **Sai nguồn [đã sửa `b750ae9`]:** `claude-discuss.md` tiêu chí bắt buộc “Không trả số từ sai nguồn mà không báo” và Issue 2 yêu cầu đúng file/sheet/dòng. Ở `cca3ac4`, `myrag/rag/tabular_query.py` `_pick_target_sheet` quét chuỗi SQL thay vì bảng parser xác nhận: literal chứa tên bảng B khiến giá trị A gắn evidence B khi đảo catalog và cả hai sheet cùng target. Regression qua `TabularQueryEngine.query` trên workbook thật/DB tạm: RED 1 failed/1 passed; GREEN 2/2. Sau sửa, parser trả bảng đã validate cho mọi nhánh đầu/repair/normalization retry, không suy từ literal.
+- **Partial M5:** `claude-discuss.md` M5 đòi p50/p95 trên truy vấn thật; `route_metrics.py` và chat instrumentation là code/fixture, không phải benchmark thực. Chưa có số đo provider thật; giữ sequential, chưa quyết định router.
+- **Partial M6:** spec M6 đòi differential BT2026 và chỉ bỏ phase A khi khớp; `hierarchy.py:28-95` vẫn giữ phase A, `track_a_tabular.py:115-140` có parent pointer hai pha. Chưa có mẫu BT2026, chưa thể xác minh parity thực hoặc rollout index thật.
+- **Rủi ro chưa có nghiệm thu tải:** full-doc `chat_engine.py:833-837` gửi mọi safe chunk trong citations, bảo toàn denominator nhưng chưa có budget/kết quả đo payload lớn; không khẳng định sai spec hoặc an toàn tải.
+- **Scope creep:** không xác nhận độc lập. Review có chọn lọc, không thay thế Standards review của FE/QA.
+
+### Kiểm thử độc lập sau sửa
+- Cú pháp qualified schema/catalog, CTE shadowing, join/subquery vượt bảng, table function bị từ chối; CTE/subquery hợp lệ vẫn chạy: `tests/rag/test_backend_review_sql.py` qua engine public seam và DuckDB/fixture workbook thật ở thư mục tạm, hai thứ tự catalog.
+- `pytest tests/rag/test_backend_review_sql.py tests/rag/test_sheet_scope_sql.py tests/acceptance/test_public_scope_boundaries.py tests/acceptance/test_sql_scope.py tests/acceptance/test_sheet_identity.py -q --tb=short`: **58 passed 23.03s**, exit 0. Bao gồm public chat initial/repair sẵn có; chưa thêm test public chat cho lỗi literal mới.
+- `ruff check myrag tests`: exit 0. `mypy myrag`: exit 0, 55 files. Full suite, browser và live provider không chạy ở wave review này.
+- Giới hạn: schema/database-qualified SQL và table function cố tình fail-closed; không khẳng định bao phủ mọi cú pháp DuckDB. Không sửa Vault/index thật, không gọi provider, không merge main.
+
+## Trạng thái lịch sử wave 3 và wave 2
+
+Các checkpoint bên dưới không phản ánh các gate đã đóng tại `cca3ac4`.
 
 ## Wave 3 — 3659ad26859ff87f9aee3983a5c995cbbb40aecc
 - `file_ids=[]` bị từ chối trước khi retrieval; executor trực tiếp cũng từ chối scope rỗng. Không còn cắt danh sách sheet đã target ở ba sheet; giữ toàn bộ cột.
