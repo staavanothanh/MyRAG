@@ -1,5 +1,6 @@
 """Regression checks for safe, model-free Vault inspection."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -67,6 +68,35 @@ async def test_incomplete_scan_does_not_infer_deletion_or_call_embedding(tmp_pat
     assert inspected["pending_changes"] is None
     assert inspected["deleted"] == []
     report = await VaultSync(connector=incomplete, store=store, embedder=embedder).sync()
+    assert not report.scan_complete
+    assert report.deleted == 0
+    assert len(await store.list_vault_files()) == 1
+    assert len(embedder.calls) == calls
+
+
+@pytest.mark.asyncio
+async def test_root_replaced_during_scan_does_not_delete_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "first.md").write_text("original", encoding="utf-8")
+    store = LocalStore(tmp_path / "index" / "index.sqlite")
+    await store.initialize()
+    connector = LocalFolderConnector(vault)
+    embedder = FakeEmbeddingAdapter()
+    sync = VaultSync(connector=connector, store=store, embedder=embedder)
+    assert (await sync.sync()).added == 1
+    calls = len(embedder.calls)
+    original_walk = os.walk
+
+    def replace_root(*args, **kwargs):
+        vault.rename(tmp_path / "old-vault")
+        vault.mkdir()
+        return original_walk(*args, **kwargs)
+
+    monkeypatch.setattr(os, "walk", replace_root)
+    report = await sync.sync()
     assert not report.scan_complete
     assert report.deleted == 0
     assert len(await store.list_vault_files()) == 1

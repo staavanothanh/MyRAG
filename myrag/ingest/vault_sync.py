@@ -119,6 +119,14 @@ class LocalFolderConnector:
             )
             return discovered
 
+        try:
+            root_stat = self.vault_dir.stat()
+        except OSError:
+            self._last_scan = ScanDiagnostics(
+                complete=False, root_exists=False, errors=["Không thể xác định thư mục Vault"]
+            )
+            return discovered
+
         errors: list[str] = []
         skipped: list[str] = []
 
@@ -159,6 +167,15 @@ class LocalFolderConnector:
                     )
                 except (OSError, ValueError) as exc:
                     errors.append(f"Không thể đọc {fpath.name} ({type(exc).__name__})")
+        try:
+            final_root_stat = self.vault_dir.stat()
+            if self.vault_dir.resolve() != root_resolved or (
+                root_stat.st_dev,
+                root_stat.st_ino,
+            ) != (final_root_stat.st_dev, final_root_stat.st_ino):
+                errors.append("Thư mục Vault đã thay đổi trong khi quét")
+        except OSError:
+            errors.append("Không thể xác định thư mục Vault sau khi quét")
         self._last_scan = ScanDiagnostics(
             complete=not errors,
             root_exists=True,
