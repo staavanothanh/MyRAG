@@ -53,5 +53,20 @@ X: M1a red trước, M1b, M3 pha A, M5 instrumentation, M6 pha B. Y: M2 rồi M4
 ## Trạng thái
 
 - M0 baseline backend: DONE. ADR/plan được chuẩn bị bởi TechLead.
-- X/Y/Q: chuẩn bị giao đồng thời.
-- M5 số đo thật, M6 re-index thật và các hạng mục gated: chưa thực hiện.
+- Wave 1 đã tích hợp X → Y → Q tại `bc250191071775315777bcb6a64aa3bd1de2d4f4`; chưa merge main. Ba worktree worker đã fast-forward tới cùng artifact này.
+- TechLead tự chạy nhóm acceptance/citations/X regressions: 13 failed, 38 passed (31.95s). 13 lỗi gồm 8 sheet identity/scope và 5 hierarchy. Citation/coverage regression hiện xanh, chưa thay thế kiểm chứng full_doc/Inspector.
+- Full backend trên artifact này: 14 failed, 92 passed (74.33s). Ngoài 13 lỗi nói trên, test sync job cũ thất bại ở current_file; có sleep 20ms trong test, chưa kết luận race test hay regression source.
+- TechLead chạy ruff pass, mypy pass 52 files; frontend lint pass, 4 Node tests pass, npm run build mặc định Turbopack pass. Chưa browser E2E/live providers.
+- H2 không tái hiện qua ingest thật/temp DuckDB; không đổi naming hoặc re-index vì giả thuyết collision. H1 được chặn một phần nhưng làm cả 4 ca nguồn hợp lệ không ra evidence; unknown alias và giao scope rỗng vẫn có thể truy xuất rộng. M1 chưa nghiệm thu.
+- M5 instrumentation/số đo thật, M6 implementation/differential/re-index thật và các hạng mục gated: chưa hoàn tất.
+
+## Wave 2: sửa theo bằng chứng tích hợp
+
+Ownership dưới đây thay thế phân công cũ cho wave này; mọi người giữ worktree/branch hiện có, không sửa main, không sửa Vault/index thật hoặc đọc secret.
+
+- **BE Dev:** tập trung đóng M1 end-to-end. Sở hữu query_planner.py, tabular_query.py, chat_engine.py, sheet_ref.py, retrieval_budget.py và tests sheet/planner/full_doc mới. SheetRef frozen, S1..Sn adapter, target file giao user scope, unknown/ambiguous không fallback, SQL chỉ được đọc đúng bảng target (không chỉ đưa catalog hẹp vào prompt). Bổ sung full_doc coverage: không báo total chỉ theo 16 citation mẫu nếu đã sử dụng nhiều evidence hơn. Chưa tự làm hierarchy trong tabular_query.py; dành seam gọi helper do FE cung cấp cho bước tích hợp tiếp theo.
+- **FE Dev:** mở ownership backend cho M3/M6 độc lập: ingest/track_a_tabular.py, db/tabular_store.py, module rag/hierarchy.py mới, tests hierarchy/ingest mới; giữ ownership citation_ref.py/verifier.py/system_one.py/router chat/frontend. Không sửa tabular_query.py/chat_engine.py/store.py. Cung cấp `async resolve_parent_context(*, tabular_store, table_name, row, scan_cap=10000) -> list[str]` trong hierarchy.py; TechLead nối vào tabular_query sau merge. Pha A quét ngược theo depth, có cap, không radius; pha B 2-pass parent_row_index, note/orphan an toàn và generic. Differential fixture; mẫu BT2026 chỉ đọc nếu có, không commit nội dung tài liệu. Chưa được bỏ đường pha A nếu thiếu differential thực tế.
+- **QA:** sở hữu tests/acceptance và mở riêng tests/ingest/test_sync_jobs.py để chẩn đoán race bằng synchronization thay sleep, giữ đầy đủ assertion. Không sửa source. Bổ sung acceptance SQL vượt target, full_doc coverage >16 qua public stream, invalid resolver payload; xác minh M2/M4 trên artifact cố định. Báo Standards riêng với Spec; không đọc nhánh implementation chưa commit và không hạ test để xanh.
+- **TechLead:** giữ docs/contract/tích hợp; M5 chuyển TechLead sở hữu store.py, telemetry router và module route_metrics mới. Nối instrumentation chat_engine sau khi BE trả commit, không sửa đồng thời file của BE. Giữ sequential; chưa chọn ngưỡng tối ưu khi chưa có số đo thật.
+
+Điều kiện fan-in: BE đóng các ca M1, FE bàn giao helper + pha B, QA bàn giao regression/review. TechLead merge, nối helper và M5, chạy lại toàn bộ gate, rồi giao QA nghiệm thu artifact cuối. Báo cáo nhánh xanh không đồng nghĩa release-ready; hiện release HOLD.
