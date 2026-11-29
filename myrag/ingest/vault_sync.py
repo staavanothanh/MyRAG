@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import inspect
 import os
+import threading
 import time
 from collections.abc import Callable
 from contextlib import suppress
@@ -16,6 +17,7 @@ from loguru import logger
 from myrag.ai.embeddings import EmbeddingAdapter
 from myrag.db.store import LocalStore
 from myrag.db.tabular_store import TabularStore
+from myrag.exceptions import format_user_error
 from myrag.ingest.doc_tree import (
     build_document_tree,
     delete_tree_json,
@@ -51,6 +53,16 @@ class ScannedFile:
 
 
 @dataclass(slots=True)
+class ScanDiagnostics:
+    """Completeness and safety facts for a read-only source scan."""
+
+    complete: bool = True
+    root_exists: bool = True
+    errors: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class SyncReport:
     """Summary returned after syncing vault files with SQLite indices."""
 
@@ -61,6 +73,9 @@ class SyncReport:
     skipped: int = 0
     errors: list[str] = field(default_factory=list)
     duration_ms: float = 0.0
+    scan_complete: bool = True
+    scan_errors: list[str] = field(default_factory=list)
+    scan_skipped: list[str] = field(default_factory=list)
 
 
 class SourceConnector(Protocol):
@@ -68,6 +83,10 @@ class SourceConnector(Protocol):
 
     def scan(self) -> list[ScannedFile]:
         """Return metadata and SHA-256 digests for all discoverable vault files."""
+        ...
+
+    def scan_snapshot(self) -> tuple[list[ScannedFile], ScanDiagnostics]:
+        """Return the scan and its diagnostics from the same operation."""
         ...
 
     def read_bytes(self, rel_path: str) -> bytes:
@@ -80,43 +99,80 @@ class LocalFolderConnector:
 
     def __init__(self, vault_dir: Path) -> None:
         self.vault_dir = vault_dir
+        self._last_scan = ScanDiagnostics()
+        self._scan_lock = threading.Lock()
 
-    def ensure_dir(self) -> None:
-        self.vault_dir.mkdir(parents=True, exist_ok=True)
+    def scan_snapshot(self) -> tuple[list[ScannedFile], ScanDiagnostics]:
+        with self._scan_lock:
+            files = self.scan()
+            return files, self._last_scan
 
     def scan(self) -> list[ScannedFile]:
-        self.ensure_dir()
         discovered: list[ScannedFile] = []
-        for root, dirs, files in os.walk(self.vault_dir):
-            dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        root_resolved = self.vault_dir.resolve()
+        if not self.vault_dir.exists() or not self.vault_dir.is_dir():
+            self._last_scan = ScanDiagnostics(
+                complete=False,
+                root_exists=False,
+                errors=["Vault root does not exist or is not a directory"],
+            )
+            return discovered
+
+        errors: list[str] = []
+        skipped: list[str] = []
+
+        def on_error(exc: OSError) -> None:
+            errors.append(f"Không thể đọc một phần thư mục: {exc.filename or ''}")
+
+        for root, dirs, files in os.walk(self.vault_dir, followlinks=False, onerror=on_error):
+            linked_dirs = [d for d in dirs if (Path(root) / d).is_symlink()]
+            if linked_dirs:
+                errors.append("Không thể kiểm tra thư mục liên kết an toàn")
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in linked_dirs)
             for fname in sorted(files):
                 if fname.startswith(".") or fname.startswith("~$"):
                     continue
                 fpath = Path(root) / fname
-                if not fpath.is_file():
-                    continue
-                rel = fpath.relative_to(self.vault_dir).as_posix()
-                parts = rel.split("/")
-                collection = parts[0] if len(parts) > 1 else "root"
-                stat = fpath.stat()
-                digest = hashlib.sha256(fpath.read_bytes()).hexdigest()
-                discovered.append(
-                    ScannedFile(
-                        rel_path=rel,
-                        collection=collection,
-                        title=fpath.name,
-                        file_ext=fpath.suffix.lower(),
-                        sha256=digest,
-                        size_bytes=stat.st_size,
-                        mtime_ns=stat.st_mtime_ns,
+                try:
+                    resolved = fpath.resolve()
+                    if not resolved.is_relative_to(root_resolved):
+                        errors.append("Có liên kết nằm ngoài thư mục tài liệu")
+                        continue
+                    if not fpath.is_file():
+                        continue
+                    rel = fpath.relative_to(self.vault_dir).as_posix()
+                    parts = rel.split("/")
+                    collection = parts[0] if len(parts) > 1 else "root"
+                    stat = resolved.stat()
+                    digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+                    discovered.append(
+                        ScannedFile(
+                            rel_path=rel,
+                            collection=collection,
+                            title=resolved.name,
+                            file_ext=resolved.suffix.lower(),
+                            sha256=digest,
+                            size_bytes=stat.st_size,
+                            mtime_ns=stat.st_mtime_ns,
+                        )
                     )
-                )
+                except (OSError, ValueError) as exc:
+                    errors.append(f"Không thể đọc {fpath.name} ({type(exc).__name__})")
+        self._last_scan = ScanDiagnostics(
+            complete=not errors,
+            root_exists=True,
+            errors=errors,
+            skipped=skipped,
+        )
         return discovered
+
+    def scan_diagnostics(self) -> ScanDiagnostics:
+        return self._last_scan
 
     def read_bytes(self, rel_path: str) -> bytes:
         target = (self.vault_dir / rel_path).resolve()
         root_resolved = self.vault_dir.resolve()
-        if not str(target).startswith(str(root_resolved)):
+        if not target.is_relative_to(root_resolved):
             raise ValueError(f"Unsafe vault relative path: {rel_path}")
         return target.read_bytes()
 
@@ -170,7 +226,25 @@ class VaultSync:
         if on_progress is not None:
             with suppress(Exception):
                 on_progress("scanning", "", 0, 0, "Đang quét thư mục Vault...")
-        scanned = await asyncio.to_thread(self.connector.scan)
+        scanned, scan_diag = await asyncio.to_thread(self.connector.scan_snapshot)
+        if not scan_diag.complete or not scan_diag.root_exists:
+            report.scan_complete = False
+            report.scan_errors = list(scan_diag.errors)
+            report.scan_skipped = list(scan_diag.skipped)
+            report.errors.extend(scan_diag.errors)
+            report.errors.extend(scan_diag.skipped)
+            report.duration_ms = (time.perf_counter() - t0) * 1000.0
+            if on_progress is not None:
+                with suppress(Exception):
+                    on_progress(
+                        "failed",
+                        "",
+                        0,
+                        0,
+                        "Không thể kiểm tra đầy đủ thư mục Vault; dữ liệu cũ được giữ nguyên.",
+                    )
+            return report
+
         existing_rows = await self.store.list_vault_files()
         existing_by_path = {row["rel_path"]: row for row in existing_rows}
         scanned_paths = {sf.rel_path for sf in scanned}
@@ -185,7 +259,7 @@ class VaultSync:
         total_files = len(scanned)
         for idx, sf in enumerate(scanned, start=1):
             prev = existing_by_path.get(sf.rel_path)
-            if prev is not None and prev["sha256"] == sf.sha256:
+            if prev is not None and prev["sha256"] == sf.sha256 and prev["status"] == "indexed":
                 report.unchanged += 1
                 continue
 
@@ -202,6 +276,8 @@ class VaultSync:
             is_update = prev is not None
             try:
                 raw = await asyncio.to_thread(self.connector.read_bytes, sf.rel_path)
+                if hashlib.sha256(raw).hexdigest() != sf.sha256:
+                    raise ValueError("Tài liệu đã thay đổi trong khi cập nhật")
 
                 if sf.file_ext in TRACK_A_EXTENSIONS and self.tabular_store is not None:
                     await self._cleanup_old_tabular_tables(sf.rel_path)
@@ -388,8 +464,9 @@ class VaultSync:
                 else:
                     report.added += 1
             except Exception as exc:
-                logger.opt(exception=exc).error("VaultSync failed for {}: {}", sf.rel_path, exc)
-                report.errors.append(f"{sf.rel_path}: {exc}")
+                safe_error = format_user_error(exc)
+                logger.error("VaultSync failed for {}: {}", sf.rel_path, safe_error)
+                report.errors.append(f"{sf.rel_path}: {safe_error}")
 
         if on_progress is not None:
             with suppress(Exception):

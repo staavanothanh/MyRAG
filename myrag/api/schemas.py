@@ -42,6 +42,32 @@ class SyncJobStatusResponse(BaseModel):
     updated_at: str = ""
 
 
+class InspectionFileError(BaseModel):
+    rel_path: str
+    status: str
+
+
+class KnowledgeInspectionResponse(BaseModel):
+    checked_at: str
+    last_sync_status: str | None
+    last_sync_at: str | None
+    last_sync_errors: list[str]
+    scan_complete: bool
+    root_accessible: bool
+    scan_errors: list[str]
+    scan_skipped: list[str]
+    added: list[str]
+    modified: list[str]
+    deleted: list[str]
+    pending_changes: int | None
+    file_errors: list[InspectionFileError]
+    unsupported: list[str]
+    integrity: str
+    compatibility: str
+    conflict_coverage: str
+    generation: str | None
+
+
 class VaultFileItem(BaseModel):
     id: str
     rel_path: str

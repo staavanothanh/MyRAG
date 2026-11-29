@@ -396,6 +396,36 @@ class LocalStore:
         """List all indexed vault file manifest entries."""
         return await asyncio.to_thread(self._list_vault_files_sync)
 
+    def _put_maintenance_state_sync(self, key: str, value: dict[str, Any]) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO maintenance_state(key, value_json, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, "
+                    "updated_at=excluded.updated_at",
+                    (key, json.dumps(value, ensure_ascii=False), _utc_now_iso()),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def put_maintenance_state(self, key: str, value: dict[str, Any]) -> None:
+        await asyncio.to_thread(self._put_maintenance_state_sync, key, value)
+
+    def _get_maintenance_state_sync(self, key: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT value_json FROM maintenance_state WHERE key = ?", (key,)
+            ).fetchone()
+            return json.loads(row["value_json"]) if row else None
+        finally:
+            conn.close()
+
+    async def get_maintenance_state(self, key: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._get_maintenance_state_sync, key)
+
     def _get_vault_tree_sync(self) -> dict[str, Any]:
         conn = self._connect()
         try:

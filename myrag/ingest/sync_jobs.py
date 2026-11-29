@@ -101,7 +101,9 @@ class VaultSyncJobManager:
             processed_files=int(payload.get("processed_files", 0)),
             total_files=int(payload.get("total_files", 0)),
             detail=str(payload.get("detail", "")),
-            result=res_raw if (status == "completed" and res_raw) else None,
+            result=res_raw
+            if (status in {"completed", "completed_with_errors"} and res_raw)
+            else None,
             error=str(row.get("error_message", "")),
             started_at=str(row.get("created_at", "")),
             updated_at=str(row.get("updated_at", "")),
@@ -208,12 +210,18 @@ class VaultSyncJobManager:
                     len(report.errors),
                     " | ".join(report.errors[:3]),
                 )
+            outcome = "completed_with_errors" if report.errors else "completed"
+            detail = (
+                "Đã cập nhật một phần; có tài liệu chưa xử lý được."
+                if report.errors
+                else "Hoàn tất đồng bộ kho."
+            )
             now = _utc_now_iso()
             if self._snapshot is not None and self._snapshot.job_id == job_id:
-                self._snapshot.status = "completed"
+                self._snapshot.status = outcome
                 self._snapshot.phase = "completed"
                 self._snapshot.current_file = ""
-                self._snapshot.detail = "Hoàn tất đồng bộ kho."
+                self._snapshot.detail = detail
                 self._snapshot.result = result_dict
                 self._snapshot.updated_at = now
                 payload = {
@@ -229,7 +237,7 @@ class VaultSyncJobManager:
             await self.store.upsert_async_job(
                 job_id=job_id,
                 job_type=self._JOB_TYPE,
-                status="completed",
+                status=outcome,
                 payload=payload,
                 result=result_dict,
             )

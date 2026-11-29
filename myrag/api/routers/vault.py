@@ -12,12 +12,14 @@ from myrag.api.schemas import (
     DocumentTreeResponse,
     GDriveStatusResponse,
     GDriveSyncResponse,
+    KnowledgeInspectionResponse,
     SyncJobStatusResponse,
     SyncResponse,
     TabularPreviewResponse,
     VaultTreeResponse,
 )
 from myrag.exceptions import NotFoundError
+from myrag.ingest.knowledge_maintenance import KnowledgeMaintenance
 from myrag.ingest.sync_jobs import SyncJobSnapshot, VaultSyncJobManager
 
 router = APIRouter(prefix="/api/vault", tags=["vault"])
@@ -69,6 +71,28 @@ async def get_vault_tree(
     """List indexed collections and files for the left sidebar."""
     tree = await container.store.get_vault_tree()
     return VaultTreeResponse(**tree)
+
+
+@router.post("/inspect", response_model=KnowledgeInspectionResponse)
+async def inspect_vault(
+    container: AppContainer = Depends(get_container),
+) -> KnowledgeInspectionResponse:
+    """Inspect Vault changes without calling model providers."""
+    maintenance = KnowledgeMaintenance(
+        store=container.store, connector=container.vault_sync.connector
+    )
+    return KnowledgeInspectionResponse(**(await maintenance.inspect()))
+
+
+@router.get("/inspect", response_model=KnowledgeInspectionResponse | None)
+async def get_last_inspection(
+    container: AppContainer = Depends(get_container),
+) -> KnowledgeInspectionResponse | None:
+    maintenance = KnowledgeMaintenance(
+        store=container.store, connector=container.vault_sync.connector
+    )
+    result = await maintenance.last_inspection()
+    return KnowledgeInspectionResponse(**result) if result is not None else None
 
 
 @router.post("/sync/start", status_code=202, response_model=SyncJobStatusResponse)

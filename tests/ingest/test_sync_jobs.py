@@ -204,6 +204,13 @@ def test_vault_sync_async_api_endpoints(tmp_path: Path) -> None:
     )
 
     with TestClient(create_app(container)) as client:
+        assert client.get("/api/vault/inspect").json() is None
+        inspection = client.post("/api/vault/inspect")
+        assert inspection.status_code == 200
+        assert inspection.json()["added"] == ["notes/alpha.md"]
+        assert inspection.json()["compatibility"] == "unknown"
+        assert not embedder.calls
+        assert client.get("/api/vault/inspect").json() == inspection.json()
         idle = client.get("/api/vault/sync/status")
         assert idle.status_code == 200
         assert idle.json()["status"] == "idle"
@@ -259,8 +266,14 @@ async def test_sync_job_manager_logs_warnings_for_file_errors_and_errors_for_job
         )
         snap_warn = await mgr_warn.start_sync()
         done_warn = await mgr_warn.wait_for_current()
-        assert done_warn.status == "completed"
+        assert done_warn.status == "completed_with_errors"
         assert any(snap_warn.job_id in msg and "docs/bad.pdf" in msg for msg in captured_warn)
+        persisted = await VaultSyncJobManager(
+            store=store,
+            vault_sync=_PartialErrorVaultSync(),  # type: ignore[arg-type]
+        ).get_status()
+        assert persisted.status == "completed_with_errors"
+        assert persisted.result is not None
 
         mgr_err = VaultSyncJobManager(
             store=store,

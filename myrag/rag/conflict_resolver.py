@@ -65,7 +65,11 @@ class ConflictResolver:
 
     async def preview_pending_diff(self) -> PendingDiffPreview:
         """Tier 1 deterministic Vault vs SQLite manifest diff without invoking models."""
-        scanned = await asyncio.to_thread(self.vault_sync.connector.scan)
+        scanned, diagnostics = await asyncio.to_thread(self.vault_sync.connector.scan_snapshot)
+        if not diagnostics.complete or not diagnostics.root_exists:
+            from myrag.exceptions import FileOperationError
+
+            raise FileOperationError("Không thể kiểm tra đầy đủ thư mục tài liệu.")
         existing_rows = await self.store.list_vault_files()
         existing_by_path = {row["rel_path"]: row for row in existing_rows}
         scanned_paths = {sf.rel_path for sf in scanned}
