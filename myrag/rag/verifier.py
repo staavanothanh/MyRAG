@@ -6,11 +6,11 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from myrag.ai.system_one import Chot3JudgeScores, SystemOneJudge
+from myrag.ai.system_one import CHOT3_MAX_EVIDENCE_ITEMS, Chot3JudgeScores, SystemOneJudge
 from myrag.db.store import LocalStore
+from myrag.rag.citation_ref import extract_citation_candidates, resolve_citation
 
-# Match bracketed citations like [doc.pdf | Trang 3] without matching markdown links [text](url)
-_BRACKET_CIT_RE = re.compile(r"\[([^\]\n]{3,160})\](?!\()")
+_NUM_TOKEN_RE = re.compile(r"\d+(?:[.,]\d+)*")
 
 
 @dataclass(slots=True)
@@ -23,6 +23,28 @@ class CodeCheckResult:
 
 
 @dataclass(slots=True)
+class VerificationCoverage:
+    """Explicit coverage accounting for Chốt 3 semantic verification."""
+
+    checked: int
+    total: int
+    answer_checked_chars: int
+    answer_total_chars: int
+
+    @property
+    def is_complete(self) -> bool:
+        return self.checked == self.total and self.answer_checked_chars >= self.answer_total_chars
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "checked": self.checked,
+            "total": self.total,
+            "answer_checked_chars": self.answer_checked_chars,
+            "answer_total_chars": self.answer_total_chars,
+        }
+
+
+@dataclass(slots=True)
 class VerificationReport:
     """Final Chốt 3 status emitted via SSE `verification` event and persisted."""
 
@@ -31,6 +53,7 @@ class VerificationReport:
     reason: str
     code_check: CodeCheckResult
     s1_scores: Chot3JudgeScores | None = None
+    coverage: VerificationCoverage | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -52,63 +75,84 @@ class VerificationReport:
                 "latency_ms": round(self.s1_scores.latency_ms, 2),
                 "model": self.s1_scores.model,
             }
+        if self.coverage is not None:
+            payload["coverage"] = self.coverage.to_dict()
         return payload
 
 
 def check_inline_citations(answer: str, citations: list[dict[str, Any]]) -> CodeCheckResult:
-    """Check inline `[Title | Location]` tags in `answer` against actual `citations`."""
-    raw_brackets = _BRACKET_CIT_RE.findall(answer)
-    # Only evaluate brackets that look like source citations (contain `|` or `.ext`)
-    cit_candidates = [
-        b.strip()
-        for b in raw_brackets
-        if "|" in b
-        or any(ext in b.lower() for ext in (".pdf", ".md", ".txt", ".docx", ".xlsx", ".csv"))
-    ]
+    """Check inline citations in `answer` using the common `CitationRef` resolver."""
+    cit_candidates = [raw for raw, _, _ in extract_citation_candidates(answer)]
     if not cit_candidates:
         return CodeCheckResult(cited_count=0, matched_count=0, unmatched_labels=[])
-
-    known_labels = {str(c.get("label", "")).strip().lower() for c in citations}
-    known_titles = {str(c.get("title", "")).strip().lower() for c in citations}
 
     matched = 0
     unmatched: list[str] = []
     for raw_cit in cit_candidates:
-        low = raw_cit.lower()
-        if low in known_labels:
+        resolution = resolve_citation(raw_cit, citations)
+        if resolution.state == "resolved":
             matched += 1
-            continue
-        title_part = raw_cit.split("|", 1)[0].strip().lower()
-        if title_part in known_titles:
-            # Verify any cited page or row number exists for that title if numbers are given
-            nums_in_cit = re.findall(r"\b\d+\b", raw_cit.split("|", 1)[1] if "|" in raw_cit else "")
-            matching_rows = [
-                c for c in citations if str(c.get("title", "")).strip().lower() == title_part
-            ]
-            if not nums_in_cit or any(
-                any(
-                    num
-                    in {
-                        str(c.get("page_start")),
-                        str(c.get("page_end")),
-                        str(c.get("line_start")),
-                        str(c.get("line_end")),
-                        str(c.get("row_index")),
-                        *re.findall(r"\b\d+\b", str(c.get("label", ""))),
-                    }
-                    for num in nums_in_cit
-                )
-                for c in matching_rows
-            ):
-                matched += 1
-                continue
-        unmatched.append(raw_cit)
+        else:
+            unmatched.append(raw_cit)
 
     return CodeCheckResult(
         cited_count=len(cit_candidates),
         matched_count=matched,
         unmatched_labels=unmatched,
     )
+
+
+def _citation_text(cit: dict[str, Any]) -> str:
+    if cit.get("content") is not None:
+        return str(cit["content"])
+    return str(cit.get("excerpt") or "")
+
+
+def _select_prioritized_citations(
+    answer: str,
+    citations: list[dict[str, Any]],
+    *,
+    max_items: int = CHOT3_MAX_EVIDENCE_ITEMS,
+) -> list[dict[str, Any]]:
+    """Select up to `max_items` citations, prioritizing cited claims with numbers."""
+    if len(citations) <= max_items:
+        return list(citations)
+
+    cited_indices: set[int] = set()
+    cited_with_digits: set[int] = set()
+    for raw_cit, start, end in extract_citation_candidates(answer):
+        res = resolve_citation(raw_cit, citations)
+        if not res.indices:
+            continue
+        before = answer[max(0, start - 140) : start]
+        after = answer[end : min(len(answer), end + 40)]
+        has_digits = any(ch.isdigit() for ch in (before + after))
+        for idx in res.indices:
+            cited_indices.add(idx)
+            if has_digits:
+                cited_with_digits.add(idx)
+
+    answer_nums = set(_NUM_TOKEN_RE.findall(answer))
+
+    def _priority_key(
+        idx_and_cit: tuple[int, dict[str, Any]],
+    ) -> tuple[int, int, int, int, int, int]:
+        idx, cit = idx_and_cit
+        text = _citation_text(cit)
+        num_overlap = sum(1 for tok in answer_nums if tok in text) if answer_nums else 0
+        has_digits = 1 if any(ch.isdigit() for ch in text) else 0
+        is_tabular = 1 if cit.get("source_type") == "tabular" else 0
+        return (
+            1 if idx in cited_with_digits else 0,
+            1 if idx in cited_indices else 0,
+            num_overlap,
+            is_tabular,
+            has_digits,
+            -idx,
+        )
+
+    ranked = sorted(enumerate(citations), key=_priority_key, reverse=True)
+    return [cit for _, cit in ranked[:max_items]]
 
 
 class AnswerVerifier:
@@ -136,18 +180,24 @@ class AnswerVerifier:
     ) -> VerificationReport:
         active_risk = self.risk_threshold if risk_threshold is None else risk_threshold
         code_res = check_inline_citations(answer, citations)
-        tabular_cits = [c for c in citations if c.get("source_type") == "tabular"][:8]
-        chunk_cits = [c for c in citations if c.get("source_type") != "tabular"][:16]
-        balanced_cits = [*tabular_cits, *chunk_cits][:16]
+        selected_cits = _select_prioritized_citations(
+            answer, citations, max_items=CHOT3_MAX_EVIDENCE_ITEMS
+        )
         total_budget = 12_800
-        excerpt_limit = min(3600, max(750, total_budget // max(1, len(balanced_cits))))
-        evidence_items = [
-            {
-                "label": str(c.get("label", "")),
-                "excerpt": str(c.get("content", ""))[:excerpt_limit],
-            }
-            for c in balanced_cits
-        ]
+        excerpt_limit = min(3600, max(750, total_budget // max(1, len(selected_cits))))
+        evidence_items: list[dict[str, str]] = []
+        checked_citations = 0
+        for c in selected_cits:
+            raw_content = _citation_text(c)
+            excerpt = raw_content[:excerpt_limit]
+            if len(raw_content) <= excerpt_limit:
+                checked_citations += 1
+            evidence_items.append(
+                {
+                    "label": str(c.get("label", "")),
+                    "excerpt": excerpt,
+                }
+            )
 
         # Strict fail-loud: let RateLimitError / ExternalServiceError bubble to caller
         s1_scores = await self.judge.verify_answer_and_citations(
@@ -155,6 +205,12 @@ class AnswerVerifier:
             evidence_items=evidence_items,
             answer=answer,
             has_matched_citations=(code_res.matched_count > 0 and not code_res.unmatched_labels),
+        )
+        coverage = VerificationCoverage(
+            checked=checked_citations,
+            total=len(citations),
+            answer_checked_chars=s1_scores.answer_checked_chars,
+            answer_total_chars=s1_scores.answer_total_chars,
         )
 
         if code_res.unmatched_labels:
@@ -167,6 +223,15 @@ class AnswerVerifier:
             status = "caution"
             final_risk = s1_scores.risk
             reason = "System One cảnh báo một phần khẳng định chưa đủ căn cứ vững chắc."
+        elif not coverage.is_complete:
+            status = "caution"
+            final_risk = s1_scores.risk
+            reason = (
+                "Mới đối chiếu một phần: "
+                f"đã kiểm ngữ nghĩa {coverage.checked}/{coverage.total} trích dẫn "
+                f"và {coverage.answer_checked_chars}/{coverage.answer_total_chars} "
+                "ký tự câu trả lời."
+            )
         else:
             status = "verified"
             final_risk = s1_scores.risk
@@ -186,6 +251,7 @@ class AnswerVerifier:
                 "status": status,
                 "risk": final_risk,
                 "unmatched_citations": code_res.unmatched_labels,
+                "coverage": coverage.to_dict(),
             },
         )
 
@@ -195,4 +261,5 @@ class AnswerVerifier:
             reason=reason,
             code_check=code_res,
             s1_scores=s1_scores,
+            coverage=coverage,
         )

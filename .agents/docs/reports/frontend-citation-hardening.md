@@ -1,0 +1,127 @@
+# Báo cáo triển khai Frontend & Citation Hardening (Nhánh Y: M2 + M4)
+
+- **Branch:** `fix/citation-coverage-hardening`
+- **Worktree:** `D:/Learning_Programing/my-project/MyRAG-worktrees/claude-y`
+- **Implementation Commit:** `8120501` (`8120501500936a8870caff65903bdb0e3d824b4d`)
+- **Contract tham chiếu:** [technical-delivery-claude-plan.md](../technical-delivery-claude-plan.md) · [ADR-0009](../adrs/0009-evidence-identity-budget-coverage.md) · [discuss4.md](../discuss4.md) (mục 3)
+
+---
+
+## 1. Kết quả (What / Why / How)
+
+- **M2 — `CitationRef` & Resolver chung (`POST /api/chat/resolve-citation`):**
+  - Tạo [citation_ref.py](../../../myrag/rag/citation_ref.py) định nghĩa `CitationRef` (frozen dataclass), `CitationResolution`, parser cấu trúc và `resolve_citation(label, citations)` kiểm bằng chứng theo lượt hiện tại (O(K log K) gộp khoảng, không bung range, không đọc Vault/DB).
+  - Hỗ trợ `[Trang 5]`/`[Trang5]` resolve khi có đúng 1 PDF trong bằng chứng lượt; trả `ambiguous` khi có >= 2 PDF; từ chối `50 != 5` và dải `5-99` (`invalid`); thuộc tính mọi kết quả đều là tập con của `citations`.
+  - Hợp nhất `check_inline_citations` trong [verifier.py](../../../myrag/rag/verifier.py) và bổ sung endpoint `POST /api/chat/resolve-citation` trong [chat.py](../../../myrag/api/routers/chat.py).
+  - Trên Frontend, xóa bỏ hoàn toàn heuristic `findMatchingCitationIndex` khỏi [ChatWorkspace.tsx](../../../frontend/src/components/ChatWorkspace.tsx); mọi click vào inline citation đều gọi `myragApi.resolveCitation` ([api.ts](../../../frontend/src/lib/api.ts), [page.tsx](../../../frontend/src/app/page.tsx)), và [CitationInspector.tsx](../../../frontend/src/components/CitationInspector.tsx) hiển thị banner cảnh báo khi trích dẫn `ambiguous`.
+- **M4 — Chốt 3 Coverage, ưu tiên 16 trích dẫn & UI thận trọng:**
+  - `system_one.py` bổ sung `CHOT3_MAX_EVIDENCE_ITEMS = 16`, `CHOT3_MAX_ANSWER_CHARS = 4000`, và ghi nhận `answer_checked_chars`, `answer_total_chars` trên `Chot3JudgeScores` (giữ nguyên hành vi fail-loud khi `RateLimitError`/`ExternalServiceError`).
+  - `verifier.py` chạy `check_inline_citations` trên toàn bộ `citations`, ưu tiên chọn tối đa 16 trích dẫn theo claim có số liệu / trích dẫn inline / trùng token số để gửi System One, và tính `VerificationCoverage {checked, total, answer_checked_chars, answer_total_chars}`. Trích dẫn bị cắt excerpt (`len > excerpt_limit`) hoặc câu trả lời bị cắt (`> 4000` ký tự) không được tính covered và **bắt buộc** giữ `status = "caution"` (không bao giờ trả `"verified"`).
+  - Thêm [verification.ts](../../../frontend/src/lib/verification.ts) và cập nhật `VerificationBadge` trong `ChatWorkspace.tsx`: hiển thị `"Mới đối chiếu một phần"` (màu gold/clay, **không xanh**) khi `coverage` chưa đủ hoặc khi dữ liệu legacy thiếu `coverage` (`status === "verified"` không có `coverage`).
+
+---
+
+## 2. User Flow và UI State
+
+- **Entry point:** Giao diện chat chính `/` ([page.tsx](../../../frontend/src/app/page.tsx), [ChatWorkspace.tsx](../../../frontend/src/components/ChatWorkspace.tsx), [CitationInspector.tsx](../../../frontend/src/components/CitationInspector.tsx)).
+- **Happy path:**
+  1. Người dùng đặt câu hỏi → nhận SSE `citations` + `verification` (bao gồm `coverage`).
+  2. Khi click vào inline citation (VD `[doc.pdf | Trang 5]` hoặc `[Trang 5]`), FE gọi `POST /api/chat/resolve-citation` với `{label, citations}` của lượt đó.
+  3. Nếu `state === "resolved"`, mở Inspector tại `primary_index`. Nếu `state === "ambiguous"`, mở danh sách ứng viên kèm `toast.warning` và banner cảnh báo mơ hồ. Nếu `state === "invalid"`, giữ nguyên Inspector và báo `toast.warning`.
+  4. Huy hiệu đối chiếu chỉ hiện xanh `"Đã đối chiếu nguồn"` khi `status === "verified"` và `coverage` phủ đủ `checked >= total` lẫn `answer_checked_chars >= answer_total_chars`.
+- **Loading state:** `status === "verifying"` hiển thị `"Đang kiểm tra nguồn…"`. Khi resolve citation đang chạy, `resolveSeqRef` bỏ qua response cũ nếu người dùng click nhanh liên tiếp.
+- **Empty state:** Khi `citations` rỗng, `resolve_citation` trả `invalid` (`indices: []`, `evidence_refs: []`) và markdown không biến ngoặc thành link giả.
+- **Error/recovery state:** Nếu `POST /api/chat/resolve-citation` lỗi HTTP/network, FE báo `toast.error` và **không** fallback về regex đoán cục bộ. Lỗi System One ở Chốt 3 vẫn bubble ở `AnswerVerifier.verify`.
+- **Responsive behavior:** Huy hiệu `"Mới đối chiếu một phần"` dùng `inline-flex items-center`, wrap tự nhiên trong hàng metadata dưới câu trả lời ở cả mobile lẫn desktop; banner `ambiguityNotice` nằm trong container `overflow-y-auto` của Inspector (`fixed inset-0` trên mobile, panel bên phải trên desktop).
+
+---
+
+## 3. File đã thay đổi
+
+| File | Thay đổi | Lý do |
+|---|---|---|
+| `myrag/rag/citation_ref.py` | Added | Typed `CitationRef`, parser và `resolve_citation` dùng chung BE/FE |
+| `myrag/rag/verifier.py` | Modified | Dùng resolver chung cho toàn bộ citations, ưu tiên 16 claim số liệu, tính `VerificationCoverage` và chặn `verified` khi thiếu độ phủ |
+| `myrag/ai/system_one.py` | Modified | Ghi nhận `answer_checked_chars` / `answer_total_chars` tại Chốt 3 (`4000` ký tự) |
+| `myrag/api/routers/chat.py` | Modified | Thêm `POST /api/chat/resolve-citation` chỉ đối chiếu evidence của lượt |
+| `frontend/src/lib/api.ts` | Modified | Thêm `VerificationCoverage`, `ResolveCitationResponse` và `myragApi.resolveCitation` |
+| `frontend/src/lib/verification.ts` | Added | State machine huy hiệu kiểm chứng phân biệt `verified` / `partial` / `legacy_unverified_coverage` / `caution` / `error` |
+| `frontend/src/components/ChatWorkspace.tsx` | Modified | Bỏ regex đoán index cục bộ, nối click inline citation qua BE resolver, hiển thị badge `"Mới đối chiếu một phần"` |
+| `frontend/src/components/CitationInspector.tsx` | Modified | Thêm `ambiguityNotice` banner khi trích dẫn khớp nhiều tài liệu |
+| `frontend/src/app/page.tsx` | Modified | Xử lý `handleResolveCitation` bất đồng bộ với `resolveSeqRef` |
+| `tests/citations/test_citation_ref.py` | Added | Unit, property (200 ca subset), regression và API endpoint test cho M2 |
+| `tests/citations/test_verification_coverage.py` | Added | Test >16 citations, >4000 chars, excerpt cắt, System One error bubble, SSE + persisted old/new |
+| `tests/ai/test_system_one.py` | Modified | Test `answer_checked_chars` / `answer_total_chars` trong Chốt 3 |
+| `frontend/tests/verification.test.mjs` | Added | Unit test state machine badge cho full, legacy missing coverage, partial và caution |
+
+*(Không sửa `chat_engine.py`, `store.py`, `tabular_*`, `query_planner.py`, `track_a_tabular.py`, `telemetry.py`, `schemas.py`, `package-lock.json`, `tests/acceptance`.)*
+
+---
+
+## 4. Thiết kế Component và State
+
+- **Backend seam:** `resolve_citation(label, citations)` là pure function trên `Sequence[dict[str, Any]]`, dùng chung cho `check_inline_citations` (tất cả citations) và `POST /api/chat/resolve-citation`. Khoảng trang/dòng được gộp bằng `_merge_intervals` rồi kiểm tra containment trong `O(K log K)` nên dải `5-999999999` không gây cấp phát hay treo CPU.
+- **Frontend state ownership:** `inspectorState` (cùng `ambiguityNotice`) và `resolveSeqRef` thuộc `HomePage` ([page.tsx](../../../frontend/src/app/page.tsx)); `ChatWorkspace` stateless với resolver, chỉ phát sự kiện `onResolveCitation(citations, rawLabel)`.
+- **Derived display:** `getVerificationDisplay(verification)` là pure function suy diễn trạng thái hiển thị trực tiếp từ `verification` lúc render, không nhân bản state trong `useEffect`.
+
+---
+
+## 5. Tích hợp API / Contract
+
+- **Endpoint mới:** `POST /api/chat/resolve-citation`
+  - Request: `{ "label": string, "citations": CitationItem[] }`
+  - Response: `{ "state": "resolved" | "ambiguous" | "invalid", "indices": number[], "primary_index": number | null, "evidence_refs": CitationItem[], "parsed": object | null, "reason": string }`
+  - Auth/Security: Đi qua `security_gate_middleware` (`/api/chat/*`), không truy vấn SQLite/DuckDB/Vault nên không cấp quyền đọc file ngoài evidence của lượt.
+- **SSE `verification` & persisted metadata (additive):**
+  - Giữ nguyên `status: "verified" | "caution"`, `risk`, `reason`, `code_check`, `s1_scores`.
+  - Thêm `coverage: { "checked": number, "total": number, "answer_checked_chars": number, "answer_total_chars": number }`.
+  - Dữ liệu cũ thiếu `coverage` vẫn decode bình thường và được UI render thận trọng (`"Mới đối chiếu một phần"`).
+
+---
+
+## 6. Red / Green Evidence (Test-First)
+
+- **M2 RED:** `pytest tests/citations/test_citation_ref.py -v` trước khi tạo `myrag/rag/citation_ref.py` → `ERROR collecting tests/citations/test_citation_ref.py: ModuleNotFoundError: No module named 'myrag.rag.citation_ref'`.
+- **M2 GREEN:** Sau khi cài đặt `citation_ref.py`, `verifier.py`, `chat.py` → `13 passed in 7.69s` (gồm 6 test mới trong `test_citation_ref.py`, 5 test `test_verifier.py`, 2 test `test_api_vertical_slice.py`).
+- **M4 RED:** `pytest tests/citations/test_verification_coverage.py tests/ai/test_system_one.py -v` trước khi cài đặt coverage → `ImportError: cannot import name 'CHOT3_MAX_ANSWER_CHARS' from 'myrag.ai.system_one'`.
+- **M4 GREEN:** Sau khi cài đặt `system_one.py`, `verifier.py` → `25 passed in 13.98s` (nhóm liên quan), sau đó full suite `67 passed in 79.93s`.
+
+---
+
+## 7. Test và Command Validation
+
+*(Chú ý: trong worktree, `PYTHONPATH` được đặt về root worktree để tránh `.pth` editable của `.venv` trỏ sang repo gốc; `frontend/node_modules` dùng NTFS junction trỏ an toàn sang `MyRAG/frontend/node_modules`.)*
+
+| Check | Command | Result | Evidence |
+|---|---|---|---|
+| Relevant pytest (M2+M4+API+Tree) | `D:/Learning_Programing/my-project/MyRAG/.venv/Scripts/python.exe -m pytest tests/citations/ tests/rag/test_verifier.py tests/ai/test_system_one.py tests/api/test_api_vertical_slice.py tests/rag/test_tree_navigator.py -v` | PASS | `25 passed, 1 warning in 13.98s` |
+| Full pytest suite | `D:/Learning_Programing/my-project/MyRAG/.venv/Scripts/python.exe -m pytest tests/ -q` | PASS | `67 passed, 1 warning in 79.93s` |
+| Ruff lint (repo-wide) | `D:/Learning_Programing/my-project/MyRAG/.venv/Scripts/python.exe -m ruff check myrag tests` | PASS | `All checks passed!` |
+| Mypy typecheck (repo-wide) | `D:/Learning_Programing/my-project/MyRAG/.venv/Scripts/python.exe -m mypy myrag` | PASS | `Success: no issues found in 51 source files` |
+| Frontend verification logic | `node --test tests/verification.test.mjs` (cwd `frontend/`) | PASS | `tests 4, pass 4, fail 0` |
+| Frontend ESLint | `npm run lint` (cwd `frontend/`) | PASS | `eslint src/` exit 0 |
+| Frontend TypeScript | `./node_modules/.bin/tsc --noEmit` (cwd `frontend/`) | PASS | Exit 0 |
+| Frontend Next.js build | `./node_modules/.bin/next build --webpack` (cwd `frontend/`) | PASS | `Compiled successfully in 28.8s`, static pages `5/5`, routes `/`, `/_not-found`, `/api/chat/stream` |
+
+---
+
+## 8. Re-anchor `discuss4.md` mục 3 & Giới hạn đã biết
+
+- Đã đối chiếu lại `discuss4.md` mục 3 sau M2 và M4:
+  - Đánh đổi 1 (nối tiếp Chốt 1 → Planner), Đánh đổi 2 (>60 sheets), Đánh đổi 3 (phân cấp Excel) nằm ngoài phạm vi Y, không chạm router hay map-reduce.
+  - Đánh đổi 4 (>16 trích dẫn / >4000 ký tự) xử lý bằng ưu tiên claim số liệu + `coverage` + nhãn `"Mới đối chiếu một phần"` (không dùng map-reduce Chốt 3).
+  - Đánh đổi 5 (`[Trang X]` thiếu tên file) xử lý bằng `CitationRef` + resolver chung.
+- **Chưa chạy live browser E2E với backend chạy thật** (chỉ verify bằng `tsc --noEmit`, `eslint`, `next build --webpack`, Node unit test cho state badge và FastAPI `TestClient` SSE + API integration).
+
+---
+
+## 9. Rủi ro backend & Handoff Note cho TechLead / QA
+
+1. **`chat_engine.py` `_select_full_doc_citations(..., max_items=16)` (QUAN TRỌNG để TechLead review chéo):**
+   - Trong `myrag/rag/chat_engine.py` dòng 831, luồng `full_doc` tự cắt `citations_payload` xuống tối đa `16` phần tử **trước khi** gọi `self.verifier.verify(..., citations=citations_payload)`. Vì nhánh Y không được sửa `chat_engine.py`, khi chạy `full_doc` trên tài liệu > 16 trang, `AnswerVerifier.verify` chỉ nhận 16 citation đã cắt sẵn nên `coverage.total` sẽ phản ánh `16` thay vì `total_doc_chunks` của tài liệu (trong luồng RAG thường, `citations_payload` không bị cắt trước nên `coverage.total` phản ánh đủ). TechLead nên cân nhắc truyền đủ hoặc bổ sung context `total_doc_chunks` ở vòng tích hợp sau nếu muốn `full_doc` > 16 trang cũng hiện `partial`.
+2. **Inline schema trong `myrag/api/routers/chat.py`:**
+   - `ResolveCitationRequest` và `ResolveCitationResponse` đặt tại `chat.py` để không đụng `myrag/api/schemas.py` ngoài ownership; TechLead có thể chuyển về `schemas.py` khi merge nếu muốn đồng bộ style.
+3. **Next.js Turbopack + Worktree Junction:**
+   - Trong worktree có `frontend/node_modules` là NTFS junction trỏ ra ngoài `frontend/`, `next build` mặc định (Turbopack) báo không tìm thấy `next/package.json` ngoài `turbopack.root`, trong khi `./node_modules/.bin/next build --webpack` build thành công hoàn toàn. Ở repo chính có `node_modules` thật (hoặc khi chạy `--webpack`), cần chạy lại `npm run build` sau khi merge.
+4. **QA focus:**
+   - Kiểm thử E2E trên trình duyệt luồng click `[Trang 5]` (1 PDF vs 2 PDF), `[doc.pdf | Trang 5-99]` (báo toast cảnh báo, không mở Inspector sai), câu trả lời >4000 ký tự hoặc >16 citations hiển thị badge vàng `"Mới đối chiếu một phần"`, và message cũ thiếu `coverage` không hiển thị badge xanh.
