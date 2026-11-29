@@ -528,3 +528,137 @@ Kế hoạch này chưa phải runnable server/E2E suite và chưa có browser s
 - [ ] TechLead tích hợp207758d rồi6fa62c6 và báo cáo; BE xử empty scope/target4 cùng queryhierarchy — Due:trước final fan-in.
 - [ ] Owner sửa2testplanner theo contract mới, giữ behavior invalidtarget/SheetRef bằng regression — Due:trước fullgreen.
 - [ ] TechLead gửi finalM5artifact và giải phóng browserlane; QA chạy lại toàngate và E2Eisolation theo kếhoạch — Due:nghiệmthu cuối.
+
+---
+
+# Báo cáo QA: nghiệm thu artifact cca3ac4
+
+**Backend/API/synthetic migration và các browser journey đã chạy đạt; toàn kế hoạch vẫn NOT READY vì live M5/dataset thật và final source fixes chưa nghiệm thu.** Không chuyển synthetic timings thành provider-live evidence.
+
+## 1. Phạm vi và môi trường
+
+- Ngày29/11/2026, giờ Việt Nam. Source cố định `cca3ac4e50bcb81a8d22daf23932cb332fb91df4`; worktree QA fast-forward sạch trước bổ sung test.
+- Windows, Python venv repo gốc, PYTHONPATH worktree QA. Source/frontend không sửa; không đọc source worker chưa commit.
+- Đọc lại AGENTS/plan/ADR09 tại gốc; claude-discuss contract đã đối chiếu qua các wave. CBM generation theo brief, source đúng worktree đọc trực tiếp.
+- API5517, frontend3317 trên loopback. Frontend copy source/config từ artifact vào temp cùng driveD, dùng dependencies sẵn có repo gốc (Next16.4.6 chạy webpack dev). Không copy .env; không dùng default app/get_settings. Fake adapters ba vai trò; SQLite/DuckDB/temp fixtures riêng.
+- Browser là Browser tích hợp, không shell Playwright hoặc browser cá nhân. Supervisor shell foreground bounded65/75/95/105/115s, chạy API và child frontend trong cùng lifetime; finally kill child tree, xóa junction/temp. Sau kết thúc kiểm0listener5517/3317. Không process nền tồn tại sau shell.
+- Không paidprovider, secret, Vault/index thật, push/merge main. Default data/vault không tồn tại theo Test-Path; không scan disk/private folders tìm BT2026.
+- Ngoài phạm vi: production build browser (TechLead build riêng), PDF image renderer thực tế (fixture Inspector chỉ excerpt), narrowviewport/focus traversal đầy đủ, live latency/cost, BT2026/private differential và source mới sau cca3ac4.
+
+## 2. Đánh giá rủi ro
+
+| Khu vực | Risk | Lý do | Priority |
+|---|---|---|---|
+| Live M5 | High | Có instrumentation nhưng chưa provider trace thật/p50/p95 | P1 |
+| Real M6 dataset | High | Rehearsal synthetic không thay BT2026 | P1 |
+| Standards final fixes | High | FE/BE đang sửa ngoài artifact đã verify | P1 |
+| Browser coverage | Medium | Journey desktop excerpt đã chạy, không đủ mobile/PDF rendering | P2 |
+| Hydration warning | Low/Unclassified | Browser injected data-__ab-ci attribute trong warning; chưa quy lỗi source | P2 |
+
+## 3. Truy vết Requirement-to-Test
+
+| Requirement | Scenario/Test | Type | Result | Evidence |
+|---|---|---|---|---|
+| M0 cùng artifact | Fullsuite trước test mới | Regression | PASS |178passed100.44s exit0 |
+| M0 final QA additions | Fullsuite sau2HTTP+1harness test | Regression | PASS |181passed66.34s exit0 |
+| M1..M4 acceptance |71cũ+2HTTPtelemetry | Integration/API | PASS |73passed25.06s exit0 |
+| M5 actual stream trace ->HTTP |test_route_http_summary_after_real_chat_stream |HTTP/SSE/SQLite |PASS |Request completed/retrieve/planner1/TTFT/p50/p95schema; query/doc content không lộ trong summary |
+| M5 missing/failure metrics |test_route_http_keeps_missing_and_failed_samples_honest |HTTP/SQLite |PASS |Failed9999ms không vào percentile; incompleteTTFT/latency null; days0/366/invalid trả422 |
+| M5 model-call count |HTTPtest+existingmetrics tests |Integration |PASS |route_request không nằm S1 recent_rows;5stream unitcases có sẵn giữ nguyên |
+| M6 old->new/rollback |test_old_to_new_index_upgrade_reindex_and_rollback_rehearsal |Temp realDB/Vault |PASS |Legacy table khôngpointer vànoteleak -> fresh rebuild phaseB; phaseA/B equality; restore schema/DBhash; Vaulthash unchanged |
+| M2 browser resolved/invalid/ambiguous |Inline Trang5/Trang50/2PDF |Browser->actual resolver |PASS observed |Excerpt đúngmanual.pdf5;50toastinvalid khôngInspector;2PDFnotice vàsource1/2 |
+| M4 UI old/new |Seed complete/legacy/partial;reload |Browser->actual messagesAPI |PASS observed |Full label chỉcomplete;legacy/partial thận trọng;16/20persisted |
+| M4 full-doc stream/persist |Submit question inBrowser |Browser->actual chatRAG/SSE/DB |PASS observed |Fixtureanswer,16/20sources,38/38chars;reload giữ nguyên |
+| UI keyboard |Focus citationbutton rồiEnter;Escape |Browser |PASS observed |Enter mởInspector;Escape đóng. Focus đặt qua DOM cho test activation, chưa chứng minh Taborder |
+| Resolver outage |Harness503 |Browserfailure |PASS observed |Toast Syntheticresolveroutage; không tự mở nguồn fallback |
+| M5live/BT2026 |Không chạy |Live |OPEN |Không đọckey/gọi paidprovider;dataset default không có |
+
+## 4. Test Scenario
+
+### Happy Path
+- [x]178backend baseline và71acceptance của artifact gốc xanh.
+- [x]Actual route HTTP nhận trace từ actual chat stream;schema/count/timing có kiểu đúng, không lộquery/content.
+- [x]Browser citationresolved đúng excerpt, chat gửi thật quaRAG vàSSE,metadata lưu đúng saureload.
+
+### Validation và Boundary Case
+- [x]Telemetrydays invalid trả422;missingTTFT giữnull;failed latency không tạo fakepercentile.
+- [x]Citation50 không khớp5;ambiguous2PDF cónotice và điều hướng lựa chọn nguồn.
+- [x]Legacy missingcoverage không fullgreen;partial16/20 không fullgreen.
+
+### Authorization và Security
+- [x]Tempcontainer/fakeAI; không defaultsettings/.env/defaultapp initialization. Real resolver/router được include trực tiếp, không mockresolve nếu gọi integration.
+- [x]SupportingUI read endpoints (emptyvault/settings/memory/conflict/status) là fixturestub, được ghi rõ. Synthetic503 là failureinjection, không phải defectprovider.
+- [x]Summary HTTP không chứa question/answer/doc title;route_request không inflate S1calls.
+
+### Failure và Recovery
+- [x]Old-schema->rebuild->rollback trên tempDBpair,vaulthash unchanged.
+- [x]Resolver503 báo lỗi không guessedfallback.
+- [x]Harness finally teardown child/server/temp;0listener saukếtthúc.
+
+## 5. Finding và review cập nhật
+
+- **Không tái hiện lại các lỗi trước:** empty file_ids[],target4,queryhierarchy,2plannercontract tests đều xanh trong178/181suite. Không nhắc chúng là lỗi còn mở của cca3ac4.
+- **Standards tại pinned artifact:** citation parser đã đổi hướng structural/evidence-based nhưng vẫn có customregex trong citation/ingest; FE đã được giao sửa final, QA không đọc/chấm source chưacommit. Cần review finalhash theo AGENTS hardrule trước kếtluận đóng. Không coi frontendregex là vi phạm quy tắc chỉ áp dụng myrag/.
+- **Spec:** publicM5 instrumentation actualstream vàHTTP schema đã kiểm; incomplete/failure khôngfakecompletedsample. Đây là implementationgate, không đủ nghiệm thu sốđo liveM5. Syntheticold->newrebuild tương đương phaseA/B trênfixture, không chứng minh in-placemigration cho mọiSQLiteversion hoặc datasetBT2026.
+- **Browser warning:** React hydration mismatch có diff attribute `data-__ab-ci` ở label; đây là attribute do mountedbrowserinstrumentation xuất hiện trong warning. Chưa có reproduction browserkhác, nên ghi harnesscontaminationpossible, không khẳngđịnh app khôngconsoleerror và không tự sửasource.
+- **Không defect mới được xác nhận** qua các journey đã chạy. Chưa nghiệm thu finalBE/FEfixes hoặc paidmodelquality.
+
+## 6. Flaky hoặc Blocked Test
+
+| Test/gate | Status | Symptom | Cause/Issue | Action/Owner |
+|---|---|---|---|---|
+|Initialbrowserattempt |Recoveredharness |SOCKSconnectionfailed;symlink1314 |Browsernavigation sớm vàWindows symlinkprivilege |Junctiontemp + boundedreadiness;không foregroundfallback |
+|Cross-drivefrontendtemp |Recoveredharness |UI500 module pathD:/relativefromC |Nextwebpack crossdrivejunction resolution |TempUIcùngdriveD;local/browserUI200 |
+|One selectorattempt |Recoveredharness |Unsupportedtextselector |Cúphápselector khôngsupported |Freshsemanticrefs;không appdefect |
+|LiveM5 |OPEN |Khôngprovidertrace |Assignmentcấm paidcalls |TechLead |
+|BT2026 |Unavailable |DefaultVaultpathabsent |Khôngscanprivate |TechLead/dataowner |
+|Finalsourcefixes |Pendingartifact |FE/BE đanglàm |QA chỉverifycca3ac4 |TechLeadfan-in rồirerun |
+
+Không skip/xfail/quarantine. Browserjourneys gồm nhiều boundedrun để xử harness; không tính những setupfailure là appflake và không công bốflake rate.
+
+## 7. Tóm tắt Coverage và Regression
+
+CwdworktreeQA; `$env:PYTHONPATH=(Get-Location).Path`; `$py='D:/Learning_Programing/my-project/MyRAG/.venv/Scripts/python.exe'`.
+
+```powershell
+& $py -m pytest tests/ -q --tb=short
+#Originalsourceartifact:178passed100.44s;exit0
+#FinalQAadditions:181passed66.34s;exit0
+& $py -m pytest tests/acceptance/ -q --tb=short
+#73passed25.06s;exit0
+& $py -m pytest tests/acceptance/test_route_telemetry_http.py tests/ingest/test_track_a_hierarchy.py::test_old_to_new_index_upgrade_reindex_and_rollback_rehearsal -q --tb=short
+#3passed4.00s;exit0
+& $py -m pytest tests/e2e/test_isolated_app.py -q --tb=short
+#1passed2.37s;exit0
+& $py -m ruff check myrag tests
+#Allcheckspassed;exit0
+& $py -m ruff format --check myrag tests
+#112filesalreadyformatted;exit0
+& $py -m mypy myrag
+#55sourcefiles;exit0
+git diff --exit-code cca3ac4 -- myrag frontend
+#exit0
+& $py tests/e2e/run_isolated.py --seconds 95
+#ForegroundboundedBrowserfixture;API5517/UI3317;finallyteardown;exit0
+```
+
+- Acceptance71được giữnguyên;thêm2HTTPtest nên73. Full178+2HTTP+1harness=181. Khôngsửa testcũ hoặcsource.
+- Commit `cd5a849`:2HTTPtelemetry cases. Commit `d600a69`:isolatedAPI,foregroundsupervisor,harnessAPItest. Testharness không tự launchbrowserautomation.
+- Browserevidence screenshot: `C:/Users/Admin/.openmausbot/workspaces/f94118c3-8b44-4bae-ba71-250cf8fc0462/qa-cca3ac4-browser.png`;shows actualstream persistedpartial16/20. Screenshotfixtureonly,khôngprivatecontent.
+- Screenshot đãđọc kiểm; viewportdesktop1280x720. Text/snapshotjourney lưu conversation;không cósource-basedassertion.
+- SupportingAPIfixturestubs và seededlegacy/complete không chứng minh modelsemanticcorrectness. Actualchat/resolve integration được riêng `tests/e2e/test_isolated_app.py`xácminh.
+- Currentformat/lint/mypy xanh;warningspytestasyncio/Starlette hiệncó giữnguyên. Khôngline/branchcoverageclaim.
+
+## 8. Kết luận Release
+
+**NOT READY cho tuyên bố hoàn thành toàn kế hoạch. Backend và scoped browser nghiệm thu cca3ac4: PASS trong phạm vi đã nêu.**
+
+- Blocking/open:liveM5p50/p95/TTFT/cost chưađo;BT2026/real-datasetdifferentialchưa có;finalBE/FEsourcefixes chưaverify.
+- Acceptedrisk:QA không tựaccept cácgate thật. Bảnbuildproductionfrontend làTechLeadevidence,khônggộp thành browserproductionpass.
+- Giớihạnbrowser:excerptInspectoractualresolver đãtest,khôngPDFimage/canvasvàmobileresponsivefull;keyboardactivation/escapechứkhôngtoànTabfocusaudit.
+- Khôngmerge main. TechLead quyếtđịnh tíchhợp vàchỉ tuyênbố plancomplete khi openrequirements có evidence/decisionrõràng.
+
+## 9. Follow-up Action
+
+- [ ] TechLead tíchhợp cd5a849 + d600a69 + reportcommit;gửifinalBE/FEhash đểQA rerungates — Due:trướcmainmerge.
+- [ ] TechLead chốt phươngán liveM5 vàdatasetBT2026 thực tế khôngfakeevidence — Due:trướctuyênbốhoànthànhM5/M6.
