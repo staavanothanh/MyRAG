@@ -18,7 +18,7 @@ from myrag.api.schemas import (
     TabularPreviewResponse,
     VaultTreeResponse,
 )
-from myrag.exceptions import NotFoundError
+from myrag.exceptions import MyRAGError, NotFoundError
 from myrag.ingest.knowledge_maintenance import KnowledgeMaintenance
 from myrag.ingest.sync_jobs import SyncJobSnapshot, VaultSyncJobManager
 
@@ -126,6 +126,13 @@ async def sync_vault(
         done = await jobs.wait_for_current()
         if done.result is not None:
             return _to_job_response(done).result  # type: ignore[return-value]
+        # A persisted running job may be owned by another process or interrupted.
+        # Neither case authorizes an automatic second sync or paid provider call.
+        raise MyRAGError(
+            "Không thể xác định kết quả đồng bộ hiện tại; không tự chạy lại.",
+            status_code=409,
+            error_code="sync_outcome_unknown",
+        )
 
     settings = await container.store.get_all_settings()
     if str(settings.get("docs_update_mode", "command_only")) == "auto_detect":
