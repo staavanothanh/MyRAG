@@ -88,6 +88,20 @@ async def test_keyed_claim_replays_same_payload_and_rejects_conflict(tmp_path: P
     assert replay["replay"] is True
     assert replay["conflict"] is False
     assert replay["job_id"] == "first"
+    assert await store.update_claimed_vault_job(
+        job_id="first",
+        status="completed",
+        payload={"phase": "completed"},
+        result={"added": 1},
+    )
+    restarted = LocalStore(tmp_path / "index" / "myrag.sqlite")
+    await restarted.initialize()
+    durable_replay = await restarted.claim_vault_sync_request(
+        job_id="after-restart", payload={"operation": "vault_sync"}, idempotency_key="key-1"
+    )
+    assert durable_replay["replay"] is True
+    assert durable_replay["status"] == "completed"
+    assert durable_replay["result"] == {"added": 1}
     conflict = await store.claim_vault_sync_request(
         job_id="third", payload={"operation": "other"}, idempotency_key="key-1"
     )
