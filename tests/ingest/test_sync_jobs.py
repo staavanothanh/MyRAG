@@ -107,26 +107,49 @@ async def test_sync_job_manager_runs_in_background_single_flight_and_tracks_prog
 
 
 @pytest.mark.asyncio
-async def test_sync_job_manager_records_failure_and_recovers_stale_jobs(tmp_path: Path) -> None:
+async def test_concurrent_starts_share_one_job_during_persistence(tmp_path: Path) -> None:
+    store = LocalStore(tmp_path / "index" / "myrag.sqlite")
+    await store.initialize()
+    gate = asyncio.Event()
+    fake_sync = _GatedFakeVaultSync(gate)
+    manager = VaultSyncJobManager(store=store, vault_sync=fake_sync)  # type: ignore[arg-type]
+    snapshots = await asyncio.gather(*(manager.start_sync() for _ in range(8)))
+    assert len({snapshot.job_id for snapshot in snapshots}) == 1
+    gate.set()
+    result = await manager.wait_for_current()
+    assert result.status == "completed"
+    assert fake_sync.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_incomplete_scan_cannot_be_reported_as_complete(tmp_path: Path) -> None:
+    class IncompleteSync:
+        async def sync(self, *, on_progress: Any = None) -> SyncReport:
+            return SyncReport(scan_complete=False)
+
+    store = LocalStore(tmp_path / "index" / "myrag.sqlite")
+    await store.initialize()
+    manager = VaultSyncJobManager(store=store, vault_sync=IncompleteSync())  # type: ignore[arg-type]
+    await manager.start_sync()
+    done = await manager.wait_for_current()
+    assert done.status == "completed_with_errors"
+    assert done.result is not None
+    assert done.result["scan_complete"] is False
+    assert done.result["outcome"] == "completed_with_errors"
+    restored = await VaultSyncJobManager(
+        store=store,
+        vault_sync=IncompleteSync(),  # type: ignore[arg-type]
+    ).get_status()
+    assert restored.result == done.result
+
+
+@pytest.mark.asyncio
+async def test_sync_job_manager_records_failure(tmp_path: Path) -> None:
     db_path = tmp_path / "index" / "myrag.sqlite"
     store = LocalStore(db_path, embedding_dim=1024)
     await store.initialize()
 
-    # 1. Stale `running` row from a prior crashed server recovers on startup
-    await store.upsert_async_job(
-        job_id="stale-job-1",
-        job_type="vault_sync",
-        status="running",
-        payload={"phase": "indexing"},
-    )
-    recovered = await store.mark_stale_running_jobs_failed("vault_sync")
-    assert recovered == 1
-    latest = await store.get_latest_async_job("vault_sync")
-    assert latest is not None
-    assert latest["status"] == "failed"
-    assert "restart" in latest["error_message"].lower()
-
-    # 2. Exception during background sync transitions cleanly to failed
+    # Exception during background sync transitions cleanly to failed
     gate = asyncio.Event()
     gate.set()
     failing_sync = _GatedFakeVaultSync(gate, fail=True)
@@ -204,15 +227,28 @@ def test_vault_sync_async_api_endpoints(tmp_path: Path) -> None:
     )
 
     with TestClient(create_app(container)) as client:
+        assert client.get("/api/vault/inspect").json() is None
+        inspection = client.post("/api/vault/inspect")
+        assert inspection.status_code == 200
+        assert inspection.json()["added"] == ["notes/alpha.md"]
+        assert inspection.json()["compatibility"] == "unknown"
+        assert not embedder.calls
+        assert client.get("/api/vault/inspect").json() == inspection.json()
         idle = client.get("/api/vault/sync/status")
         assert idle.status_code == 200
         assert idle.json()["status"] == "idle"
 
-        started = client.post("/api/vault/sync/start")
+        started = client.post("/api/vault/sync/start", headers={"Idempotency-Key": "api-key-1"})
         assert started.status_code == 202
         body = started.json()
         assert body["job_id"]
         assert body["status"] in {"running", "completed"}
+        replay = client.post("/api/vault/sync/start", headers={"Idempotency-Key": "api-key-1"})
+        assert replay.status_code == 202
+        assert replay.json()["job_id"] == body["job_id"]
+        conflict = client.post("/api/vault/sync", headers={"Idempotency-Key": "api-key-1"})
+        assert conflict.status_code == 409
+        assert conflict.json()["error_code"] == "idempotency_key_reused"
 
         final_body = body
         deadline = time.monotonic() + 5.0
@@ -259,8 +295,14 @@ async def test_sync_job_manager_logs_warnings_for_file_errors_and_errors_for_job
         )
         snap_warn = await mgr_warn.start_sync()
         done_warn = await mgr_warn.wait_for_current()
-        assert done_warn.status == "completed"
+        assert done_warn.status == "completed_with_errors"
         assert any(snap_warn.job_id in msg and "docs/bad.pdf" in msg for msg in captured_warn)
+        persisted = await VaultSyncJobManager(
+            store=store,
+            vault_sync=_PartialErrorVaultSync(),  # type: ignore[arg-type]
+        ).get_status()
+        assert persisted.status == "completed_with_errors"
+        assert persisted.result is not None
 
         mgr_err = VaultSyncJobManager(
             store=store,

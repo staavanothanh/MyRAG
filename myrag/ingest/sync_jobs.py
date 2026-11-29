@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from myrag.db.store import LocalStore
+from myrag.exceptions import MyRAGError
 from myrag.ingest.vault_sync import SyncReport, VaultSync
 
 if TYPE_CHECKING:
@@ -32,6 +33,10 @@ def _report_to_dict(report: SyncReport) -> dict[str, Any]:
         "skipped": report.skipped,
         "errors": list(report.errors),
         "duration_ms": round(report.duration_ms, 2),
+        "scan_complete": report.scan_complete,
+        "outcome": "completed_with_errors"
+        if report.errors or not report.scan_complete
+        else "completed",
     }
 
 
@@ -69,6 +74,7 @@ class VaultSyncJobManager:
         self.conflict_resolver = conflict_resolver
         self._active_task: asyncio.Task[SyncJobSnapshot] | None = None
         self._snapshot: SyncJobSnapshot | None = None
+        self._start_lock = asyncio.Lock()
 
     def _copy_snapshot(self) -> SyncJobSnapshot | None:
         snap = self._snapshot
@@ -101,15 +107,30 @@ class VaultSyncJobManager:
             processed_files=int(payload.get("processed_files", 0)),
             total_files=int(payload.get("total_files", 0)),
             detail=str(payload.get("detail", "")),
-            result=res_raw if (status == "completed" and res_raw) else None,
+            result=res_raw
+            if (status in {"completed", "completed_with_errors"} and res_raw)
+            else None,
             error=str(row.get("error_message", "")),
             started_at=str(row.get("created_at", "")),
             updated_at=str(row.get("updated_at", "")),
         )
 
-    async def start_sync(self) -> SyncJobSnapshot:
-        """Start background sync or return the active job snapshot if already running."""
-        if (
+    async def start_sync(
+        self,
+        *,
+        idempotency_key: str | None = None,
+        request_payload: dict[str, Any] | None = None,
+    ) -> SyncJobSnapshot:
+        """Start a sync or replay a durable keyed request without unsafe takeover."""
+        async with self._start_lock:
+            return await self._start_sync_locked(
+                idempotency_key=idempotency_key, request_payload=request_payload
+            )
+
+    async def _start_sync_locked(
+        self, *, idempotency_key: str | None, request_payload: dict[str, Any] | None
+    ) -> SyncJobSnapshot:
+        if idempotency_key is None and (
             self._active_task is not None
             and not self._active_task.done()
             and self._snapshot is not None
@@ -120,6 +141,43 @@ class VaultSyncJobManager:
 
         job_id = str(uuid.uuid4())
         now = _utc_now_iso()
+        claim_payload = {"operation": "vault_sync", **(request_payload or {})}
+        claim = await self.store.claim_vault_sync_request(
+            job_id=job_id,
+            payload=claim_payload,
+            idempotency_key=idempotency_key,
+        )
+        if claim["conflict"]:
+            raise MyRAGError(
+                "Idempotency-Key đã được dùng với nội dung yêu cầu khác.",
+                status_code=409,
+                error_code="idempotency_key_reused",
+            )
+        if claim["replay"]:
+            replay_job_id = str(claim["job_id"])
+            if (
+                self._active_task is not None
+                and not self._active_task.done()
+                and self._snapshot is not None
+                and self._snapshot.job_id == replay_job_id
+            ):
+                snap = self._copy_snapshot()
+                assert snap is not None
+                return snap
+            row = await self.store.get_async_job(replay_job_id)
+            if row is None or str(row.get("job_type")) != self._JOB_TYPE:
+                raise MyRAGError(
+                    "Không thể xác định kết quả đồng bộ hiện tại; không tự chạy lại.",
+                    status_code=409,
+                    error_code="sync_outcome_unknown",
+                )
+            return self._from_row(row)
+        if not claim["claimed"]:
+            raise MyRAGError(
+                "Không thể xác định kết quả đồng bộ hiện tại; không tự chạy lại.",
+                status_code=409,
+                error_code="sync_outcome_unknown",
+            )
         self._snapshot = SyncJobSnapshot(
             job_id=job_id,
             status="running",
@@ -130,18 +188,6 @@ class VaultSyncJobManager:
             detail="Đang khởi tạo tiến trình đồng bộ kho...",
             started_at=now,
             updated_at=now,
-        )
-        await self.store.upsert_async_job(
-            job_id=job_id,
-            job_type=self._JOB_TYPE,
-            status="running",
-            payload={
-                "phase": "scanning",
-                "current_file": "",
-                "processed_files": 0,
-                "total_files": 0,
-                "detail": self._snapshot.detail,
-            },
         )
         self._active_task = asyncio.create_task(self._run_job(job_id))
         snap = self._copy_snapshot()
@@ -175,9 +221,8 @@ class VaultSyncJobManager:
                 ):
                     last_db_persist = time.monotonic()
                     with suppress(Exception):
-                        await self.store.upsert_async_job(
+                        await self.store.update_claimed_vault_job(
                             job_id=job_id,
-                            job_type=self._JOB_TYPE,
                             status="running",
                             payload={
                                 "phase": self._snapshot.phase,
@@ -208,12 +253,19 @@ class VaultSyncJobManager:
                     len(report.errors),
                     " | ".join(report.errors[:3]),
                 )
+            incomplete = bool(report.errors) or not report.scan_complete
+            outcome = "completed_with_errors" if incomplete else "completed"
+            detail = (
+                "Đã cập nhật một phần; có tài liệu chưa xử lý được."
+                if incomplete
+                else "Hoàn tất đồng bộ kho."
+            )
             now = _utc_now_iso()
             if self._snapshot is not None and self._snapshot.job_id == job_id:
-                self._snapshot.status = "completed"
+                self._snapshot.status = outcome
                 self._snapshot.phase = "completed"
                 self._snapshot.current_file = ""
-                self._snapshot.detail = "Hoàn tất đồng bộ kho."
+                self._snapshot.detail = detail
                 self._snapshot.result = result_dict
                 self._snapshot.updated_at = now
                 payload = {
@@ -226,10 +278,9 @@ class VaultSyncJobManager:
             else:
                 payload = {"phase": "completed"}
 
-            await self.store.upsert_async_job(
+            await self.store.update_claimed_vault_job(
                 job_id=job_id,
-                job_type=self._JOB_TYPE,
-                status="completed",
+                status=outcome,
                 payload=payload,
                 result=result_dict,
             )
@@ -244,9 +295,8 @@ class VaultSyncJobManager:
                 self._snapshot.error = "Interrupted by server shutdown"
                 self._snapshot.updated_at = now
             with suppress(Exception):
-                await self.store.upsert_async_job(
+                await self.store.update_claimed_vault_job(
                     job_id=job_id,
-                    job_type=self._JOB_TYPE,
                     status="failed",
                     payload={"phase": "cancelled"},
                     error_message="Interrupted by server shutdown",
@@ -262,9 +312,8 @@ class VaultSyncJobManager:
                 self._snapshot.error = err_msg
                 self._snapshot.detail = err_msg
                 self._snapshot.updated_at = now
-            await self.store.upsert_async_job(
+            await self.store.update_claimed_vault_job(
                 job_id=job_id,
-                job_type=self._JOB_TYPE,
                 status="failed",
                 payload={
                     "phase": "failed",
@@ -293,10 +342,27 @@ class VaultSyncJobManager:
             return self._from_row(latest)
         return SyncJobSnapshot(job_id="", status="idle")
 
+    async def wait_for_job(self, job_id: str) -> SyncJobSnapshot:
+        """Await one specific job; never substitute a newer job during keyed replay."""
+        if (
+            self._active_task is not None
+            and not self._active_task.done()
+            and self._snapshot is not None
+            and self._snapshot.job_id == job_id
+        ):
+            return await asyncio.shield(self._active_task)
+        row = await self.store.get_async_job(job_id)
+        if row is not None:
+            return self._from_row(row)
+        return SyncJobSnapshot(job_id=job_id, status="unknown")
+
     async def wait_for_current(self) -> SyncJobSnapshot:
         """Await the currently active background sync task (if running)."""
+        snap = self._copy_snapshot()
+        if snap is not None and snap.status == "running":
+            return await self.wait_for_job(snap.job_id)
         if self._active_task is not None and not self._active_task.done():
-            return await self._active_task
+            return await asyncio.shield(self._active_task)
         return await self.get_status()
 
     async def shutdown(self) -> None:

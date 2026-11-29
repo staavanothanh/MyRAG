@@ -46,9 +46,9 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         active: AppContainer = app_instance.state.container
-        active.settings.myrag_vault_dir.mkdir(parents=True, exist_ok=True)
         await active.store.initialize()
-        await active.store.mark_stale_running_jobs_failed("vault_sync")
+        # A running row may belong to another live process. Without durable
+        # ownership, startup cannot distinguish that from an interrupted job.
         try:
             yield
         finally:

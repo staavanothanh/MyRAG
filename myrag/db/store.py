@@ -1,6 +1,7 @@
 """Deep module wrapping SQLite WAL, schema migrations, FTS5 dual-search, and sqlite-vec."""
 
 import asyncio
+import hashlib
 import json
 import sqlite3
 import struct
@@ -13,7 +14,7 @@ from typing import Any
 
 import sqlite_vec
 
-from myrag.exceptions import DatabaseOperationError, InvalidInputError, NotFoundError
+from myrag.exceptions import DatabaseOperationError, InvalidInputError, MyRAGError, NotFoundError
 from myrag.utils.chunking import ChunkSpec
 from myrag.utils.text_utils import (
     norm_unicode_for_fts,
@@ -395,6 +396,70 @@ class LocalStore:
     async def list_vault_files(self) -> list[dict[str, Any]]:
         """List all indexed vault file manifest entries."""
         return await asyncio.to_thread(self._list_vault_files_sync)
+
+    def _put_maintenance_state_sync(self, key: str, value: dict[str, Any]) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO maintenance_state(key, value_json, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, "
+                    "updated_at=excluded.updated_at",
+                    (key, json.dumps(value, ensure_ascii=False), _utc_now_iso()),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def put_maintenance_state(self, key: str, value: dict[str, Any]) -> None:
+        await asyncio.to_thread(self._put_maintenance_state_sync, key, value)
+
+    def _get_maintenance_state_sync(self, key: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT value_json FROM maintenance_state WHERE key = ?", (key,)
+            ).fetchone()
+            return json.loads(row["value_json"]) if row else None
+        finally:
+            conn.close()
+
+    async def get_maintenance_state(self, key: str) -> dict[str, Any] | None:
+        return await asyncio.to_thread(self._get_maintenance_state_sync, key)
+
+    def _pending_conflict_revisions_sync(self) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT vf.*, MAX(q.revision) AS queue_revision "
+                "FROM conflict_revision_queue q JOIN vault_files vf ON vf.id = q.file_id "
+                "WHERE vf.status = 'indexed' AND vf.lifecycle_status = 'active' "
+                "AND vf.sha256 = q.sha256 GROUP BY vf.id ORDER BY queue_revision DESC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    async def pending_conflict_revisions(self) -> list[dict[str, Any]]:
+        """Return queued revisions that still match an active indexed file."""
+        return await asyncio.to_thread(self._pending_conflict_revisions_sync)
+
+    def _ack_conflict_revision_sync(self, file_id: str, sha256: str, revision: int) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "DELETE FROM conflict_revision_queue WHERE file_id = ? AND revision <= ? "
+                    "AND EXISTS (SELECT 1 FROM vault_files WHERE id = ? AND sha256 = ? "
+                    "AND status = 'indexed' AND lifecycle_status = 'active')",
+                    (file_id, revision, file_id, sha256),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def ack_conflict_revision(self, file_id: str, sha256: str, revision: int) -> None:
+        await asyncio.to_thread(self._ack_conflict_revision_sync, file_id, sha256, revision)
 
     def _get_vault_tree_sync(self) -> dict[str, Any]:
         conn = self._connect()
@@ -1743,6 +1808,8 @@ class LocalStore:
         with self._write_lock:
             conn = self._connect()
             try:
+                # Serialize the check and insert across independent store instances/processes.
+                conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute(
                     """
                     SELECT * FROM doc_conflicts
@@ -1859,11 +1926,20 @@ class LocalStore:
         with self._write_lock:
             conn = self._connect()
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     "SELECT * FROM doc_conflicts WHERE id = ?", (conflict_id,)
                 ).fetchone()
                 if not row:
                     return None
+                if row["resolution_status"] != "pending":
+                    if row["resolution_action"] == action and row["resolution_note"] == note:
+                        return self._row_to_conflict(row)
+                    raise MyRAGError(
+                        "Mâu thuẫn này đã được giải quyết với lựa chọn khác.",
+                        status_code=409,
+                        error_code="conflict_already_resolved",
+                    )
                 fid_new = str(row["file_id_a"])
                 fid_old = str(row["file_id_b"])
                 now = _utc_now_iso()
@@ -2370,6 +2446,161 @@ class LocalStore:
     # Background Async Jobs (`async_jobs` table)
     # ------------------------------------------------------------------
 
+    def _claim_vault_sync_request_sync(
+        self,
+        *,
+        job_id: str,
+        payload: dict[str, Any],
+        idempotency_key: str | None,
+        payload_hash: str,
+    ) -> dict[str, Any]:
+        """Atomically claim a sync job and, when keyed, persist its replay ledger."""
+        now = _utc_now_iso()
+        payload_str = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            if idempotency_key:
+                existing = conn.execute(
+                    "SELECT * FROM sync_idempotency WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if existing is not None:
+                    conn.rollback()
+                    return {
+                        "claimed": False,
+                        "replay": True,
+                        "conflict": str(existing["payload_hash"]) != payload_hash,
+                        "job_id": str(existing["job_id"]),
+                        "status": str(existing["status"]),
+                        "result": json.loads(existing["result_json"] or "{}"),
+                        "error_code": str(existing["error_code"] or ""),
+                    }
+            running = conn.execute(
+                "SELECT 1 FROM async_jobs WHERE job_type = ? AND status = ? LIMIT 1",
+                ("vault_sync", "running"),
+            ).fetchone()
+            if running is not None:
+                conn.rollback()
+                return {
+                    "claimed": False,
+                    "replay": False,
+                    "conflict": False,
+                    "job_id": "",
+                    "status": "running",
+                    "result": {},
+                    "error_code": "sync_outcome_unknown",
+                }
+            conn.execute(
+                "INSERT INTO async_jobs(id, job_type, status, payload_json, result_json, "
+                "error_message, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (job_id, "vault_sync", "running", payload_str, "{}", "", now, now),
+            )
+            if idempotency_key:
+                conn.execute(
+                    "INSERT INTO sync_idempotency("
+                    "idempotency_key, payload_hash, job_id, status, result_json, "
+                    "error_code, created_at, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (idempotency_key, payload_hash, job_id, "running", "{}", "", now, now),
+                )
+            conn.commit()
+            return {
+                "claimed": True,
+                "replay": False,
+                "conflict": False,
+                "job_id": job_id,
+                "status": "running",
+                "result": {},
+                "error_code": "",
+            }
+        finally:
+            conn.close()
+
+    async def claim_vault_sync_request(
+        self,
+        *,
+        job_id: str,
+        payload: dict[str, Any],
+        idempotency_key: str | None = None,
+        payload_hash: str | None = None,
+    ) -> dict[str, Any]:
+        digest = (
+            payload_hash
+            or hashlib.sha256(
+                json.dumps(
+                    payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+                ).encode()
+            ).hexdigest()
+        )
+        return await asyncio.to_thread(
+            self._claim_vault_sync_request_sync,
+            job_id=job_id,
+            payload=payload,
+            idempotency_key=idempotency_key,
+            payload_hash=digest,
+        )
+
+    async def claim_vault_sync_job(self, job_id: str, payload: dict[str, Any]) -> bool:
+        result = await self.claim_vault_sync_request(job_id=job_id, payload=payload)
+        return bool(result["claimed"])
+
+    def _update_claimed_vault_job_sync(
+        self,
+        job_id: str,
+        status: str,
+        payload: dict[str, Any],
+        result: dict[str, Any] | None,
+        error_message: str,
+    ) -> bool:
+        conn = self._connect()
+        try:
+            now = _utc_now_iso()
+            result_json = json.dumps(result or {}, ensure_ascii=False)
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                "UPDATE async_jobs SET status = ?, payload_json = ?, result_json = ?, "
+                "error_message = ?, updated_at = ? "
+                "WHERE id = ? AND job_type = 'vault_sync' AND status = 'running'",
+                (
+                    status,
+                    json.dumps(payload, ensure_ascii=False),
+                    result_json,
+                    error_message,
+                    now,
+                    job_id,
+                ),
+            )
+            if cursor.rowcount == 1:
+                conn.execute(
+                    "UPDATE sync_idempotency SET status = ?, result_json = ?, "
+                    "error_code = ?, updated_at = ? WHERE job_id = ?",
+                    (
+                        status,
+                        result_json,
+                        "" if not error_message else "sync_failed",
+                        now,
+                        job_id,
+                    ),
+                )
+            conn.commit()
+            return cursor.rowcount == 1
+        finally:
+            conn.close()
+
+    async def update_claimed_vault_job(
+        self,
+        *,
+        job_id: str,
+        status: str,
+        payload: dict[str, Any],
+        result: dict[str, Any] | None = None,
+        error_message: str = "",
+    ) -> bool:
+        return await asyncio.to_thread(
+            self._update_claimed_vault_job_sync, job_id, status, payload, result, error_message
+        )
+
     def _upsert_async_job_sync(
         self,
         *,
@@ -2477,29 +2708,28 @@ class LocalStore:
         """Return the most recent async job row for `job_type`, if any."""
         return await asyncio.to_thread(self._get_latest_async_job_sync, job_type)
 
-    def _mark_stale_running_jobs_failed_sync(self, job_type: str = "vault_sync") -> int:
-        now = _utc_now_iso()
-        with self._write_lock:
-            conn = self._connect()
-            try:
-                cur = conn.execute(
-                    """
-                    UPDATE async_jobs
-                    SET status = 'failed',
-                        error_message = 'Interrupted by server restart',
-                        updated_at = ?
-                    WHERE job_type = ? AND status = 'running'
-                    """,
-                    (now, job_type),
-                )
-                conn.commit()
-                return int(cur.rowcount)
-            finally:
-                conn.close()
+    async def get_async_job(self, job_id: str) -> dict[str, Any] | None:
+        """Return one persisted async job by id for idempotent replay."""
+        return await asyncio.to_thread(self._get_async_job_sync, job_id)
 
-    async def mark_stale_running_jobs_failed(self, job_type: str = "vault_sync") -> int:
-        """Recover orphaned `running` jobs on startup after server restart."""
-        return await asyncio.to_thread(self._mark_stale_running_jobs_failed_sync, job_type)
+    def _get_async_job_sync(self, job_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM async_jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row:
+                return None
+            return {
+                "id": str(row["id"]),
+                "job_type": str(row["job_type"]),
+                "status": str(row["status"]),
+                "payload": json.loads(row["payload_json"] or "{}"),
+                "result": json.loads(row["result_json"] or "{}"),
+                "error_message": str(row["error_message"] or ""),
+                "created_at": str(row["created_at"]),
+                "updated_at": str(row["updated_at"]),
+            }
+        finally:
+            conn.close()
 
     async def get_telemetry_summary(self, days: int = 30) -> dict[str, Any]:
         """Aggregate System One call volume, latency percentiles, and acceptance rates per gate."""
