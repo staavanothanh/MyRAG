@@ -1116,6 +1116,71 @@ class LocalStore:
             metadata=metadata,
         )
 
+    async def log_route_telemetry(
+        self, *, session_id: str | None, metadata: dict[str, Any]
+    ) -> None:
+        """Persist request timings without storing prompts or counting another model call."""
+        await self.log_system_one_telemetry(
+            session_id=session_id,
+            query="",
+            gate="route_request",
+            model="",
+            candidate_count=0,
+            accepted_count=0,
+            conflicting_count=0,
+            rejected_count=0,
+            latency_ms=float(metadata["total_latency_ms"]),
+            metadata=metadata,
+        )
+
+    def _get_route_telemetry_summary_sync(self, days: int) -> dict[str, Any]:
+        cutoff = (datetime.now(UTC) - timedelta(days=max(1, days))).isoformat()
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT metadata_json FROM system_one_telemetry "
+                "WHERE gate = 'route_request' AND created_at >= ?",
+                (cutoff,),
+            ).fetchall()
+        finally:
+            conn.close()
+        groups: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            data = json.loads(row["metadata_json"])
+            groups.setdefault(data.get("executed_action") or "unknown", []).append(data)
+        routes = []
+        for action, items in sorted(groups.items()):
+            completed = [x for x in items if x.get("outcome") == "completed"]
+            durations = sorted(float(x["total_latency_ms"]) for x in completed)
+            ttfts = sorted(float(x["ttft_ms"]) for x in completed if x.get("ttft_ms") is not None)
+            planner = sorted(
+                float(x["planner_latency_ms"]) for x in items if x.get("planner_calls", 0)
+            )
+            routes.append(
+                {
+                    "action": action,
+                    "count": len(items),
+                    "completed": len(completed),
+                    "incomplete": len(items) - len(completed),
+                    "p50_latency_ms": self._percentile(durations, 0.50) if durations else None,
+                    "p95_latency_ms": self._percentile(durations, 0.95) if durations else None,
+                    "ttft_samples": len(ttfts),
+                    "p50_ttft_ms": self._percentile(ttfts, 0.50) if ttfts else None,
+                    "p95_ttft_ms": self._percentile(ttfts, 0.95) if ttfts else None,
+                    "planner_calls": sum(int(x.get("planner_calls", 0)) for x in items),
+                    "planner_wasted_calls": sum(
+                        int(x.get("planner_wasted_calls", 0)) for x in items
+                    ),
+                    "p50_planner_ms": self._percentile(planner, 0.50) if planner else None,
+                    "p95_planner_ms": self._percentile(planner, 0.95) if planner else None,
+                }
+            )
+        return {"days": days, "total_requests": len(rows), "routes": routes}
+
+    async def get_route_telemetry_summary(self, days: int = 30) -> dict[str, Any]:
+        """Group request measurements by executed action; exclude incomplete latency samples."""
+        return await asyncio.to_thread(self._get_route_telemetry_summary_sync, days)
+
     def _get_stats_sync(self) -> dict[str, int]:
         conn = self._connect()
         try:
@@ -2218,7 +2283,7 @@ class LocalStore:
                        accepted_count, conflicting_count, rejected_count, latency_ms,
                        metadata_json, created_at
                 FROM system_one_telemetry
-                WHERE created_at >= ?
+                WHERE created_at >= ? AND gate != 'route_request'
                 ORDER BY created_at DESC
                 """,
                 (cutoff,),

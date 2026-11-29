@@ -70,3 +70,13 @@ Ownership dưới đây thay thế phân công cũ cho wave này; mọi người
 - **TechLead:** giữ docs/contract/tích hợp; M5 chuyển TechLead sở hữu store.py, telemetry router và module route_metrics mới. Nối instrumentation chat_engine sau khi BE trả commit, không sửa đồng thời file của BE. Giữ sequential; chưa chọn ngưỡng tối ưu khi chưa có số đo thật.
 
 Điều kiện fan-in: BE đóng các ca M1, FE bàn giao helper + pha B, QA bàn giao regression/review. TechLead merge, nối helper và M5, chạy lại toàn bộ gate, rồi giao QA nghiệm thu artifact cuối. Báo cáo nhánh xanh không đồng nghĩa release-ready; hiện release HOLD.
+
+## Wave 3 — fan-out đang thực hiện
+
+- Shinn đã yêu cầu tiếp tục tới hoàn thành, verify đầy đủ và merge main. Quyền merge đã có; quality gate không thay đổi.
+- Artifact wave 2 đã tích hợp: `f7b7ed3`. Ba worktree worker cùng baseline này. TechLead đã chạy acceptance 58/60 pass; còn 2 query hierarchy.
+- Assignment đang có: BE `2f220b2c-1ce6-4ff0-9a58-e6f987162965` (scope rỗng, đủ sheet, nối hierarchy); FE `0e561861-b988-4d84-989d-9f732f249fda` (parser phi-ngôn-ngữ, migration/rollback bản sao); QA `5d76b961-a0e5-4e36-8852-183126ee3164` (acceptance xuyên luồng, review). Không giao trùng, không sửa file đang được worker sở hữu.
+- TechLead đã thêm `RouteTrace`, persistence không chứa query, route summary `/api/telemetry/routes`. Sử dụng bảng telemetry sẵn có với gate riêng `route_request`; loại gate này khỏi số call System One/calibration. Summary có p50/p95 end-to-end, TTFT, planner duration/calls/wasted theo executed action; số đo không có là null, request chưa hoàn tất không được tính percentile latency.
+- Kiểm chứng TechLead: `pytest tests/rag/test_route_metrics.py -q --tb=short` 3 passed (3.09s); ruff trên các file metrics pass; mypy toàn myrag pass 55 files. RED trước implementation là thiếu module. Các số trong unit test là synthetic, không phải live benchmark.
+- M5 CHƯA hoàn tất: chưa nối RouteTrace vào chat_engine (đợi BE bàn giao file); chưa có trace provider thật/TTFT/p50/p95 thực tế. Không gọi provider, không đọc secret, không chạm index/Vault thật. Không kết luận không có key.
+- Fan-in tiếp: review/merge BE và FE, nối M5 vào stream và thêm test public seam; merge QA, chạy toàn bộ gates, giao artifact cuối cho QA kiểm độc lập; chỉ merge main khi các acceptance bắt buộc đủ evidence. Live/dataset thực tế thiếu phải ghi rõ blocker, không dùng unit metrics thay benchmark.

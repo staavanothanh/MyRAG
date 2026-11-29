@@ -52,6 +52,15 @@ async def get_telemetry_summary(
     )
 
 
+@router.get("/routes")
+async def get_route_telemetry(
+    days: int = Query(default=30, ge=1, le=365),
+    container: AppContainer = Depends(get_container),
+) -> dict[str, object]:
+    """Return request p50/p95, TTFT and planner usage, separate from System One calls."""
+    return await container.store.get_route_telemetry_summary(days=days)
+
+
 @router.post("/apply-calibration", response_model=CalibrationApplyResponse)
 async def apply_telemetry_calibration(
     payload: S1ThresholdsSchema,
