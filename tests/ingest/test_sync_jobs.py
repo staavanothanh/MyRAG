@@ -208,11 +208,17 @@ def test_vault_sync_async_api_endpoints(tmp_path: Path) -> None:
         assert idle.status_code == 200
         assert idle.json()["status"] == "idle"
 
-        started = client.post("/api/vault/sync/start")
+        started = client.post("/api/vault/sync/start", headers={"Idempotency-Key": "api-key-1"})
         assert started.status_code == 202
         body = started.json()
         assert body["job_id"]
         assert body["status"] in {"running", "completed"}
+        replay = client.post("/api/vault/sync/start", headers={"Idempotency-Key": "api-key-1"})
+        assert replay.status_code == 202
+        assert replay.json()["job_id"] == body["job_id"]
+        conflict = client.post("/api/vault/sync", headers={"Idempotency-Key": "api-key-1"})
+        assert conflict.status_code == 409
+        assert conflict.json()["error_code"] == "idempotency_key_reused"
 
         final_body = body
         deadline = time.monotonic() + 5.0
