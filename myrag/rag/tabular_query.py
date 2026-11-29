@@ -17,6 +17,7 @@ from myrag.ai.llm import LLMAdapter
 from myrag.db.store import LocalStore
 from myrag.db.tabular_store import TabularQueryResult, TabularStore
 from myrag.exceptions import DatabaseOperationError, InvalidInputError
+from myrag.rag.hierarchy import resolve_parent_context
 from myrag.rag.sheet_ref import SheetRef
 from myrag.utils.text_utils import clean_thinking_content
 
@@ -101,43 +102,6 @@ def _pick_target_sheet(sql: str, catalog: list[dict[str, Any]]) -> dict[str, Any
     return catalog[0]
 
 
-def _leading_dash_depth(text: str) -> int | None:
-    stripped = text.strip()
-    if not stripped.startswith("-"):
-        return 0
-    depth = 0
-    for part in stripped.split():
-        if part == "-":
-            depth += 1
-        elif part.startswith("-"):
-            depth += len(part) - len(part.lstrip("-"))
-            break
-        else:
-            break
-    return depth
-
-
-def _row_hierarchy_text(row: dict[str, Any]) -> tuple[int, str] | None:
-    """Extract hierarchy dash depth and concise label from a spreadsheet row."""
-    candidates: list[str] = []
-    for k, v in row.items():
-        if k in {"row_index", "parent_context"} or v in ("", None):
-            continue
-        s = str(v).strip()
-        if len(s) >= 2 and not s.replace(".", "", 1).isdigit():
-            candidates.append(s)
-    for txt in candidates:
-        if txt.startswith("-"):
-            depth = _leading_dash_depth(txt) or 1
-            return depth, txt
-    if candidates:
-        code = next((c for c in candidates if _CODE_TOKEN_RE.search(c) and len(c) <= 20), "")
-        desc = max(candidates, key=len)
-        label = f"{code}: {desc}" if code and code not in desc else desc
-        return 0, label[:160]
-    return None
-
-
 def _build_header_labels(sheet: dict[str, Any]) -> dict[str, str]:
     raw_cols = sheet.get("columns") or []
     header_counts = Counter(
@@ -216,7 +180,7 @@ class TabularQueryEngine:
                         "columns": sh["columns"],
                         "sample_rows": sh["sample_rows"][:3],
                     }
-                    for sh in picked[:3]
+                    for sh in picked
                 ]
             return []
 
@@ -253,39 +217,6 @@ class TabularQueryEngine:
         )
         return _strip_sql_fences(raw_sql)
 
-    async def _enrich_parent_context(
-        self,
-        table_name: str,
-        row_index: int,
-        row: dict[str, Any],
-    ) -> str:
-        """Fetch preceding hierarchy rows inside `row_index - 6 .. row_index - 1` when indented."""
-        info = _row_hierarchy_text(row)
-        if info is None or info[0] <= 0:
-            return ""
-        cur_depth = info[0]
-        try:
-            win = await self.tabular_store.fetch_row_window(table_name, row_index, radius=6)
-        except Exception:
-            return ""
-
-        ancestors: list[str] = []
-        min_depth = cur_depth
-        earlier = [r for r in win.rows if int(r.get("row_index") or 0) < row_index]
-        for prev_row in reversed(earlier):
-            prev_info = _row_hierarchy_text(prev_row)
-            if prev_info is None:
-                continue
-            p_depth, p_label = prev_info
-            if p_depth < min_depth:
-                ancestors.append(p_label)
-                min_depth = p_depth
-                if min_depth == 0:
-                    break
-        if not ancestors:
-            return ""
-        return " > ".join(reversed(ancestors))
-
     async def query(
         self,
         user_query: str,
@@ -294,6 +225,8 @@ class TabularQueryEngine:
         file_ids: list[str] | None = None,
         target_sheets: Sequence[SheetRef | str] | None = None,
     ) -> TabularLookupBundle:
+        if file_ids is not None and not any(file_ids):
+            return TabularLookupBundle(error="No files in the requested scope")
         catalog = await self.store.list_tabular_catalog(collections=collections, file_ids=file_ids)
         if not catalog:
             return TabularLookupBundle()
@@ -405,7 +338,6 @@ class TabularQueryEngine:
 
         target = _pick_target_sheet(sql, catalog)
         header_map = _build_header_labels(target)
-        enrich_hier = len(qres.rows) <= 5
         evidences: list[TabularEvidence] = []
 
         for row in qres.rows:
@@ -425,12 +357,16 @@ class TabularQueryEngine:
             kv_parts = [
                 f"{header_map.get(k, k)}={v}"
                 for k, v in row.items()
-                if k != "parent_context" and v not in ("", None)
+                if k not in {"parent_context", "parent_row_index"} and v not in ("", None)
             ]
             parent_chain = ""
-            if enrich_hier and ridx is not None:
-                parent_chain = await self._enrich_parent_context(
-                    str(target["table_name"]), ridx, row
+            if ridx is not None:
+                parent_chain = " > ".join(
+                    await resolve_parent_context(
+                        tabular_store=self.tabular_store,
+                        table_name=str(target["table_name"]),
+                        row=row,
+                    )
                 )
             prefix = f"Ngữ cảnh mục cha: {parent_chain} | " if parent_chain else ""
             kv = prefix + ", ".join(kv_parts)

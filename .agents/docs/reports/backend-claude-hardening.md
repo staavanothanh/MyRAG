@@ -1,4 +1,13 @@
-# Backend hardening — wave 2 checkpoint
+# Backend hardening — wave 3 checkpoint
+
+## Wave 3 — 3659ad26859ff87f9aee3983a5c995cbbb40aecc
+- `file_ids=[]` bị từ chối trước khi retrieval; executor trực tiếp cũng từ chối scope rỗng. Không còn cắt danh sách sheet đã target ở ba sheet; giữ toàn bộ cột.
+- Nối resolver phân cấp async pha A cho mọi dòng có index, loại bỏ context lưu cũ khỏi summary và bỏ helper radius 6. Hai acceptance hierarchy RED trước sửa, GREEN sau sửa.
+- Hai planner regression cập nhật fixture có file_id và kết quả SheetRef; unknown target vẫn được kiểm bởi test planner độc lập.
+- Full suite: `python -m pytest tests/ -q --tb=short`: 156 passed, 1 warning, 119.82s. `python -m ruff check myrag tests`: pass; `python -m mypy myrag`: pass, 54 source files. Python từ venv repo gốc, PYTHONPATH worktree X. Bao gồm acceptance SQL và full-doc từ artifact tích hợp.
+- Chưa chứng minh parser DuckDB an toàn với mọi syntax; chưa bổ sung public chat adversarial ngoài QA sẵn có hoặc regression retry mới. Full-document vẫn gửi tất cả citation: payload chưa có budget/đo độ lớn; không khẳng định an toàn tải lớn. Chưa verify live/provider, BT2026 hay rollout DB thật. Cần TechLead review, tích hợp và QA xác minh trước release. `chat_engine.py` đã ổn định và bàn giao.
+
+## Wave 2 checkpoint
 
 Branch `fix/sheet-hierarchy-hardening`, code commit `deecf97201d2044618e410f27fb3acac17470500`, base `bc250191071775315777bcb6a64aa3bd1de2d4f4`. NOT RELEASE READY.
 

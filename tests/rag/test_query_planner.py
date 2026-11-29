@@ -559,6 +559,7 @@ async def test_unified_query_planner_selects_mode_target_sheets_and_multi_source
     catalog = [
         {
             "sheet_name": "AT",
+            "file_id": "fx",
             "title": "BIEU_THUE.xlsx",
             "row_count": 18241,
             "banner": "BIỂU THUẾ NHẬP KHẨU ATIGA",
@@ -566,6 +567,7 @@ async def test_unified_query_planner_selects_mode_target_sheets_and_multi_source
         },
         {
             "sheet_name": "BT2026",
+            "file_id": "fx",
             "title": "BIEU_THUE.xlsx",
             "row_count": 19897,
             "banner": "1.0 ; 2.0",
@@ -587,7 +589,7 @@ async def test_unified_query_planner_selects_mode_target_sheets_and_multi_source
                     "mode": "tabular",
                     "intent": "lookup",
                     "target_files": ["BIEU_THUE.xlsx"],
-                    "target_sheets": ["BT2026", "FAKE_SHEET"],
+                    "target_sheets": ["BT2026"],
                     "searches": [{"term": "52082200", "instructions": "Look up tariff rates."}],
                 }
             )
@@ -607,7 +609,9 @@ async def test_unified_query_planner_selects_mode_target_sheets_and_multi_source
     assert "NK ưu đãi" in planner_user_prompt
     assert "VAT" in planner_user_prompt
     assert plan.mode == "tabular"
-    assert plan.target_sheets == ["BT2026"]
+    from myrag.rag.sheet_ref import SheetRef
+
+    assert plan.target_sheets == [SheetRef(file_id="fx", sheet_name="BT2026")]
 
     # Seed DuckDB + PDF to test UnifiedChatRAG multi_source override and empty-sheet isolation
     from myrag.db.tabular_store import TabularStore

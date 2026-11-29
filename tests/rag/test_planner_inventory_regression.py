@@ -7,6 +7,7 @@ import pytest
 
 from myrag.rag.query_planner import QueryPlanner
 from myrag.rag.retrieval_budget import RetrievalBudget
+from myrag.rag.sheet_ref import SheetRef
 
 
 class PlannerLLM:
@@ -22,14 +23,17 @@ class PlannerLLM:
 async def test_planner_sees_sheet_61() -> None:
     llm = PlannerLLM()
     catalog = [
-        {"sheet_name": f"Sheet{i}", "title": "book.xlsx", "columns": [], "banner": ""}
+        {
+            "file_id": "f1", "sheet_name": f"Sheet{i}", "title": "book.xlsx",
+            "columns": [], "banner": "",
+        }
         for i in range(1, 62)
     ]
     plan = await QueryPlanner(llm=llm).plan(  # type: ignore[arg-type]
         query="Find Sheet61", recent_history=[], vault_files=[], tabular_catalog=catalog
     )
     assert "- Sheet61 (file=book.xlsx" in llm.prompt
-    assert plan.target_sheets == ["Sheet61"]
+    assert plan.target_sheets == [SheetRef(file_id="f1", sheet_name="Sheet61")]
 
 
 @pytest.mark.asyncio
