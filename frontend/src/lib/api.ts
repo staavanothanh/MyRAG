@@ -36,11 +36,13 @@ export interface SyncResponse {
   skipped: number;
   errors: string[];
   duration_ms: number;
+  scan_complete?: boolean | null;
+  outcome?: "completed" | "completed_with_errors" | string | null;
 }
 
 export interface SyncJobStatusResponse {
   job_id: string;
-  status: "idle" | "running" | "completed" | "failed";
+  status: "idle" | "running" | "completed" | "completed_with_errors" | "failed";
   phase: string;
   current_file: string;
   processed_files: number;
@@ -50,6 +52,32 @@ export interface SyncJobStatusResponse {
   error: string;
   started_at: string;
   updated_at: string;
+}
+
+export interface InspectionFileError {
+  rel_path: string;
+  status: string;
+}
+
+export interface KnowledgeInspectionResponse {
+  checked_at: string;
+  last_sync_status: string | null;
+  last_sync_at: string | null;
+  last_sync_errors: string[];
+  scan_complete: boolean;
+  root_accessible: boolean;
+  scan_errors: string[];
+  scan_skipped: string[];
+  added: string[];
+  modified: string[];
+  deleted: string[];
+  pending_changes: number | null;
+  file_errors: InspectionFileError[];
+  unsupported: string[];
+  integrity: string;
+  compatibility: string;
+  conflict_coverage: string;
+  generation: string | null;
 }
 
 export interface ChunkDetailResponse {
@@ -417,6 +445,10 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const myragApi = {
   getVaultTree: () => apiFetch<VaultTreeResponse>("/api/vault/tree"),
+  getVaultInspection: () =>
+    apiFetch<KnowledgeInspectionResponse | null>("/api/vault/inspect"),
+  inspectVault: () =>
+    apiFetch<KnowledgeInspectionResponse>("/api/vault/inspect", { method: "POST" }),
   syncVault: () => apiFetch<SyncResponse>("/api/vault/sync", { method: "POST" }),
   startVaultSync: () =>
     apiFetch<SyncJobStatusResponse>("/api/vault/sync/start", { method: "POST" }),

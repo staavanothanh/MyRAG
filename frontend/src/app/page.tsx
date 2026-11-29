@@ -107,16 +107,54 @@ export default function HomePage() {
   });
 
   const {
-    data: pendingDiff,
-    isFetching: isCheckingDiff,
-    isError: pendingDiffError,
-    error: pendingDiffErrObj,
-    dataUpdatedAt: pendingDiffUpdatedAt,
-    refetch: refetchPendingDiff,
+    data: inspection,
+    isLoading: isLoadingInspection,
+    isFetching: isFetchingInspection,
+    isError: inspectionQueryError,
+    error: inspectionQueryErrObj,
   } = useQuery({
-    queryKey: ["pending-diff"],
-    queryFn: myragApi.getPendingDiff,
+    queryKey: ["vault-inspection"],
+    queryFn: myragApi.getVaultInspection,
   });
+
+  const lastInspectAttemptAtRef = useRef<number | null>(null);
+  const manualInspectErrorToastRef = useRef(false);
+
+  const {
+    mutate: runInspectVault,
+    isPending: isInspectPending,
+    isError: inspectMutationError,
+    error: inspectMutationErrObj,
+  } = useMutation({
+    mutationFn: myragApi.inspectVault,
+    onMutate: async () => {
+      await queryClient.cancelQueries({ queryKey: ["vault-inspection"] });
+    },
+    onSuccess: (fresh) => {
+      manualInspectErrorToastRef.current = false;
+      queryClient.setQueryData(["vault-inspection"], fresh);
+    },
+    onError: (err: Error) => {
+      if (manualInspectErrorToastRef.current) {
+        manualInspectErrorToastRef.current = false;
+        toast.error(`Không thể kiểm tra thư mục: ${err.message}`);
+      }
+    },
+  });
+
+  const isCheckingDiff = isLoadingInspection || isFetchingInspection || isInspectPending;
+  const inspectionHasError = inspectionQueryError || inspectMutationError;
+  const inspectionErrObj = inspectMutationErrObj ?? inspectionQueryErrObj;
+
+  const triggerInspect = useCallback(
+    (manual = false) => {
+      if (isInspectPending) return;
+      manualInspectErrorToastRef.current = manual;
+      lastInspectAttemptAtRef.current = Date.now();
+      runInspectVault();
+    },
+    [isInspectPending, runInspectVault]
+  );
 
   const { data: messages = [] } = useQuery({
     queryKey: ["chat-messages", activeSessionId],
@@ -177,14 +215,24 @@ export default function HomePage() {
     if (
       sawRunningJobRef.current === syncStatus.job_id &&
       notifiedJobRef.current !== syncStatus.job_id &&
-      (syncStatus.status === "completed" || syncStatus.status === "failed")
+      (syncStatus.status === "completed" ||
+        syncStatus.status === "completed_with_errors" ||
+        syncStatus.status === "failed")
     ) {
       notifiedJobRef.current = syncStatus.job_id;
       queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
-      queryClient.invalidateQueries({ queryKey: ["pending-diff"] });
       queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
-      if (syncStatus.status === "completed" && syncStatus.result) {
+      triggerInspect(false);
+
+      if (
+        (syncStatus.status === "completed" || syncStatus.status === "completed_with_errors") &&
+        syncStatus.result
+      ) {
         const rep = syncStatus.result;
+        const hasPartialOutcome =
+          syncStatus.status === "completed_with_errors" ||
+          rep.outcome === "completed_with_errors" ||
+          rep.scan_complete === false;
         if (rep.errors.length > 0) {
           const preview = rep.errors
             .slice(0, 2)
@@ -196,16 +244,30 @@ export default function HomePage() {
             description: `${preview}${suffix}`,
             duration: 10000,
           });
+        } else if (hasPartialOutcome) {
+          toast.warning("Đã cập nhật kho nhưng chưa quét hết toàn bộ thư mục", {
+            description:
+              syncStatus.detail || "Mở Chi tiết cập nhật để kiểm tra các mục bị bỏ qua.",
+            duration: 10000,
+          });
         } else {
           toast.success(
             `Cập nhật kho xong (+${rep.added} mới, ~${rep.updated} sửa, -${rep.deleted} xóa)`
           );
         }
+      } else if (syncStatus.status === "completed_with_errors") {
+        toast.warning("Đã cập nhật một phần kho tài liệu", {
+          description:
+            syncStatus.detail || "Một số tệp hoặc thư mục gặp lỗi trong quá trình cập nhật.",
+          duration: 10000,
+        });
       } else if (syncStatus.status === "failed") {
-        toast.error(`Lỗi cập nhật kho: ${syncStatus.error || "Không xác định"}`);
+        const label =
+          syncStatus.phase === "cancelled" ? "Cập nhật kho bị gián đoạn" : "Lỗi cập nhật kho";
+        toast.error(`${label}: ${syncStatus.error || "Không xác định"}`);
       }
     }
-  }, [syncStatus, queryClient]);
+  }, [syncStatus, queryClient, triggerInspect]);
 
   const syncMutation = useMutation({
     mutationFn: myragApi.startVaultSync,
@@ -224,7 +286,7 @@ export default function HomePage() {
     mutationFn: myragApi.syncGDrive,
     onSuccess: (rep) => {
       queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
-      queryClient.invalidateQueries({ queryKey: ["pending-diff"] });
+      triggerInspect(false);
       toast.success(
         `Google Drive: +${rep.downloaded} tải, +${rep.exported} export, -${rep.deleted} xóa`
       );
@@ -238,8 +300,8 @@ export default function HomePage() {
     mutationFn: myragApi.scanDocsUpdate,
     onSuccess: (rep) => {
       queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
-      queryClient.invalidateQueries({ queryKey: ["pending-diff"] });
       queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
+      triggerInspect(false);
       toast.success(
         `Đã quét xong: ${rep.new_conflicts.length} mâu thuẫn mới (${rep.total_pending_conflicts} đang chờ xem xét).`
       );
@@ -345,7 +407,7 @@ export default function HomePage() {
               setPendingConflictCard(evt);
               queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
               queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
-              queryClient.invalidateQueries({ queryKey: ["pending-diff"] });
+              queryClient.invalidateQueries({ queryKey: ["vault-inspection"] });
             },
             onError: (detail) => {
               toast.error(formatFriendlyError(detail), { duration: 8000 });
@@ -435,25 +497,57 @@ export default function HomePage() {
     .map((f) => ({ id: f.id, title: f.title }));
 
   const isSyncRunning = syncMutation.isPending || syncStatus?.status === "running";
-  const lastCheckedAtIso =
-    pendingDiff !== undefined && pendingDiffUpdatedAt > 0 && !pendingDiffError
-      ? new Date(pendingDiffUpdatedAt).toISOString()
-      : null;
+  const parsedCheckedAtMs = inspection?.checked_at ? Date.parse(inspection.checked_at) : Number.NaN;
+  const effectiveCheckedAtMs = Number.isFinite(parsedCheckedAtMs) ? parsedCheckedAtMs : null;
+
+  useEffect(() => {
+    if (isLoadingInspection || isFetchingInspection || inspectionQueryError) {
+      return;
+    }
+    if (lastInspectAttemptAtRef.current !== null) {
+      return;
+    }
+    if (
+      inspection === null ||
+      shouldCheckDiffOnFocus({
+        lastCheckedAtMs: effectiveCheckedAtMs,
+        nowMs: Date.now(),
+        isChecking: isCheckingDiff,
+        isSyncing: isSyncRunning,
+      })
+    ) {
+      triggerInspect(false);
+    }
+  }, [
+    effectiveCheckedAtMs,
+    inspection,
+    inspectionQueryError,
+    isCheckingDiff,
+    isFetchingInspection,
+    isLoadingInspection,
+    isSyncRunning,
+    triggerInspect,
+  ]);
 
   useEffect(() => {
     const checkOnReturn = () => {
       if (document.visibilityState && document.visibilityState !== "visible") {
         return;
       }
+      const attemptMs = lastInspectAttemptAtRef.current;
+      const lastCheckedAtMs =
+        effectiveCheckedAtMs !== null && attemptMs !== null
+          ? Math.max(effectiveCheckedAtMs, attemptMs)
+          : (effectiveCheckedAtMs ?? attemptMs);
       if (
         shouldCheckDiffOnFocus({
-          lastCheckedAtMs: pendingDiffUpdatedAt > 0 ? pendingDiffUpdatedAt : null,
+          lastCheckedAtMs,
           nowMs: Date.now(),
           isChecking: isCheckingDiff,
           isSyncing: isSyncRunning,
         })
       ) {
-        void refetchPendingDiff();
+        triggerInspect(false);
       }
     };
     window.addEventListener("focus", checkOnReturn);
@@ -462,19 +556,30 @@ export default function HomePage() {
       window.removeEventListener("focus", checkOnReturn);
       document.removeEventListener("visibilitychange", checkOnReturn);
     };
-  }, [isCheckingDiff, isSyncRunning, pendingDiffUpdatedAt, refetchPendingDiff]);
+  }, [effectiveCheckedAtMs, isCheckingDiff, isSyncRunning, triggerInspect]);
 
   const vaultStatus = deriveVaultStatusDisplay({
     tree,
-    pendingDiff,
-    pendingDiffError,
-    pendingDiffErrorMessage:
-      pendingDiffErrObj instanceof Error ? pendingDiffErrObj.message : undefined,
+    inspection,
+    inspectionError: inspectionHasError,
+    inspectionErrorMessage:
+      inspectionErrObj instanceof Error ? inspectionErrObj.message : undefined,
     isCheckingDiff,
-    lastCheckedAt: lastCheckedAtIso,
+    lastCheckedAt: inspection?.checked_at ?? null,
     syncStatus,
     pendingConflictsCount,
   });
+
+  const conflictPendingDiff =
+    inspection && inspection.scan_complete && inspection.pending_changes !== null
+      ? {
+          added: inspection.added,
+          modified: inspection.modified,
+          deleted: inspection.deleted,
+          version_pairs: [],
+          total_changes: inspection.pending_changes,
+        }
+      : undefined;
 
   return (
     <div className="flex h-dvh w-screen overflow-hidden bg-background text-foreground">
@@ -501,9 +606,8 @@ export default function HomePage() {
           isSyncing={isSyncRunning}
           syncProgress={syncStatus?.status === "running" ? syncStatus : null}
           vaultStatus={vaultStatus}
-          pendingDiff={pendingDiff}
           isCheckingDiff={isCheckingDiff}
-          onCheckDiff={() => void refetchPendingDiff()}
+          onCheckDiff={() => triggerInspect(true)}
           onOpenTroubleshoot={() => {
             setSettingsInitialTab("troubleshoot");
             setSettingsOpen(true);
@@ -622,7 +726,7 @@ export default function HomePage() {
         open={conflictsOpen}
         onOpenChange={setConflictsOpen}
         conflicts={conflicts}
-        pendingDiff={pendingDiff}
+        pendingDiff={conflictPendingDiff}
         isScanning={scanConflictsMutation.isPending}
         onScanUpdates={async () => {
           await scanConflictsMutation.mutateAsync();

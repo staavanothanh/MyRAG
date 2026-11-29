@@ -31,7 +31,6 @@ import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import type {
   ChatSession,
-  PendingDiffResponse,
   SyncJobStatusResponse,
   VaultFileItem,
   VaultTreeResponse,
@@ -54,7 +53,6 @@ interface VaultSidebarProps {
   isSyncing: boolean;
   syncProgress?: SyncJobStatusResponse | null;
   vaultStatus: VaultStatusDisplay;
-  pendingDiff?: PendingDiffResponse;
   isCheckingDiff: boolean;
   onCheckDiff: () => void;
   onOpenTroubleshoot: () => void;
@@ -98,7 +96,6 @@ export function VaultSidebar({
   isSyncing,
   syncProgress,
   vaultStatus,
-  pendingDiff,
   isCheckingDiff,
   onCheckDiff,
   onOpenTroubleshoot,
@@ -543,10 +540,24 @@ export function VaultSidebar({
           <div className="rounded-md border border-border bg-background p-2.5 text-[11px] space-y-2">
             <div className="space-y-1">
               <div className="font-medium text-foreground">Chi tiết thay đổi &amp; xử lý</div>
-              {pendingDiff ? (
+              {vaultStatus.scanComplete === false ||
+              (vaultStatus.inspectionKind === "partial" &&
+                vaultStatus.pendingChangesCount === null) ? (
+                <div className="text-warn-deep space-y-0.5">
+                  <div>Chưa quét hết toàn bộ thư mục; chưa xác định đủ số thay đổi.</div>
+                  {vaultStatus.scanSkippedCount > 0 && (
+                    <div className="text-muted-foreground break-words">
+                      Mục bỏ qua: {vaultStatus.scanSkippedPaths.slice(0, 3).join(", ")}
+                      {vaultStatus.scanSkippedPaths.length > 3
+                        ? ` (+${vaultStatus.scanSkippedPaths.length - 3} mục)`
+                        : ""}
+                    </div>
+                  )}
+                </div>
+              ) : vaultStatus.diffCounts ? (
                 <div className="text-muted-foreground">
-                  +{pendingDiff.added.length} mới · ~{pendingDiff.modified.length} sửa · -
-                  {pendingDiff.deleted.length} xóa
+                  +{vaultStatus.diffCounts.added} mới · ~{vaultStatus.diffCounts.modified} sửa · -
+                  {vaultStatus.diffCounts.deleted} xóa
                 </div>
               ) : (
                 <div className="text-muted-foreground">Chưa có dữ liệu đối chiếu thay đổi.</div>
@@ -562,18 +573,39 @@ export function VaultSidebar({
                 </div>
               )}
               {vaultStatus.failedFileCount > 0 && (
-                <div className="text-destructive">
-                  Tài liệu lỗi chưa đọc được: {vaultStatus.failedFileCount}
+                <div className="text-destructive space-y-0.5">
+                  <div>Tài liệu lỗi chưa đọc được: {vaultStatus.failedFileCount}</div>
+                  {vaultStatus.fileErrorItems.length > 0 && (
+                    <div className="text-[10px] text-muted-foreground break-words">
+                      {vaultStatus.fileErrorItems
+                        .slice(0, 3)
+                        .map((item) => item.rel_path)
+                        .join(", ")}
+                      {vaultStatus.fileErrorItems.length > 3
+                        ? ` (+${vaultStatus.fileErrorItems.length - 3} tệp)`
+                        : ""}
+                    </div>
+                  )}
                 </div>
               )}
               {vaultStatus.unsupportedFileCount > 0 && (
-                <div className="text-warn-deep">
-                  Tài liệu chưa hỗ trợ / cần OCR: {vaultStatus.unsupportedFileCount}
+                <div className="text-warn-deep space-y-0.5">
+                  <div>Tài liệu chưa hỗ trợ / cần OCR: {vaultStatus.unsupportedFileCount}</div>
+                  {vaultStatus.unsupportedPaths.length > 0 && (
+                    <div className="text-[10px] text-muted-foreground break-words">
+                      {vaultStatus.unsupportedPaths.slice(0, 3).join(", ")}
+                      {vaultStatus.unsupportedPaths.length > 3
+                        ? ` (+${vaultStatus.unsupportedPaths.length - 3} tệp)`
+                        : ""}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
 
-            {(vaultStatus.technicalErrors.length > 0 || vaultStatus.technicalJobId) && (
+            {(vaultStatus.technicalErrors.length > 0 ||
+              vaultStatus.technicalJobId ||
+              vaultStatus.unknownDimensions.length > 0) && (
               <div className="border-t border-border/60 pt-1.5 space-y-1">
                 <button
                   type="button"
@@ -587,6 +619,11 @@ export function VaultSidebar({
                   <div className="space-y-1 font-mono text-[10px] text-muted-foreground break-all">
                     {vaultStatus.technicalJobId && (
                       <div>Job: {vaultStatus.technicalJobId}</div>
+                    )}
+                    {vaultStatus.unknownDimensions.length > 0 && (
+                      <div>
+                        Chưa xác minh phía máy chủ: {vaultStatus.unknownDimensions.join(", ")} = unknown
+                      </div>
                     )}
                     {vaultStatus.technicalErrors.map((errMsg, idx) => (
                       <div key={idx} className="text-destructive">

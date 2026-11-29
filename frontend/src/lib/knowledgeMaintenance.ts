@@ -1,4 +1,6 @@
 import type {
+  InspectionFileError,
+  KnowledgeInspectionResponse,
   PendingDiffResponse,
   SyncJobStatusResponse,
   VaultTreeResponse,
@@ -9,6 +11,7 @@ export const FOCUS_RECHECK_COOLDOWN_MS = 5 * 60 * 1000;
 export type InspectionStateKind =
   | "unknown"
   | "checking"
+  | "partial"
   | "changed"
   | "observed_clean"
   | "error";
@@ -24,10 +27,18 @@ export type IndexingStateKind =
 
 export type MaintenanceTone = "neutral" | "ok" | "warn" | "destructive";
 
+export type InspectionUnknownDimension =
+  | "integrity"
+  | "compatibility"
+  | "conflict_coverage";
+
 export interface VaultStatusInput {
   tree: VaultTreeResponse | undefined;
-  pendingDiff: PendingDiffResponse | undefined;
-  pendingDiffError: boolean;
+  inspection?: KnowledgeInspectionResponse | null;
+  inspectionError?: boolean;
+  inspectionErrorMessage?: string;
+  pendingDiff?: PendingDiffResponse;
+  pendingDiffError?: boolean;
   pendingDiffErrorMessage?: string;
   isCheckingDiff: boolean;
   lastCheckedAt: string | null;
@@ -47,6 +58,15 @@ export interface VaultStatusDisplay {
   conflictsCount: number;
   failedFileCount: number;
   unsupportedFileCount: number;
+  pendingChangesCount: number | null;
+  scanComplete: boolean | null;
+  scanSkippedCount: number;
+  scanSkippedPaths: string[];
+  diffCounts: { added: number; modified: number; deleted: number } | null;
+  unsupportedPaths: string[];
+  fileErrorItems: InspectionFileError[];
+  unknownDimensions: InspectionUnknownDimension[];
+  syncOutcome: "idle" | "running" | "completed" | "completed_with_errors" | "failed" | null;
   technicalErrors: string[];
   technicalJobId: string | null;
 }
@@ -97,6 +117,7 @@ export function formatSyncProgressLabel(syncStatus: SyncJobStatusResponse | unde
     conflicts: "Đang kiểm tra mâu thuẫn…",
     completed: "Đã hoàn tất lượt cập nhật",
     failed: "Cập nhật thất bại",
+    cancelled: "Lần cập nhật đã bị gián đoạn",
   };
   const baseLabel = syncStatus.detail?.trim() || phaseMap[syncStatus.phase] || "Đang cập nhật…";
   const hasKnownTotal = syncStatus.total_files > 0;
@@ -135,11 +156,39 @@ function summarizeTreeHealth(tree: VaultTreeResponse | undefined): {
   return { activeFiles, failedFiles, unsupportedFiles };
 }
 
+function collectUniqueErrors(items: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of items) {
+    const clean = raw.trim();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+  }
+  return out;
+}
+
+function getUnknownDimensions(
+  inspection: KnowledgeInspectionResponse | null | undefined
+): InspectionUnknownDimension[] {
+  if (!inspection) return [];
+  const unknown: InspectionUnknownDimension[] = [];
+  if ((inspection.integrity || "").toLowerCase() === "unknown") unknown.push("integrity");
+  if ((inspection.compatibility || "").toLowerCase() === "unknown") unknown.push("compatibility");
+  if ((inspection.conflict_coverage || "").toLowerCase() === "unknown") {
+    unknown.push("conflict_coverage");
+  }
+  return unknown;
+}
+
 export function deriveVaultStatusDisplay(input: VaultStatusInput): VaultStatusDisplay {
   const {
     tree,
+    inspection,
+    inspectionError = false,
+    inspectionErrorMessage,
     pendingDiff,
-    pendingDiffError,
+    pendingDiffError = false,
     pendingDiffErrorMessage,
     isCheckingDiff,
     lastCheckedAt,
@@ -147,22 +196,113 @@ export function deriveVaultStatusDisplay(input: VaultStatusInput): VaultStatusDi
     pendingConflictsCount,
   } = input;
 
-  const checkedTimeText = formatLocalTimeShort(lastCheckedAt);
-  const lastSyncSucceeded =
-    syncStatus?.status === "completed" && (syncStatus.result?.errors?.length ?? 0) === 0;
+  const checkedTimeText = formatLocalTimeShort(inspection?.checked_at ?? lastCheckedAt);
+  const liveHasActiveOutcome = syncStatus !== undefined && syncStatus.status !== "idle";
+  const effectiveOutcomeRaw = liveHasActiveOutcome
+    ? syncStatus.result?.outcome ?? syncStatus.status
+    : inspection?.last_sync_status ?? null;
+  const syncOutcome: VaultStatusDisplay["syncOutcome"] =
+    effectiveOutcomeRaw === "running" ||
+    effectiveOutcomeRaw === "completed" ||
+    effectiveOutcomeRaw === "completed_with_errors" ||
+    effectiveOutcomeRaw === "failed" ||
+    effectiveOutcomeRaw === "idle"
+      ? effectiveOutcomeRaw
+      : null;
+
+  const liveSyncClean =
+    syncStatus?.status === "completed" &&
+    (syncStatus.result?.errors?.length ?? 0) === 0 &&
+    syncStatus.result?.scan_complete !== false &&
+    syncStatus.result?.outcome !== "completed_with_errors";
+  const persistedSyncClean =
+    !liveHasActiveOutcome &&
+    inspection?.last_sync_status === "completed" &&
+    (inspection.last_sync_errors?.length ?? 0) === 0 &&
+    Boolean(inspection.last_sync_at);
+
   const syncedTimeText = formatLocalTimeShort(
-    lastSyncSucceeded ? syncStatus?.updated_at : tree?.last_indexed_at
+    liveSyncClean
+      ? syncStatus?.updated_at
+      : persistedSyncClean
+        ? inspection?.last_sync_at
+        : tree?.last_indexed_at
   );
 
   const treeHealth = summarizeTreeHealth(tree);
-  const jobErrors = syncStatus?.status === "completed" ? syncStatus.result?.errors ?? [] : [];
-  const totalFailedFiles = Math.max(treeHealth.failedFiles, jobErrors.length);
+  const jobErrors =
+    syncStatus?.status === "completed" || syncStatus?.status === "completed_with_errors"
+      ? syncStatus.result?.errors ?? []
+      : [];
+  const persistedSyncErrors = !liveHasActiveOutcome ? inspection?.last_sync_errors ?? [] : [];
+  const fileErrorItems = inspection?.file_errors ?? [];
+  const unsupportedPaths = inspection?.unsupported ?? [];
+  const scanSkippedPaths = inspection?.scan_skipped ?? [];
+  const unknownDimensions = getUnknownDimensions(inspection);
+
+  const totalFailedFiles = Math.max(
+    treeHealth.failedFiles,
+    fileErrorItems.length,
+    jobErrors.length,
+    persistedSyncErrors.length
+  );
+  const totalUnsupportedFiles = Math.max(treeHealth.unsupportedFiles, unsupportedPaths.length);
+
+  const diffCounts = inspection
+    ? {
+        added: inspection.added.length,
+        modified: inspection.modified.length,
+        deleted: inspection.deleted.length,
+      }
+    : pendingDiff
+      ? {
+          added: pendingDiff.added.length,
+          modified: pendingDiff.modified.length,
+          deleted: pendingDiff.deleted.length,
+        }
+      : null;
+
+  const pendingChangesCount: number | null = inspection
+    ? inspection.pending_changes
+    : pendingDiff
+      ? pendingDiff.total_changes
+      : null;
+
+  const scanComplete: boolean | null = inspection
+    ? inspection.scan_complete
+    : pendingDiff
+      ? true
+      : null;
+
+  const syncPartialOutcome =
+    syncStatus?.status === "completed_with_errors" ||
+    syncStatus?.result?.outcome === "completed_with_errors" ||
+    syncStatus?.result?.scan_complete === false ||
+    (!liveHasActiveOutcome && inspection?.last_sync_status === "completed_with_errors");
+
+  const syncFailedOutcome =
+    syncStatus?.status === "failed" ||
+    (!liveHasActiveOutcome && inspection?.last_sync_status === "failed");
+
+  const isInterruptedFailure =
+    syncStatus?.status === "failed" && syncStatus?.phase === "cancelled";
 
   let inspectionKind: InspectionStateKind = "unknown";
   if (isCheckingDiff) {
     inspectionKind = "checking";
-  } else if (pendingDiffError) {
+  } else if (inspectionError || pendingDiffError || inspection?.root_accessible === false) {
     inspectionKind = "error";
+  } else if (inspection) {
+    if (!inspection.scan_complete || inspection.pending_changes === null) {
+      inspectionKind = "partial";
+    } else if (
+      inspection.pending_changes > 0 ||
+      inspection.added.length + inspection.modified.length + inspection.deleted.length > 0
+    ) {
+      inspectionKind = "changed";
+    } else {
+      inspectionKind = "observed_clean";
+    }
   } else if (pendingDiff) {
     inspectionKind = pendingDiff.total_changes > 0 ? "changed" : "observed_clean";
   }
@@ -170,11 +310,11 @@ export function deriveVaultStatusDisplay(input: VaultStatusInput): VaultStatusDi
   let indexingKind: IndexingStateKind = "unknown";
   if (syncStatus?.status === "running") {
     indexingKind = "running";
-  } else if (syncStatus?.status === "failed") {
+  } else if (syncFailedOutcome) {
     indexingKind = "failed";
-  } else if (totalFailedFiles > 0) {
+  } else if (totalFailedFiles > 0 || syncPartialOutcome) {
     indexingKind = "partial_errors";
-  } else if (treeHealth.unsupportedFiles > 0) {
+  } else if (totalUnsupportedFiles > 0) {
     indexingKind = "unsupported_only";
   } else if (!tree) {
     indexingKind = "unknown";
@@ -184,187 +324,173 @@ export function deriveVaultStatusDisplay(input: VaultStatusInput): VaultStatusDi
     indexingKind = "ready";
   }
 
-  const technicalErrors: string[] = [...jobErrors];
+  const rawTechnicalErrors: string[] = [];
   if (syncStatus?.status === "failed" && syncStatus.error) {
-    technicalErrors.unshift(syncStatus.error);
+    rawTechnicalErrors.push(syncStatus.error);
+  }
+  rawTechnicalErrors.push(...jobErrors);
+  rawTechnicalErrors.push(...persistedSyncErrors);
+  if (inspection?.scan_errors?.length) {
+    rawTechnicalErrors.push(...inspection.scan_errors);
+  }
+  for (const item of fileErrorItems) {
+    rawTechnicalErrors.push(`${item.rel_path} (${item.status})`);
+  }
+  if (inspectionError && inspectionErrorMessage) {
+    rawTechnicalErrors.push(inspectionErrorMessage);
   }
   if (pendingDiffError && pendingDiffErrorMessage) {
-    technicalErrors.push(pendingDiffErrorMessage);
+    rawTechnicalErrors.push(pendingDiffErrorMessage);
   }
+  const technicalErrors = collectUniqueErrors(rawTechnicalErrors);
+
+  const shared = {
+    inspectionKind,
+    indexingKind,
+    checkedTimeText,
+    syncedTimeText,
+    conflictsCount: pendingConflictsCount,
+    failedFileCount: totalFailedFiles,
+    unsupportedFileCount: totalUnsupportedFiles,
+    pendingChangesCount,
+    scanComplete,
+    scanSkippedCount: scanSkippedPaths.length,
+    scanSkippedPaths,
+    diffCounts,
+    unsupportedPaths,
+    fileErrorItems,
+    unknownDimensions,
+    syncOutcome,
+    technicalErrors,
+    technicalJobId: syncStatus?.job_id ?? null,
+  };
 
   if (indexingKind === "running") {
     const prog = formatSyncProgressLabel(syncStatus);
     return {
-      inspectionKind,
-      indexingKind,
+      ...shared,
       tone: "neutral",
       headline: prog.label,
       detail: "Bạn vẫn có thể đóng hoặc thu gọn bảng; quá trình vẫn tiếp tục trên máy.",
-      checkedTimeText,
-      syncedTimeText,
       primaryAction: "none",
-      conflictsCount: pendingConflictsCount,
-      failedFileCount: totalFailedFiles,
-      unsupportedFileCount: treeHealth.unsupportedFiles,
-      technicalErrors,
-      technicalJobId: syncStatus?.job_id ?? null,
     };
   }
 
   if (inspectionKind === "error") {
     return {
-      inspectionKind,
-      indexingKind,
+      ...shared,
       tone: "destructive",
       headline: "Không thể kiểm tra thư mục tài liệu",
       detail:
         "Kiểm tra lại đường dẫn hoặc quyền đọc thư mục. Dữ liệu hỏi đáp hiện có vẫn được giữ nguyên.",
-      checkedTimeText,
-      syncedTimeText,
       primaryAction: "check",
-      conflictsCount: pendingConflictsCount,
-      failedFileCount: totalFailedFiles,
-      unsupportedFileCount: treeHealth.unsupportedFiles,
-      technicalErrors,
-      technicalJobId: syncStatus?.job_id ?? null,
     };
   }
 
   if (indexingKind === "failed") {
     return {
-      inspectionKind,
-      indexingKind,
+      ...shared,
       tone: "destructive",
-      headline: "Lần cập nhật gần nhất bị lỗi",
-      detail: "Dữ liệu trước đó vẫn được giữ. Xem chi tiết lỗi rồi bấm Cập nhật kho tài liệu.",
-      checkedTimeText,
-      syncedTimeText,
+      headline: isInterruptedFailure
+        ? "Lần cập nhật gần nhất bị gián đoạn trước khi hoàn tất"
+        : "Lần cập nhật gần nhất bị lỗi",
+      detail: isInterruptedFailure
+        ? "Dữ liệu trước đó vẫn được giữ; không tự chạy tiếp. Kiểm tra rồi bấm Cập nhật kho tài liệu."
+        : "Dữ liệu trước đó vẫn được giữ. Xem chi tiết lỗi rồi bấm Cập nhật kho tài liệu.",
       primaryAction: "retry",
-      conflictsCount: pendingConflictsCount,
-      failedFileCount: totalFailedFiles,
-      unsupportedFileCount: treeHealth.unsupportedFiles,
-      technicalErrors,
-      technicalJobId: syncStatus?.job_id ?? null,
     };
   }
 
   if (indexingKind === "partial_errors") {
     return {
-      inspectionKind,
-      indexingKind,
+      ...shared,
       tone: "warn",
-      headline: `Đã cập nhật một phần; ${totalFailedFiles} tài liệu chưa đọc được`,
-      detail: "Các tài liệu đọc thành công vẫn dùng để hỏi đáp; mở chi tiết lỗi để thử lại.",
-      checkedTimeText,
-      syncedTimeText,
+      headline:
+        totalFailedFiles > 0
+          ? `Đã cập nhật một phần; ${totalFailedFiles} tài liệu chưa đọc được`
+          : "Lần cập nhật gần nhất chưa quét hết toàn bộ thư mục",
+      detail:
+        totalFailedFiles > 0
+          ? "Các tài liệu đọc thành công vẫn dùng để hỏi đáp; mở chi tiết lỗi để thử lại."
+          : "Một số thư mục hoặc tệp chưa quét được đầy đủ trong lần cập nhật trước; mở chi tiết để kiểm tra.",
       primaryAction: "retry",
-      conflictsCount: pendingConflictsCount,
-      failedFileCount: totalFailedFiles,
-      unsupportedFileCount: treeHealth.unsupportedFiles,
-      technicalErrors,
-      technicalJobId: syncStatus?.job_id ?? null,
     };
   }
 
-  if (inspectionKind === "changed" && pendingDiff) {
+  if (inspectionKind === "partial") {
     return {
-      inspectionKind,
-      indexingKind,
+      ...shared,
       tone: "warn",
-      headline: `Có ${pendingDiff.total_changes} thay đổi chưa cập nhật`,
-      detail: `+${pendingDiff.added.length} mới · ~${pendingDiff.modified.length} sửa · -${pendingDiff.deleted.length} xóa${checkedTimeText ? ` · Kiểm tra lúc ${checkedTimeText}` : ""}`,
-      checkedTimeText,
-      syncedTimeText,
+      headline: "Kiểm tra thư mục chưa trọn vẹn; chưa xác định đủ thay đổi",
+      detail:
+        scanSkippedPaths.length > 0
+          ? `Có ${scanSkippedPaths.length} mục chưa đọc được khi quét; bấm Kiểm tra thay đổi để thử lại.`
+          : "Không quét hết được thư mục nguồn nên chưa thể xem là không có thay đổi.",
+      primaryAction: "check",
+    };
+  }
+
+  if (inspectionKind === "changed" && diffCounts) {
+    const changedTotal =
+      pendingChangesCount ?? diffCounts.added + diffCounts.modified + diffCounts.deleted;
+    return {
+      ...shared,
+      tone: "warn",
+      headline: `Có ${changedTotal} thay đổi chưa cập nhật`,
+      detail: `+${diffCounts.added} mới · ~${diffCounts.modified} sửa · -${diffCounts.deleted} xóa${checkedTimeText ? ` · Kiểm tra lúc ${checkedTimeText}` : ""}`,
       primaryAction: "sync",
-      conflictsCount: pendingConflictsCount,
-      failedFileCount: totalFailedFiles,
-      unsupportedFileCount: treeHealth.unsupportedFiles,
-      technicalErrors,
-      technicalJobId: syncStatus?.job_id ?? null,
     };
   }
 
   if (indexingKind === "unsupported_only") {
     return {
-      inspectionKind,
-      indexingKind,
+      ...shared,
       tone: "warn",
-      headline: `${treeHealth.unsupportedFiles} tài liệu chưa được hỗ trợ hoặc cần nhận dạng ảnh`,
+      headline: `${totalUnsupportedFiles} tài liệu chưa được hỗ trợ hoặc cần nhận dạng ảnh`,
       detail: "Mở chi tiết để xem danh sách tệp chưa hỗ trợ; file gốc trên máy không bị sửa.",
-      checkedTimeText,
-      syncedTimeText,
       primaryAction: "none",
-      conflictsCount: pendingConflictsCount,
-      failedFileCount: totalFailedFiles,
-      unsupportedFileCount: treeHealth.unsupportedFiles,
-      technicalErrors,
-      technicalJobId: syncStatus?.job_id ?? null,
     };
   }
 
   if (indexingKind === "empty_unindexed") {
     return {
-      inspectionKind,
-      indexingKind,
+      ...shared,
       tone: "neutral",
       headline: "Chưa đọc tài liệu để hỏi đáp",
       detail: checkedTimeText
         ? `Kiểm tra lúc ${checkedTimeText}. Đặt file vào thư mục kho rồi bấm Cập nhật kho tài liệu.`
         : "Đặt tài liệu vào thư mục kho rồi bấm Cập nhật kho tài liệu.",
-      checkedTimeText,
-      syncedTimeText,
       primaryAction: "sync",
-      conflictsCount: pendingConflictsCount,
-      failedFileCount: totalFailedFiles,
-      unsupportedFileCount: treeHealth.unsupportedFiles,
-      technicalErrors,
-      technicalJobId: syncStatus?.job_id ?? null,
     };
   }
 
   if (inspectionKind === "checking") {
     return {
-      inspectionKind,
-      indexingKind,
+      ...shared,
       tone: "neutral",
       headline: "Đang kiểm tra thay đổi trong thư mục…",
       detail: checkedTimeText
         ? `Lần kiểm tra trước lúc ${checkedTimeText}. Chỉ đọc tệp, không gọi AI tốn phí.`
         : "Chỉ đối chiếu tệp trên máy, không gọi mô hình trả lời.",
-      checkedTimeText,
-      syncedTimeText,
       primaryAction: "none",
-      conflictsCount: pendingConflictsCount,
-      failedFileCount: totalFailedFiles,
-      unsupportedFileCount: treeHealth.unsupportedFiles,
-      technicalErrors,
-      technicalJobId: syncStatus?.job_id ?? null,
     };
   }
 
   if (inspectionKind === "unknown" || indexingKind === "unknown") {
     return {
+      ...shared,
       inspectionKind: "unknown",
-      indexingKind,
       tone: "neutral",
       headline: "Chưa kiểm tra thay đổi trong thư mục",
       detail: syncedTimeText
         ? `Cập nhật gần nhất lúc ${syncedTimeText}. Bấm Kiểm tra thay đổi để đối chiếu hiện tại.`
         : "Bấm Kiểm tra thay đổi để đối chiếu thư mục tài liệu.",
-      checkedTimeText,
-      syncedTimeText,
       primaryAction: "check",
-      conflictsCount: pendingConflictsCount,
-      failedFileCount: totalFailedFiles,
-      unsupportedFileCount: treeHealth.unsupportedFiles,
-      technicalErrors,
-      technicalJobId: syncStatus?.job_id ?? null,
     };
   }
 
   return {
-    inspectionKind,
-    indexingKind,
+    ...shared,
     tone: "ok",
     headline: checkedTimeText
       ? `Không thấy thay đổi tại lần kiểm tra lúc ${checkedTimeText}`
@@ -372,14 +498,7 @@ export function deriveVaultStatusDisplay(input: VaultStatusInput): VaultStatusDi
     detail: syncedTimeText
       ? `Cập nhật kho thành công gần nhất lúc ${syncedTimeText}.`
       : "Tài liệu đã sẵn sàng để hỏi đáp.",
-    checkedTimeText,
-    syncedTimeText,
     primaryAction: "none",
-    conflictsCount: pendingConflictsCount,
-    failedFileCount: totalFailedFiles,
-    unsupportedFileCount: treeHealth.unsupportedFiles,
-    technicalErrors,
-    technicalJobId: syncStatus?.job_id ?? null,
   };
 }
 

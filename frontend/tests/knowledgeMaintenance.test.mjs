@@ -312,3 +312,277 @@ test("KM07 troubleshoot state enforces explicit unknown estimates and disables u
   assert.match(recoveryFailed.headline, /Chưa thể dùng hỏi đáp/);
   assert.match(recoveryFailed.headline, /Lịch sử trò chuyện vẫn được giữ/);
 });
+
+test("BE inspection null never shows green synced state", () => {
+  const state = deriveVaultStatusDisplay({
+    tree: { collections: [], total_files: 3, total_chunks: 10, last_indexed_at: "2026-11-29T10:00:00Z" },
+    inspection: null,
+    inspectionError: false,
+    isCheckingDiff: false,
+    lastCheckedAt: null,
+    syncStatus: undefined,
+    pendingConflictsCount: 0,
+  });
+
+  assert.equal(state.inspectionKind, "unknown");
+  assert.notEqual(state.tone, "ok");
+  assert.equal(state.checkedTimeText, null);
+  assert.equal(state.primaryAction, "check");
+  assertNoJargon(`${state.headline} ${state.detail}`);
+});
+
+test("BE inspection with root_accessible=false surfaces destructive error state", () => {
+  const state = deriveVaultStatusDisplay({
+    tree: { collections: [], total_files: 3, total_chunks: 10, last_indexed_at: "2026-11-29T10:00:00Z" },
+    inspection: {
+      checked_at: "2026-11-30T00:15:00Z",
+      last_sync_status: "completed",
+      last_sync_at: "2026-11-29T10:00:00Z",
+      last_sync_errors: [],
+      scan_complete: false,
+      root_accessible: false,
+      scan_errors: ["Vault directory does not exist"],
+      scan_skipped: [],
+      added: [],
+      modified: [],
+      deleted: [],
+      pending_changes: null,
+      file_errors: [],
+      unsupported: [],
+      integrity: "unknown",
+      compatibility: "unknown",
+      conflict_coverage: "unknown",
+      generation: null,
+    },
+    inspectionError: false,
+    isCheckingDiff: false,
+    lastCheckedAt: "2026-11-30T00:15:00Z",
+    syncStatus: undefined,
+    pendingConflictsCount: 0,
+  });
+
+  assert.equal(state.inspectionKind, "error");
+  assert.equal(state.tone, "destructive");
+  assert.match(state.headline, /Không thể kiểm tra thư mục/);
+  assert.ok(state.technicalErrors.includes("Vault directory does not exist"));
+  assertNoJargon(`${state.headline} ${state.detail}`);
+});
+
+test("BE inspection with scan_complete=false and pending_changes=null never reports 0 changes or ok", () => {
+  const state = deriveVaultStatusDisplay({
+    tree: { collections: [], total_files: 3, total_chunks: 10, last_indexed_at: "2026-11-29T10:00:00Z" },
+    inspection: {
+      checked_at: "2026-11-30T00:15:00Z",
+      last_sync_status: "completed",
+      last_sync_at: "2026-11-29T10:00:00Z",
+      last_sync_errors: [],
+      scan_complete: false,
+      root_accessible: true,
+      scan_errors: ["PermissionError on private/"],
+      scan_skipped: ["private/"],
+      added: [],
+      modified: [],
+      deleted: [],
+      pending_changes: null,
+      file_errors: [],
+      unsupported: [],
+      integrity: "unknown",
+      compatibility: "unknown",
+      conflict_coverage: "unknown",
+      generation: null,
+    },
+    inspectionError: false,
+    isCheckingDiff: false,
+    lastCheckedAt: "2026-11-30T00:15:00Z",
+    syncStatus: undefined,
+    pendingConflictsCount: 0,
+  });
+
+  assert.equal(state.inspectionKind, "partial");
+  assert.notEqual(state.tone, "ok");
+  assert.equal(state.tone, "warn");
+  assert.equal(state.pendingChangesCount, null);
+  assert.equal(state.scanComplete, false);
+  assert.equal(state.scanSkippedCount, 1);
+  assert.equal(state.headline.includes("0 thay đổi"), false);
+  assert.match(state.headline, /chưa trọn vẹn|chưa quét hết/i);
+  assertNoJargon(`${state.headline} ${state.detail}`);
+});
+
+test("BE inspection clean snapshot shows observed clean and exposes unknown integrity dimensions", () => {
+  const state = deriveVaultStatusDisplay({
+    tree: { collections: [], total_files: 2, total_chunks: 8, last_indexed_at: "2026-11-29T10:00:00Z" },
+    inspection: {
+      checked_at: "2026-11-30T00:20:00Z",
+      last_sync_status: "completed",
+      last_sync_at: "2026-11-29T10:00:00Z",
+      last_sync_errors: [],
+      scan_complete: true,
+      root_accessible: true,
+      scan_errors: [],
+      scan_skipped: [],
+      added: [],
+      modified: [],
+      deleted: [],
+      pending_changes: 0,
+      file_errors: [],
+      unsupported: [],
+      integrity: "unknown",
+      compatibility: "unknown",
+      conflict_coverage: "unknown",
+      generation: null,
+    },
+    inspectionError: false,
+    isCheckingDiff: false,
+    lastCheckedAt: "2026-11-30T00:20:00Z",
+    syncStatus: undefined,
+    pendingConflictsCount: 0,
+  });
+
+  assert.equal(state.inspectionKind, "observed_clean");
+  assert.equal(state.tone, "ok");
+  assert.equal(state.pendingChangesCount, 0);
+  assert.match(state.headline, /Không thấy thay đổi/);
+  assert.deepEqual(state.unknownDimensions, ["integrity", "compatibility", "conflict_coverage"]);
+  assertNoJargon(`${state.headline} ${state.detail}`);
+});
+
+test("BE inspection surfaces pending changes, file_errors, and unsupported without over-claiming", () => {
+  const changed = deriveVaultStatusDisplay({
+    tree: { collections: [], total_files: 2, total_chunks: 8, last_indexed_at: "2026-11-29T10:00:00Z" },
+    inspection: {
+      checked_at: "2026-11-30T00:20:00Z",
+      last_sync_status: "completed",
+      last_sync_at: "2026-11-29T10:00:00Z",
+      last_sync_errors: [],
+      scan_complete: true,
+      root_accessible: true,
+      scan_errors: [],
+      scan_skipped: [],
+      added: ["new.md"],
+      modified: ["edit.docx"],
+      deleted: [],
+      pending_changes: 2,
+      file_errors: [],
+      unsupported: [],
+      integrity: "unknown",
+      compatibility: "unknown",
+      conflict_coverage: "unknown",
+      generation: null,
+    },
+    inspectionError: false,
+    isCheckingDiff: false,
+    lastCheckedAt: null,
+    syncStatus: undefined,
+    pendingConflictsCount: 0,
+  });
+
+  assert.equal(changed.inspectionKind, "changed");
+  assert.equal(changed.tone, "warn");
+  assert.equal(changed.primaryAction, "sync");
+  assert.equal(changed.diffCounts?.added, 1);
+  assert.equal(changed.diffCounts?.modified, 1);
+
+  const unsupportedOnly = deriveVaultStatusDisplay({
+    tree: { collections: [], total_files: 2, total_chunks: 8, last_indexed_at: "2026-11-29T10:00:00Z" },
+    inspection: {
+      checked_at: "2026-11-30T00:20:00Z",
+      last_sync_status: "completed",
+      last_sync_at: "2026-11-29T10:00:00Z",
+      last_sync_errors: [],
+      scan_complete: true,
+      root_accessible: true,
+      scan_errors: [],
+      scan_skipped: [],
+      added: [],
+      modified: [],
+      deleted: [],
+      pending_changes: 0,
+      file_errors: [],
+      unsupported: ["photo.png"],
+      integrity: "unknown",
+      compatibility: "unknown",
+      conflict_coverage: "unknown",
+      generation: null,
+    },
+    inspectionError: false,
+    isCheckingDiff: false,
+    lastCheckedAt: null,
+    syncStatus: undefined,
+    pendingConflictsCount: 0,
+  });
+
+  assert.equal(unsupportedOnly.indexingKind, "unsupported_only");
+  assert.equal(unsupportedOnly.tone, "warn");
+  assert.equal(unsupportedOnly.unsupportedFileCount, 1);
+  assertNoJargon(`${changed.headline} ${changed.detail} ${unsupportedOnly.headline} ${unsupportedOnly.detail}`);
+});
+
+test("BE sync job completed_with_errors stays warn even when result.errors is empty (scan_complete=false)", () => {
+  const state = deriveVaultStatusDisplay({
+    tree: { collections: [], total_files: 2, total_chunks: 8, last_indexed_at: "2026-11-29T10:00:00Z" },
+    inspection: undefined,
+    inspectionError: false,
+    isCheckingDiff: false,
+    lastCheckedAt: null,
+    syncStatus: {
+      job_id: "job-cwe",
+      status: "completed_with_errors",
+      phase: "completed",
+      current_file: "",
+      processed_files: 2,
+      total_files: 2,
+      detail: "Hoàn tất nhưng quét chưa đủ thư mục",
+      result: {
+        added: 0,
+        updated: 1,
+        deleted: 0,
+        unchanged: 1,
+        skipped: 0,
+        errors: [],
+        duration_ms: 400,
+        scan_complete: false,
+        outcome: "completed_with_errors",
+      },
+      error: "",
+      started_at: "2026-11-30T00:00:00Z",
+      updated_at: "2026-11-30T00:00:05Z",
+    },
+    pendingConflictsCount: 0,
+  });
+
+  assert.equal(state.indexingKind, "partial_errors");
+  assert.equal(state.tone, "warn");
+  assert.equal(state.syncOutcome, "completed_with_errors");
+  assertNoJargon(`${state.headline} ${state.detail}`);
+});
+
+test("BE shutdown interruption (status=failed, phase=cancelled) reports interrupted update honestly", () => {
+  const state = deriveVaultStatusDisplay({
+    tree: { collections: [], total_files: 2, total_chunks: 8, last_indexed_at: "2026-11-29T10:00:00Z" },
+    inspection: undefined,
+    inspectionError: false,
+    isCheckingDiff: false,
+    lastCheckedAt: null,
+    syncStatus: {
+      job_id: "job-int",
+      status: "failed",
+      phase: "cancelled",
+      current_file: "big.pdf",
+      processed_files: 1,
+      total_files: 5,
+      detail: "",
+      result: null,
+      error: "Interrupted by server shutdown",
+      started_at: "2026-11-30T00:00:00Z",
+      updated_at: "2026-11-30T00:00:05Z",
+    },
+    pendingConflictsCount: 0,
+  });
+
+  assert.equal(state.indexingKind, "failed");
+  assert.equal(state.tone, "destructive");
+  assert.match(state.headline, /gián đoạn/i);
+  assert.ok(state.technicalErrors.includes("Interrupted by server shutdown"));
+  assertNoJargon(`${state.headline} ${state.detail}`);
+});
