@@ -307,3 +307,66 @@ def test_resolve_citation_api_endpoint_is_scoped_to_turn_evidence_only(tmp_path:
         assert body_amb["state"] == "ambiguous"
         assert body_amb["primary_index"] is None
         assert body_amb["indices"] == [0, 1]
+
+        # Malformed citation field types must fail-safe to 200 invalid, never 500
+        malformed_cits = [
+            {
+                "source_type": "chunk",
+                "chunk_id": "bad-id",
+                "file_id": 12345,
+                "title": "handbook.pdf",
+                "page_start": "not-an-int",
+                "page_end": True,
+                "label": ["unexpected-list"],
+            },
+            {
+                "source_type": "chunk",
+                "chunk_id": 2,
+                "file_id": "fid-bool",
+                "title": "handbook.pdf",
+                "page_start": True,
+                "page_end": False,
+            },
+            {
+                "source_type": "tabular",
+                "title": "rates.xlsx",
+                "sheet_name": "BT2026",
+                "row_index": "bad-row",
+            },
+        ]
+        for bad_label in (
+            "[handbook.pdf | Trang 1]",
+            "[Trang 1]",
+            "[rates.xlsx | Sheet BT2026, Dòng 1]",
+            "   ",
+        ):
+            bad_resp = client.post(
+                "/api/chat/resolve-citation",
+                json={"label": bad_label, "citations": malformed_cits},
+            )
+            assert bad_resp.status_code == 200
+            bad_body = bad_resp.json()
+            assert bad_body["state"] == "invalid"
+            assert bad_body["indices"] == []
+            assert bad_body["primary_index"] is None
+            assert bad_body["evidence_refs"] == []
+
+
+def test_resolve_citation_handles_malformed_types_without_raising() -> None:
+    malformed: list[Any] = [
+        None,
+        "not-a-dict",
+        {"title": "a.pdf", "page_start": "abc", "page_end": "xyz"},
+        {"title": "a.pdf", "page_start": True, "page_end": 5},
+        {"title": "a.pdf", "page_start": 3.5},
+        {"title": "a.pdf", "page_start": 0},
+        {"title": "a.pdf", "page_start": 5, "page_end": "bad"},
+        {"title": "b.md", "line_start": [1], "line_end": {"bad": 2}},
+        {"title": 999, "page_start": 5},
+    ]
+    for lbl in ("[a.pdf | Trang 1]", "[a.pdf | Trang 5]", "[Trang 5]", "[b.md | Dòng 1]"):
+        res = resolve_citation(lbl, malformed)  # type: ignore[arg-type]
+        assert res.state == "invalid"
+        assert res.indices == []
+        assert res.primary_index is None
+        assert res.evidence_refs == []

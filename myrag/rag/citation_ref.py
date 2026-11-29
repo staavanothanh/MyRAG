@@ -181,23 +181,54 @@ def parse_citation_ref(label: str) -> CitationRef:
     )
 
 
+def _safe_str(val: Any) -> str:
+    return val.strip() if isinstance(val, str) else ""
+
+
+def _coerce_int(val: Any) -> int | None:
+    if val is None or isinstance(val, (bool, float)):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, str):
+        clean = val.strip()
+        if re.fullmatch(r"-?\d+", clean):
+            return int(clean)
+    return None
+
+
+def _coerce_positive_int(val: Any) -> int | None:
+    parsed = _coerce_int(val)
+    return parsed if parsed is not None and parsed >= 1 else None
+
+
 def _file_identity(c: dict[str, Any]) -> str:
-    fid = str(c.get("file_id") or "").strip()
+    fid = _safe_str(c.get("file_id"))
     if fid:
         return f"id:{fid}"
-    return f"title:{str(c.get('title') or '').strip().lower()}"
+    return f"title:{_safe_str(c.get('title')).lower()}"
 
 
 def _is_pdf_evidence(c: dict[str, Any]) -> bool:
-    if str(c.get("source_type") or "") == "tabular":
+    if _safe_str(c.get("source_type")) == "tabular":
         return False
-    title = str(c.get("title") or "").strip().lower()
-    rel_path = str(c.get("rel_path") or "").strip().lower()
-    return title.endswith(".pdf") or rel_path.endswith(".pdf") or c.get("page_start") is not None
+    title = _safe_str(c.get("title")).lower()
+    if not title and not _safe_str(c.get("file_id")):
+        return False
+    rel_path = _safe_str(c.get("rel_path")).lower()
+    return (
+        title.endswith(".pdf")
+        or rel_path.endswith(".pdf")
+        or _coerce_positive_int(c.get("page_start")) is not None
+    )
 
 
 def _is_line_evidence(c: dict[str, Any]) -> bool:
-    return str(c.get("source_type") or "") != "tabular" and c.get("line_start") is not None
+    if _safe_str(c.get("source_type")) == "tabular":
+        return False
+    if not _safe_str(c.get("title")) and not _safe_str(c.get("file_id")):
+        return False
+    return _coerce_positive_int(c.get("line_start")) is not None
 
 
 def _merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -233,12 +264,17 @@ def _resolve_interval_group(
     intervals: list[tuple[int, int]] = []
     idx_intervals: list[tuple[int, tuple[int, int]]] = []
     for idx, cit in group:
-        raw_s = cit.get(start_key)
-        if raw_s is None:
+        s = _coerce_positive_int(cit.get(start_key))
+        if s is None:
             continue
-        s = int(raw_s)
         raw_e = cit.get(end_key)
-        e = int(raw_e) if raw_e is not None else s
+        if raw_e is None:
+            e = s
+        else:
+            e_parsed = _coerce_positive_int(raw_e)
+            if e_parsed is None:
+                continue
+            e = e_parsed
         if e < s:
             e = s
         iv = (s, e)
@@ -251,156 +287,117 @@ def _resolve_interval_group(
     return [idx for idx, iv in idx_intervals if _intervals_overlap(iv, target)]
 
 
+def _invalid_resolution(ref: CitationRef, reason: str) -> CitationResolution:
+    return CitationResolution(
+        state="invalid",
+        indices=[],
+        primary_index=None,
+        evidence_refs=[],
+        parsed=ref,
+        reason=reason,
+    )
+
+
+def _resolve_titleless_interval(
+    *,
+    ref: CitationRef,
+    citations: Sequence[dict[str, Any]],
+    predicate: Any,
+    start_key: str,
+    end_key: str,
+    kind_label: str,
+    no_source_reason: str,
+    missing_span_reason: str,
+) -> CitationResolution:
+    assert ref.span_start is not None and ref.span_end is not None
+    target = (ref.span_start, ref.span_end)
+    groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    for idx, cit in enumerate(citations):
+        if isinstance(cit, dict) and predicate(cit):
+            groups.setdefault(_file_identity(cit), []).append((idx, cit))
+    if not groups:
+        return _invalid_resolution(ref, no_source_reason)
+    matched_indices: list[int] = []
+    for grp in groups.values():
+        matched_indices.extend(_resolve_interval_group(grp, target, start_key, end_key))
+    matched_indices = sorted(set(matched_indices))
+    if not matched_indices:
+        return _invalid_resolution(ref, missing_span_reason)
+    if len(groups) == 1:
+        return CitationResolution(
+            state="resolved",
+            indices=matched_indices,
+            primary_index=matched_indices[0],
+            evidence_refs=[citations[i] for i in matched_indices],
+            parsed=ref,
+            reason=f"Khớp duy nhất một tài liệu {kind_label} trong lượt hiện tại.",
+        )
+    return CitationResolution(
+        state="ambiguous",
+        indices=matched_indices,
+        primary_index=None,
+        evidence_refs=[citations[i] for i in matched_indices],
+        parsed=ref,
+        reason=(
+            f"Nhãn thiếu tên tài liệu trong khi lượt hiện tại có "
+            f"{len(groups)} tài liệu {kind_label}."
+        ),
+    )
+
+
 def resolve_citation(label: str, citations: Sequence[dict[str, Any]]) -> CitationResolution:
     """Resolve a citation label strictly against the current turn's `citations` evidence."""
+    if not isinstance(label, str):
+        return _invalid_resolution(
+            CitationRef(raw_label="", title=None, loc_type="unknown", is_valid_syntax=False),
+            "Nhãn trích dẫn không hợp lệ.",
+        )
     ref = parse_citation_ref(label)
     if not citations:
-        return CitationResolution(
-            state="invalid",
-            indices=[],
-            primary_index=None,
-            evidence_refs=[],
-            parsed=ref,
-            reason="Không có bằng chứng nào trong lượt hiện tại.",
-        )
+        return _invalid_resolution(ref, "Không có bằng chứng nào trong lượt hiện tại.")
 
     if not ref.is_valid_syntax or ref.loc_type == "unknown":
-        return CitationResolution(
-            state="invalid",
-            indices=[],
-            primary_index=None,
-            evidence_refs=[],
-            parsed=ref,
-            reason="Cú pháp hoặc dải trang/dòng của trích dẫn không hợp lệ.",
-        )
+        return _invalid_resolution(ref, "Cú pháp hoặc dải trang/dòng của trích dẫn không hợp lệ.")
 
     if ref.title is None:
         if ref.loc_type == "page" and ref.span_start is not None and ref.span_end is not None:
-            target = (ref.span_start, ref.span_end)
-            pdf_groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
-            for idx, cit in enumerate(citations):
-                if _is_pdf_evidence(cit):
-                    pdf_groups.setdefault(_file_identity(cit), []).append((idx, cit))
-            if not pdf_groups:
-                return CitationResolution(
-                    state="invalid",
-                    indices=[],
-                    primary_index=None,
-                    evidence_refs=[],
-                    parsed=ref,
-                    reason="Bằng chứng lượt hiện tại không có tài liệu PDF.",
-                )
-            matched_indices: list[int] = []
-            for grp in pdf_groups.values():
-                matched_indices.extend(
-                    _resolve_interval_group(grp, target, "page_start", "page_end")
-                )
-            matched_indices = sorted(set(matched_indices))
-            if not matched_indices:
-                return CitationResolution(
-                    state="invalid",
-                    indices=[],
-                    primary_index=None,
-                    evidence_refs=[],
-                    parsed=ref,
-                    reason="Trang hoặc dải trang không nằm trong bằng chứng lượt hiện tại.",
-                )
-            if len(pdf_groups) == 1:
-                return CitationResolution(
-                    state="resolved",
-                    indices=matched_indices,
-                    primary_index=matched_indices[0],
-                    evidence_refs=[citations[i] for i in matched_indices],
-                    parsed=ref,
-                    reason="Khớp duy nhất một tài liệu PDF trong lượt hiện tại.",
-                )
-            return CitationResolution(
-                state="ambiguous",
-                indices=matched_indices,
-                primary_index=None,
-                evidence_refs=[citations[i] for i in matched_indices],
-                parsed=ref,
-                reason=(
-                    f"Nhãn thiếu tên tài liệu trong khi lượt hiện tại có "
-                    f"{len(pdf_groups)} tài liệu PDF."
+            return _resolve_titleless_interval(
+                ref=ref,
+                citations=citations,
+                predicate=_is_pdf_evidence,
+                start_key="page_start",
+                end_key="page_end",
+                kind_label="PDF",
+                no_source_reason="Bằng chứng lượt hiện tại không có tài liệu PDF.",
+                missing_span_reason=(
+                    "Trang hoặc dải trang không nằm trong bằng chứng lượt hiện tại."
                 ),
             )
 
         if ref.loc_type == "line" and ref.span_start is not None and ref.span_end is not None:
-            target = (ref.span_start, ref.span_end)
-            line_groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
-            for idx, cit in enumerate(citations):
-                if _is_line_evidence(cit):
-                    line_groups.setdefault(_file_identity(cit), []).append((idx, cit))
-            if not line_groups:
-                return CitationResolution(
-                    state="invalid",
-                    indices=[],
-                    primary_index=None,
-                    evidence_refs=[],
-                    parsed=ref,
-                    reason="Bằng chứng lượt hiện tại không có vị trí dòng văn bản.",
-                )
-            matched_indices = []
-            for grp in line_groups.values():
-                matched_indices.extend(
-                    _resolve_interval_group(grp, target, "line_start", "line_end")
-                )
-            matched_indices = sorted(set(matched_indices))
-            if not matched_indices:
-                return CitationResolution(
-                    state="invalid",
-                    indices=[],
-                    primary_index=None,
-                    evidence_refs=[],
-                    parsed=ref,
-                    reason="Dải dòng không nằm trong bằng chứng lượt hiện tại.",
-                )
-            if len(line_groups) == 1:
-                return CitationResolution(
-                    state="resolved",
-                    indices=matched_indices,
-                    primary_index=matched_indices[0],
-                    evidence_refs=[citations[i] for i in matched_indices],
-                    parsed=ref,
-                    reason="Khớp duy nhất một tài liệu văn bản trong lượt hiện tại.",
-                )
-            return CitationResolution(
-                state="ambiguous",
-                indices=matched_indices,
-                primary_index=None,
-                evidence_refs=[citations[i] for i in matched_indices],
-                parsed=ref,
-                reason=(
-                    f"Nhãn thiếu tên tài liệu trong khi lượt hiện tại có "
-                    f"{len(line_groups)} tài liệu văn bản."
-                ),
+            return _resolve_titleless_interval(
+                ref=ref,
+                citations=citations,
+                predicate=_is_line_evidence,
+                start_key="line_start",
+                end_key="line_end",
+                kind_label="văn bản",
+                no_source_reason="Bằng chứng lượt hiện tại không có vị trí dòng văn bản.",
+                missing_span_reason="Dải dòng không nằm trong bằng chứng lượt hiện tại.",
             )
 
-        return CitationResolution(
-            state="invalid",
-            indices=[],
-            primary_index=None,
-            evidence_refs=[],
-            parsed=ref,
-            reason="Trích dẫn thiếu tên tài liệu.",
-        )
+        return _invalid_resolution(ref, "Trích dẫn thiếu tên tài liệu.")
 
     # Title-qualified citation
     target_title = ref.title.strip().lower()
     file_groups: dict[str, list[tuple[int, dict[str, Any]]]] = {}
     for idx, cit in enumerate(citations):
-        if str(cit.get("title") or "").strip().lower() == target_title:
+        if isinstance(cit, dict) and _safe_str(cit.get("title")).lower() == target_title:
             file_groups.setdefault(_file_identity(cit), []).append((idx, cit))
 
     if not file_groups:
-        return CitationResolution(
-            state="invalid",
-            indices=[],
-            primary_index=None,
-            evidence_refs=[],
-            parsed=ref,
-            reason=f"Tài liệu '{ref.title}' không có trong bằng chứng lượt hiện tại.",
+        return _invalid_resolution(
+            ref, f"Tài liệu '{ref.title}' không có trong bằng chứng lượt hiện tại."
         )
 
     matched_file_groups: list[list[int]] = []
@@ -418,10 +415,10 @@ def resolve_citation(label: str, citations: Sequence[dict[str, Any]]) -> Citatio
             sheet_low = (ref.sheet_name or "").strip().lower()
 
             def _cit_sheet(cit: dict[str, Any]) -> str:
-                direct = str(cit.get("sheet_name") or "").strip().lower()
+                direct = _safe_str(cit.get("sheet_name")).lower()
                 if direct:
                     return direct
-                parsed_lbl = parse_citation_ref(str(cit.get("label") or ""))
+                parsed_lbl = parse_citation_ref(_safe_str(cit.get("label")))
                 return (parsed_lbl.sheet_name or "").strip().lower()
 
             tab_grp = [
@@ -434,15 +431,15 @@ def resolve_citation(label: str, citations: Sequence[dict[str, Any]]) -> Citatio
             else:
                 hits = [idx for idx, _ in tab_grp]
         elif ref.loc_type == "chunk" and ref.chunk_id is not None:
-            hits = [idx for idx, cit in grp if cit.get("chunk_id") == ref.chunk_id]
+            hits = [idx for idx, cit in grp if _coerce_int(cit.get("chunk_id")) == ref.chunk_id]
         elif ref.loc_type == "section":
             sec_low = (ref.section_path or "").strip().lower()
             raw_low = ref.raw_label.lower()
             hits = [
                 idx
                 for idx, cit in grp
-                if str(cit.get("label") or "").strip().lower() == raw_low
-                or (sec_low and str(cit.get("section_path") or "").strip().lower() == sec_low)
+                if _safe_str(cit.get("label")).lower() == raw_low
+                or (sec_low and _safe_str(cit.get("section_path")).lower() == sec_low)
             ]
         elif ref.loc_type == "file":
             hits = [idx for idx, _ in grp]
@@ -451,13 +448,8 @@ def resolve_citation(label: str, citations: Sequence[dict[str, Any]]) -> Citatio
             matched_file_groups.append(hits)
 
     if not matched_file_groups:
-        return CitationResolution(
-            state="invalid",
-            indices=[],
-            primary_index=None,
-            evidence_refs=[],
-            parsed=ref,
-            reason="Vị trí trích dẫn không nằm trong bằng chứng lượt hiện tại.",
+        return _invalid_resolution(
+            ref, "Vị trí trích dẫn không nằm trong bằng chứng lượt hiện tại."
         )
 
     all_indices = sorted({i for grp_hits in matched_file_groups for i in grp_hits})
