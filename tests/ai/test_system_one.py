@@ -255,3 +255,17 @@ async def test_scan_injections_batched_isolates_malicious_chunk_and_fails_loud()
 
     with pytest.raises(RateLimitError):
         await SystemOneJudge(RateLimitedS1()).scan_injections_batched(chunks, batch_chars=200)
+
+
+@pytest.mark.asyncio
+async def test_verify_answer_and_citations_tracks_answer_checked_vs_total_chars() -> None:
+    judge = SystemOneJudge(FakeSystemOneAdapter())
+    long_ans = "A" * 4500
+    scores = await judge.verify_answer_and_citations(
+        question="q",
+        evidence_items=[{"label": "doc.pdf | Trang 1", "excerpt": "A"}],
+        answer=long_ans,
+        has_matched_citations=True,
+    )
+    assert scores.answer_checked_chars == 4000
+    assert scores.answer_total_chars == 4500

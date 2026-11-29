@@ -2,10 +2,12 @@
 
 import json
 from collections.abc import AsyncIterator
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, status
 from fastapi.responses import StreamingResponse
 from loguru import logger
+from pydantic import BaseModel, Field
 
 from myrag.api.dependencies import AppContainer, get_container
 from myrag.api.schemas import (
@@ -16,8 +18,27 @@ from myrag.api.schemas import (
     SessionUpdate,
 )
 from myrag.exceptions import InvalidInputError, MyRAGError, format_user_error
+from myrag.rag.citation_ref import resolve_citation
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
+
+
+class ResolveCitationRequest(BaseModel):
+    """Turn-scoped citation resolution request (never grants Vault file access)."""
+
+    label: str = Field(default="", max_length=500)
+    citations: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ResolveCitationResponse(BaseModel):
+    """Structured outcome returned by the common citation resolver."""
+
+    state: Literal["resolved", "ambiguous", "invalid"]
+    indices: list[int]
+    primary_index: int | None
+    evidence_refs: list[dict[str, Any]]
+    parsed: dict[str, Any] | None = None
+    reason: str = ""
 
 
 def _format_sse(event: str, data: dict[str, object]) -> str:
@@ -128,4 +149,18 @@ async def stream_chat(
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
+    )
+
+
+@router.post("/resolve-citation", response_model=ResolveCitationResponse)
+async def resolve_turn_citation(payload: ResolveCitationRequest) -> ResolveCitationResponse:
+    """Resolve an inline citation label strictly against the current turn's evidence."""
+    res = resolve_citation(payload.label, payload.citations)
+    return ResolveCitationResponse(
+        state=res.state,
+        indices=res.indices,
+        primary_index=res.primary_index,
+        evidence_refs=res.evidence_refs,
+        parsed=res.parsed.to_dict(),
+        reason=res.reason,
     )
