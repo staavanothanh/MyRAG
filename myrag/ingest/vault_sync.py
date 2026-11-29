@@ -26,6 +26,7 @@ from myrag.ingest.doc_tree import (
 )
 from myrag.ingest.track_a_tabular import TRACK_A_EXTENSIONS, extract_track_a
 from myrag.ingest.track_c import extract_track_c
+from myrag.ingest.writer_lock import index_writer_lock
 from myrag.utils.chunking import ChunkSpec, chunk_blocks
 
 ProgressCallback = Callable[[str, str, int, int, str], None]
@@ -221,6 +222,17 @@ class VaultSync:
             await self.tabular_store.drop_tables(old_tables)
 
     async def sync(self, *, on_progress: ProgressCallback | None = None) -> SyncReport:
+        # Keep the lock until the worker finishes even if its caller is cancelled;
+        # cancelling to_thread does not stop an already running filesystem write.
+        with index_writer_lock(self.store.db_path.parent.resolve()):
+            task = asyncio.create_task(self._sync_locked(on_progress=on_progress))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+
+    async def _sync_locked(self, *, on_progress: ProgressCallback | None = None) -> SyncReport:
         t0 = time.perf_counter()
         report = SyncReport()
         if on_progress is not None:
