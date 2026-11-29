@@ -234,3 +234,33 @@
 - **Frontend checks (sau `1517993`, `frontend/` không đổi từ `9ba2325`):**
   - `npm run lint` · `./node_modules/.bin/tsc --noEmit` · `node --test tests/verification.test.mjs` → **PASS (`4 pass, 0 fail`)**
   - `./node_modules/.bin/next build --webpack` → **PASS** (đã chạy tại `9ba2325`, chưa sửa `frontend/` sau đó; tại gốc dùng `npm run build`).
+
+---
+
+## 13. M6 Differential Pha A/B trên `BIEU THUE XNK 2026.04.05 up.xlsx` (Wave 5)
+
+- **Base tích hợp:** `120f879` (`120f879b7f468e8332d1d663df740118827ec4f0` trên `integration/claude-hardening`, đã `git merge --ff-only`)
+- **Nguồn kiểm chứng (read-only, bản sao chạy trong `tempfile.TemporaryDirectory()`):**
+  - Path: `D:/Learning_Programing/my-project/MyRAG/.agents/data/BIEU THUE XNK 2026.04.05 up.xlsx` (`34,981,208` bytes)
+  - SHA-256 trước và sau chạy: `58b22987b2587a90e9cf277e54dade9702fad58fe4f98809f8cbea4b507d9517` (`source_hash_unchanged: True`)
+- **Xác nhận mức phù hợp mẫu `BT2026` theo `claude-discuss.md`:**
+  - **Đạt chuẩn mẫu `BT2026`:** Tổng **38 sheets** (khớp mốc *"hiện 38"* trong `claude-discuss.md`), có sheet `BT2026` (`19,897` dòng, `101` cột, `16,366` dòng `-`, `2,373` root, `1,158` dòng ghi chú/rỗng: `1` single-cell + `1,157` bắt đầu bằng `(`), độ sâu `1..6` (`max_depth=6`), khoảng cách xa nhất tới root `618` dòng (`EV-NK`), và **13,480 nhóm (`310,993` dòng)** vượt ngưỡng cũ `radius=6` (`1,539` nhóm vượt `40`).
+
+### 13.1. Kết quả Counts, Parity & Mismatches (toàn bộ 38 sheet / 417,485 dòng)
+
+| Chỉ số | Giá trị đo trên bản sao temp | Ghi chú |
+|---|---|---|
+| Tổng sheet / dòng extract & load DuckDB | `38 sheets` / `417,485 rows` | Extract `24.29s`, DuckDB load `13.14s` |
+| Dòng phân loại `-` (`is_dash=True`) | `349,438` | `349,431` có cha, `7` orphan hợp lệ |
+| Dòng gốc (`depth=0, is_dash=False`) | `53,448` | Tất cả `parent_row_index=None, parent_context=""` |
+| Dòng ghi chú/bỏ qua (`node=None`) | `14,599` | `13,152` single-cell, `199` numeric-only, `1,248` `(...)` |
+| **Mismatches Pha A vs Pha B (toàn bộ 417,485 dòng)** | **`0`** | `resolve_parent_context(..., scan_cap=10000)` khớp 100% `parent_context` |
+| **Direct DuckDB `TabularStore` check** | **`1,226 checked / 0 mismatches`** | Mẫu phân tầng + toàn bộ orphan trên `fetch_preceding_rows` thật |
+| **Lỗi con trỏ `parent_row_index` & rò rỉ note làm cha** | **`0` pointer errors / `0` note leaks** | Toàn bộ `parent_row_index` trỏ tới dòng hợp lệ phía trên |
+| Vị trí `7` orphan hợp lệ | `PL1` (`row_index` 7, 8; `depth=1`) & `CPTPP-XK` (`row_index` 9, 12, 15, 18, 21; `depth=3`) | Đều nằm đầu sheet trước root `depth=0` đầu tiên; không bịa cha |
+
+### 13.2. Regression & Validation sau `120f879`
+- Bổ sung `test_differential_six_levels_large_group_paren_note_and_rootless_subtree` trong [test_track_a_hierarchy.py](../../../tests/ingest/test_track_a_hierarchy.py#L350-L421) mô phỏng đúng các cấu trúc thực tế của `BT2026` (6 cấp `-`, nhóm `>600` dòng, ghi chú ngoặc đơn nhiều cột và nhánh `depth=3/4` không có root đầu bảng) mà không phụ thuộc file `.xlsx` ngoài git.
+- **Hierarchy & Tabular suite:** `pytest tests/rag/test_hierarchy.py tests/ingest/test_track_a_hierarchy.py tests/ingest/test_track_a_tabular.py tests/db/test_tabular_store.py tests/acceptance/test_hierarchy.py -v` → **`16 passed in 7.71s`**
+- **Full backend suite + lint/format/typecheck:** `ruff format --check myrag tests` (`116 files already formatted`) · `ruff check myrag tests` (`All checks passed!`) · `mypy myrag` (`Success: no issues found in 55 source files`) · `pytest tests/ -q --tb=short` → **`210 passed, 1 warning in 65.99s`**
+- **Khuyến nghị M6 / Pha A:** Dù Pha A và Pha B đạt parity **100% (0/417,485 mismatch)** trên `BIEU THUE XNK 2026.04.05 up.xlsx`, vẫn **giữ fallback Pha A** trong [tabular_query.py](../../../myrag/rag/tabular_query.py#L366-L373) tới khi TechLead/BE xác nhận re-index xong DB thật (nếu có) và bảo đảm `SELECT` luôn có cột `parent_context`.
