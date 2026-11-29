@@ -1,8 +1,15 @@
 "use client";
 
 import { useState } from "react";
-import { Copy, Settings as SettingsIcon, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import {
+  Copy,
+  Settings as SettingsIcon,
+  ShieldCheck,
+  SlidersHorizontal,
+  Wrench,
+} from "lucide-react";
 import { toast } from "sonner";
+import { TroubleshootPanel } from "@/components/TroubleshootPanel";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -27,9 +34,14 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+export type SettingsTab = "basic" | "advanced" | "troubleshoot";
+
 interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  initialTab?: SettingsTab;
+  totalVaultFiles?: number;
+  lastSyncedTimeText?: string | null;
   settings: SettingsResponse | undefined;
   securityPosture?: SecurityPostureResponse;
   telemetrySummary?: TelemetrySummaryResponse;
@@ -37,8 +49,6 @@ interface SettingsDialogProps {
   onApplyCalibration: (thresholds: S1Thresholds) => Promise<void>;
   onTokenSaved?: () => void;
 }
-
-type SettingsTab = "basic" | "advanced";
 
 const THRESHOLD_LABELS: { key: keyof S1Thresholds; label: string }[] = [
   { key: "injection", label: "Lọc nội dung bất thường (>=)" },
@@ -66,6 +76,9 @@ const DEFAULT_THRESHOLDS: S1Thresholds = {
 
 function SettingsDialogInner({
   onOpenChange,
+  initialTab = "basic",
+  totalVaultFiles = 0,
+  lastSyncedTimeText = null,
   settings,
   securityPosture,
   telemetrySummary,
@@ -73,7 +86,7 @@ function SettingsDialogInner({
   onApplyCalibration,
   onTokenSaved,
 }: Omit<SettingsDialogProps, "open">) {
-  const [activeTab, setActiveTab] = useState<SettingsTab>("basic");
+  const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [memoryMode, setMemoryMode] = useState<"command_only" | "suggest" | "auto">(
     settings?.memory_mode ?? "command_only"
   );
@@ -138,21 +151,40 @@ function SettingsDialogInner({
 
   return (
     <>
-      <div className="flex flex-wrap gap-1.5 border-b border-border pb-2">
+      <div
+        role="tablist"
+        aria-label="Mục cài đặt"
+        className="flex flex-wrap gap-1.5 border-b border-border pb-2"
+      >
         <Button
           type="button"
+          role="tab"
+          aria-selected={activeTab === "basic"}
           variant={activeTab === "basic" ? "default" : "ghost"}
           size="sm"
-          className="h-8 gap-1.5 text-xs"
+          className="h-9 md:h-8 gap-1.5 text-xs"
           onClick={() => setActiveTab("basic")}
         >
           <SettingsIcon className="h-3.5 w-3.5" /> Cơ bản
         </Button>
         <Button
           type="button"
+          role="tab"
+          aria-selected={activeTab === "troubleshoot"}
+          variant={activeTab === "troubleshoot" ? "default" : "ghost"}
+          size="sm"
+          className="h-9 md:h-8 gap-1.5 text-xs"
+          onClick={() => setActiveTab("troubleshoot")}
+        >
+          <Wrench className="h-3.5 w-3.5" /> Khắc phục sự cố
+        </Button>
+        <Button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "advanced"}
           variant={activeTab === "advanced" ? "default" : "ghost"}
           size="sm"
-          className="h-8 gap-1.5 text-xs"
+          className="h-9 md:h-8 gap-1.5 text-xs"
           onClick={() => setActiveTab("advanced")}
         >
           <SlidersHorizontal className="h-3.5 w-3.5" /> Nâng cao (Kỹ thuật)
@@ -248,6 +280,13 @@ function SettingsDialogInner({
             </div>
           </div>
         </div>
+      )}
+
+      {activeTab === "troubleshoot" && (
+        <TroubleshootPanel
+          totalFiles={totalVaultFiles}
+          lastSyncedTimeText={lastSyncedTimeText}
+        />
       )}
 
       {activeTab === "advanced" && (
@@ -464,16 +503,24 @@ function SettingsDialogInner({
         <Button variant="outline" size="sm" onClick={() => onOpenChange(false)}>
           Đóng
         </Button>
-        <Button size="sm" onClick={handleSave} disabled={saving}>
-          {saving ? "Đang lưu..." : "Lưu cài đặt"}
-        </Button>
+        {activeTab !== "troubleshoot" && (
+          <Button size="sm" onClick={handleSave} disabled={saving}>
+            {saving ? "Đang lưu..." : "Lưu cài đặt"}
+          </Button>
+        )}
       </div>
     </>
   );
 }
 
-export function SettingsDialog({ open, onOpenChange, settings, ...rest }: SettingsDialogProps) {
-  const formKey = `${open}-${settings?.memory_mode ?? ""}-${settings?.docs_update_mode ?? ""}-${settings?.daily_budget_usd ?? ""}-${settings?.llm_reasoning_enabled ?? ""}-${JSON.stringify(settings?.s1_thresholds ?? {})}`;
+export function SettingsDialog({
+  open,
+  onOpenChange,
+  initialTab = "basic",
+  settings,
+  ...rest
+}: SettingsDialogProps) {
+  const formKey = `${open}-${initialTab}-${settings?.memory_mode ?? ""}-${settings?.docs_update_mode ?? ""}-${settings?.daily_budget_usd ?? ""}-${settings?.llm_reasoning_enabled ?? ""}-${JSON.stringify(settings?.s1_thresholds ?? {})}`;
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -489,6 +536,7 @@ export function SettingsDialog({ open, onOpenChange, settings, ...rest }: Settin
           <SettingsDialogInner
             key={formKey}
             onOpenChange={onOpenChange}
+            initialTab={initialTab}
             settings={settings}
             {...rest}
           />
