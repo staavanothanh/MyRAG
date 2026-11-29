@@ -1,7 +1,7 @@
 # Thảo luận Kiến trúc #4 — Chiến lược Truy vấn Thống nhất & Các Đánh đổi Dài hạn
 
 - **Ngày lập:** 27/11/2026
-- **Trạng thái:** Bản thiết kế v4 lịch sử; hardening đã tích hợp tại `80777e6` ngày 29/11/2026. Các mô tả hiện trạng bên dưới phản ánh thời điểm lập tài liệu, không phải toàn bộ trạng thái code mới. Theo dõi nghiệm thu hiện tại tại [technical-delivery-claude-plan.md](./technical-delivery-claude-plan.md).
+- **Trạng thái:** Bản thiết kế v4 lịch sử; hardening đã nghiệm thu có giới hạn tại `16b43b2` ngày 29/11/2026. Các mô tả hiện trạng bên dưới phản ánh thời điểm lập tài liệu, không phải toàn bộ trạng thái code mới. Theo dõi nghiệm thu hiện tại tại [technical-delivery-claude-plan.md](./technical-delivery-claude-plan.md).
 - **Tham chiếu liên quan:** [discuss3.md](./discuss3.md) · [phase0-report.md](./phase0-report.md) · [ADRs](./adrs/README.md)
 
 ---
@@ -40,14 +40,14 @@ Qua phân tích sâu theo giao thức **Fable Thinking** trên dữ liệu thự
 
 ## 3. Năm Điểm yếu & Đánh đổi Cần Thảo luận Sâu Sau Này
 
-**Đối chiếu hardening ngày 29/11/2026, artifact `80777e6`:**
-- **1:** Chốt 1 thực sự gọi adapter System One; `direct` vẫn gọi model sinh câu trả lời. Đã có telemetry route/TTFT/planner/payload; giữ nối tiếp, chưa có p50/p95 provider thật để đổi router.
+**Đối chiếu hardening ngày 29/11/2026, artifact `16b43b2`:**
+- **1:** Chốt 1 thực sự gọi adapter System One; `direct` vẫn gọi model sinh câu trả lời. Telemetry route/TTFT/planner/payload có kiểm thử ba action. Pilot provider thật đạt 4/4 lượt, direct và tabular SQL mỗi route n=2; clarify chưa quan sát live, usage/cost unavailable. Giữ nối tiếp; pilot không đủ để đổi router/ngưỡng hoặc suy ra production p95.
 - **2:** Đã dùng SheetRef + alias, giao scope và SQL target validation. Sheet 61 và hơn ba target có regression; catalog overflow được báo rõ, không cắt im lặng. H2 collision không tái hiện nên không đổi naming/re-index vì giả thuyết đó.
-- **3:** Đã nối quét lùi có cap và ingest hai pha với `parent_row_index`; fixture và rehearsal rollback xanh. Giữ pha A vì chưa có BT2026 differential thực tế.
+- **3:** Đã nối quét lùi có cap và ingest hai pha với `parent_row_index`; fixture, rehearsal backup/re-index/rollback và differential BT2026 trên bản sao tạm đạt. QA kiểm độc lập 720 mẫu/38 sheet, 0 sai khác. Giữ pha A cho tương thích index cũ; chưa re-index Vault thật.
 - **4:** Coverage theo citation/answer/excerpt thực gửi; thiếu phủ buộc caution, kể cả full-document. Frontend legacy/partial không tự xanh. Chưa dùng map-reduce verification.
 - **5:** Verifier và Inspector dùng resolver cấu trúc dựa evidence; short/range/malformed/multilingual có regression. Không thêm custom regex hoặc keyword nghiệp vụ.
 
-**Nghiệm thu chưa hoàn tất:** QA cuối, browser E2E và số đo provider thật còn mở. Full suite TechLead: 196 passed; không thay thế các gate thực tế này. Các phần “Hiện trạng” sau đây được giữ làm bối cảnh thiết kế lịch sử.
+**Quyết định nghiệm thu:** QA khuyến nghị READY WITH RISKS; TechLead chấp thuận merge phạm vi hardening/measurement-only. Kiểm cuối trên `16b43b2`: 216 backend test và 4 frontend test đạt; Ruff, format, mypy, frontend lint và default production build đạt. Browser desktop/dev/excerpt có evidence QA trước đó; production-build browser/PDF canvas/mobile đầy đủ chưa được kiểm. Pilot không chứng nhận live đủ mọi route hoặc production SLA/cost. Xem [progress](./progress.md) và [QA cuối](./reports/qa-m5-live-final-48bdf92.md). Các phần “Hiện trạng” sau đây là bối cảnh thiết kế lịch sử.
 
 > [!NOTE]
 > Đây là các điểm đánh đổi có chủ đích ở v4 để hệ thống ổn định, phi-miền (`ADR-05`) và chạy nhanh ngay hôm nay — nhưng cần theo dõi và quyết định hướng tối ưu ở chặng kế tiếp.
