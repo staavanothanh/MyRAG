@@ -65,14 +65,14 @@ async def test_vault_sync_incremental_diff_and_track_c(tmp_path: Path) -> None:
     assert tree["total_files"] == 4
     assert tree["total_chunks"] >= 4
 
-    # An unreadable file is retried even when its bytes have not changed.
+    # Idempotent second sync performs zero re-indexing
     embed_calls_before = len(embedder.calls)
     r2 = await syncer.sync()
     assert r2.added == 0
     assert r2.updated == 0
     assert r2.deleted == 0
-    assert r2.unchanged == 3
-    assert r2.skipped == 1
+    assert r2.unchanged == 4
+    assert r2.skipped == 0
     assert len(embedder.calls) == embed_calls_before
 
     # Modify 1 file and delete 1 file -> incremental update & delete

@@ -12,14 +12,12 @@ from myrag.api.schemas import (
     DocumentTreeResponse,
     GDriveStatusResponse,
     GDriveSyncResponse,
-    KnowledgeInspectionResponse,
     SyncJobStatusResponse,
     SyncResponse,
     TabularPreviewResponse,
     VaultTreeResponse,
 )
-from myrag.exceptions import MyRAGError, NotFoundError
-from myrag.ingest.knowledge_maintenance import KnowledgeMaintenance
+from myrag.exceptions import NotFoundError
 from myrag.ingest.sync_jobs import SyncJobSnapshot, VaultSyncJobManager
 
 router = APIRouter(prefix="/api/vault", tags=["vault"])
@@ -45,8 +43,6 @@ def _to_job_response(snap: SyncJobSnapshot) -> SyncJobStatusResponse:
             skipped=int(snap.result["skipped"]),
             errors=list(snap.result.get("errors") or []),
             duration_ms=float(snap.result["duration_ms"]),
-            scan_complete=snap.result.get("scan_complete"),
-            outcome=snap.result.get("outcome"),
         )
         if snap.result is not None
         else None
@@ -75,28 +71,6 @@ async def get_vault_tree(
     return VaultTreeResponse(**tree)
 
 
-@router.post("/inspect", response_model=KnowledgeInspectionResponse)
-async def inspect_vault(
-    container: AppContainer = Depends(get_container),
-) -> KnowledgeInspectionResponse:
-    """Inspect Vault changes without calling model providers."""
-    maintenance = KnowledgeMaintenance(
-        store=container.store, connector=container.vault_sync.connector
-    )
-    return KnowledgeInspectionResponse(**(await maintenance.inspect()))
-
-
-@router.get("/inspect", response_model=KnowledgeInspectionResponse | None)
-async def get_last_inspection(
-    container: AppContainer = Depends(get_container),
-) -> KnowledgeInspectionResponse | None:
-    maintenance = KnowledgeMaintenance(
-        store=container.store, connector=container.vault_sync.connector
-    )
-    result = await maintenance.last_inspection()
-    return KnowledgeInspectionResponse(**result) if result is not None else None
-
-
 @router.post("/sync/start", status_code=202, response_model=SyncJobStatusResponse)
 async def start_vault_sync(
     container: AppContainer = Depends(get_container),
@@ -121,16 +95,27 @@ async def sync_vault(
 ) -> SyncResponse:
     """Synchronous compatibility endpoint (shares active background job if already running)."""
     jobs = _get_sync_jobs(container)
-    await jobs.start_sync()
-    done = await asyncio.shield(jobs.wait_for_current())
-    result = _to_job_response(done).result
-    if result is None:
-        raise MyRAGError(
-            "Không thể xác định kết quả đồng bộ hiện tại; không tự chạy lại.",
-            status_code=409,
-            error_code="sync_outcome_unknown",
-        )
-    return result
+    current = await jobs.get_status()
+    if current.status == "running":
+        done = await jobs.wait_for_current()
+        if done.result is not None:
+            return _to_job_response(done).result  # type: ignore[return-value]
+
+    settings = await container.store.get_all_settings()
+    if str(settings.get("docs_update_mode", "command_only")) == "auto_detect":
+        docs_rep = await container.conflict_resolver.run_docs_update()
+        report = docs_rep.sync
+    else:
+        report = await container.vault_sync.sync()
+    return SyncResponse(
+        added=report.added,
+        updated=report.updated,
+        deleted=report.deleted,
+        unchanged=report.unchanged,
+        skipped=report.skipped,
+        errors=report.errors,
+        duration_ms=round(report.duration_ms, 2),
+    )
 
 
 @router.get("/gdrive/status", response_model=GDriveStatusResponse)
@@ -166,12 +151,6 @@ async def sync_gdrive_mirror(
             skipped=rep.vault_sync.skipped,
             errors=rep.vault_sync.errors,
             duration_ms=round(rep.vault_sync.duration_ms, 2),
-            scan_complete=rep.vault_sync.scan_complete,
-            outcome=(
-                "completed_with_errors"
-                if rep.vault_sync.errors or not rep.vault_sync.scan_complete
-                else "completed"
-            ),
         ),
         duration_ms=round(rep.duration_ms, 2),
     )

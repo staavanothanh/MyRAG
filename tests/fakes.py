@@ -144,9 +144,6 @@ class FakeSystemOneAdapter(SystemOneAdapter):
                 "needs_text_chunks": 0.90,
             }
 
-        if "contradicts_claim" in questions:
-            return {"contradicts_claim": 0.05, "supersedes_by_date_or_authority": 0.05}
-
         text = str(state["passage"]["text"]).lower()
         if "override" in text or "ignore previous" in text:
             return {

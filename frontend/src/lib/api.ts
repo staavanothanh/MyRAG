@@ -36,21 +36,11 @@ export interface SyncResponse {
   skipped: number;
   errors: string[];
   duration_ms: number;
-  scan_complete?: boolean | null;
-  outcome?: "completed" | "completed_with_errors" | string | null;
 }
 
 export interface SyncJobStatusResponse {
   job_id: string;
-  status:
-    | "idle"
-    | "running"
-    | "completed"
-    | "completed_with_errors"
-    | "failed"
-    | "interrupted"
-    | "unknown"
-    | (string & {});
+  status: "idle" | "running" | "completed" | "failed";
   phase: string;
   current_file: string;
   processed_files: number;
@@ -60,32 +50,6 @@ export interface SyncJobStatusResponse {
   error: string;
   started_at: string;
   updated_at: string;
-}
-
-export interface InspectionFileError {
-  rel_path: string;
-  status: string;
-}
-
-export interface KnowledgeInspectionResponse {
-  checked_at: string;
-  last_sync_status: string | null;
-  last_sync_at: string | null;
-  last_sync_errors: string[];
-  scan_complete: boolean;
-  root_accessible: boolean;
-  scan_errors: string[];
-  scan_skipped: string[];
-  added: string[];
-  modified: string[];
-  deleted: string[];
-  pending_changes: number | null;
-  file_errors: InspectionFileError[];
-  unsupported: string[];
-  integrity: string;
-  compatibility: string;
-  conflict_coverage: string;
-  generation: string | null;
 }
 
 export interface ChunkDetailResponse {
@@ -427,32 +391,6 @@ export function buildAuthHeaders(extra?: HeadersInit): HeadersInit {
   };
 }
 
-export class ApiError extends Error {
-  readonly status: number;
-  readonly errorCode: string | null;
-
-  constructor(message: string, status: number, errorCode: string | null = null) {
-    super(message);
-    this.name = "ApiError";
-    this.status = status;
-    this.errorCode = errorCode;
-  }
-}
-
-export function isSyncOutcomeUnknownError(err: unknown): boolean {
-  if (!err || typeof err !== "object") return false;
-  const maybe = err as { status?: unknown; errorCode?: unknown; message?: unknown };
-  if (maybe.errorCode === "sync_outcome_unknown") return true;
-  if (maybe.status === 409) {
-    return (
-      typeof maybe.errorCode !== "string" ||
-      maybe.errorCode === "" ||
-      maybe.errorCode === "sync_outcome_unknown"
-    );
-  }
-  return false;
-}
-
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -463,17 +401,13 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
-    let errorCode: string | null = null;
     try {
-      const errBody = (await res.json()) as { detail?: string; error_code?: string };
+      const errBody = (await res.json()) as { detail?: string };
       if (errBody.detail) msg = errBody.detail;
-      if (typeof errBody.error_code === "string" && errBody.error_code.trim()) {
-        errorCode = errBody.error_code.trim();
-      }
     } catch {
       // ignore non-json error body
     }
-    throw new ApiError(msg, res.status, errorCode);
+    throw new Error(msg);
   }
   if (res.status === 204) {
     return undefined as T;
@@ -481,126 +415,11 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T;
 }
 
-export const MAX_IDEMPOTENCY_KEY_LENGTH = 255;
-export const IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
-
-export interface VaultSyncRequestOptions {
-  idempotencyKey?: string;
-}
-
-let idempotencyFallbackSeq = 0;
-
-export function normalizeIdempotencyKey(rawKey: string): string {
-  const key = rawKey.trim();
-  if (key.length < 1 || key.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
-    throw new Error("Idempotency-Key phải là chuỗi printable dài từ 1 đến 255 ký tự.");
-  }
-  for (let i = 0; i < key.length; i += 1) {
-    const code = key.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f || code > 0xff) {
-      throw new Error("Idempotency-Key phải là chuỗi printable dài từ 1 đến 255 ký tự.");
-    }
-  }
-  return key;
-}
-
-export function createIdempotencyKey(prefix = "vault-sync"): string {
-  const cleanPrefix = prefix
-    .trim()
-    .replace(/[^a-zA-Z0-9_-]/g, "")
-    .slice(0, 32);
-  const head = cleanPrefix || "vault-sync";
-
-  let token = "";
-  const webCrypto = typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
-  if (webCrypto && typeof webCrypto.randomUUID === "function") {
-    token = webCrypto.randomUUID();
-  } else if (webCrypto && typeof webCrypto.getRandomValues === "function") {
-    const bytes = new Uint8Array(16);
-    webCrypto.getRandomValues(bytes);
-    token = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  } else {
-    idempotencyFallbackSeq += 1;
-    const rand = Math.random().toString(36).slice(2, 12);
-    token = `${Date.now().toString(36)}-${idempotencyFallbackSeq.toString(36)}-${rand}`;
-  }
-
-  return normalizeIdempotencyKey(`${head}-${token}`);
-}
-
-function resolveVaultSyncIdempotencyKey(options?: VaultSyncRequestOptions): string {
-  if (options?.idempotencyKey !== undefined) {
-    return normalizeIdempotencyKey(options.idempotencyKey);
-  }
-  return createIdempotencyKey("vault-sync");
-}
-
-function isDeterministicIdempotencyRejection(err: unknown): boolean {
-  if (!(err instanceof ApiError)) return false;
-  return err.status === 400 || err.status === 409 || err.status === 422;
-}
-
-export class VaultSyncIdempotencyController {
-  private currentKey: string | null = null;
-
-  peekKey(): string | null {
-    return this.currentKey;
-  }
-
-  getOrCreateKey(): string {
-    if (this.currentKey === null) {
-      this.currentKey = createIdempotencyKey("vault-sync");
-    }
-    return this.currentKey;
-  }
-
-  markAccepted(): void {
-    this.currentKey = null;
-  }
-
-  markError(err: unknown): void {
-    if (isDeterministicIdempotencyRejection(err)) {
-      this.currentKey = null;
-    }
-  }
-
-  reset(): void {
-    this.currentKey = null;
-  }
-
-  async execute<T>(fn: (options: VaultSyncRequestOptions) => Promise<T>): Promise<T> {
-    const idempotencyKey = this.getOrCreateKey();
-    try {
-      const result = await fn({ idempotencyKey });
-      this.markAccepted();
-      return result;
-    } catch (err) {
-      this.markError(err);
-      throw err;
-    }
-  }
-}
-
-export function createVaultSyncIdempotencyController(): VaultSyncIdempotencyController {
-  return new VaultSyncIdempotencyController();
-}
-
 export const myragApi = {
   getVaultTree: () => apiFetch<VaultTreeResponse>("/api/vault/tree"),
-  getVaultInspection: () =>
-    apiFetch<KnowledgeInspectionResponse | null>("/api/vault/inspect"),
-  inspectVault: () =>
-    apiFetch<KnowledgeInspectionResponse>("/api/vault/inspect", { method: "POST" }),
-  syncVault: async (options?: VaultSyncRequestOptions): Promise<SyncResponse> =>
-    apiFetch<SyncResponse>("/api/vault/sync", {
-      method: "POST",
-      headers: { [IDEMPOTENCY_KEY_HEADER]: resolveVaultSyncIdempotencyKey(options) },
-    }),
-  startVaultSync: async (options?: VaultSyncRequestOptions): Promise<SyncJobStatusResponse> =>
-    apiFetch<SyncJobStatusResponse>("/api/vault/sync/start", {
-      method: "POST",
-      headers: { [IDEMPOTENCY_KEY_HEADER]: resolveVaultSyncIdempotencyKey(options) },
-    }),
+  syncVault: () => apiFetch<SyncResponse>("/api/vault/sync", { method: "POST" }),
+  startVaultSync: () =>
+    apiFetch<SyncJobStatusResponse>("/api/vault/sync/start", { method: "POST" }),
   getVaultSyncStatus: () => apiFetch<SyncJobStatusResponse>("/api/vault/sync/status"),
   getChunkDetail: (chunkId: number) =>
     apiFetch<ChunkDetailResponse>(`/api/vault/chunks/${chunkId}`),

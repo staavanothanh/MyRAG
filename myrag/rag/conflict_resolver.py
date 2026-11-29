@@ -11,7 +11,6 @@ from myrag.ai.embeddings import EmbeddingAdapter
 from myrag.ai.system_one import SystemOneJudge
 from myrag.db.store import LocalStore
 from myrag.ingest.vault_sync import ProgressCallback, SyncReport, VaultSync
-from myrag.ingest.writer_lock import run_index_writer
 from myrag.utils.text_utils import norm_unicode_for_fts
 
 _VERSION_TOKEN_RE = re.compile(r"(?:^|[_\-\s.])(?:v\d+|\d{4}[.\-_]\d{2}(?:[.\-_]\d{2})?)", re.I)
@@ -66,11 +65,7 @@ class ConflictResolver:
 
     async def preview_pending_diff(self) -> PendingDiffPreview:
         """Tier 1 deterministic Vault vs SQLite manifest diff without invoking models."""
-        scanned, diagnostics = await asyncio.to_thread(self.vault_sync.connector.scan_snapshot)
-        if not diagnostics.complete or not diagnostics.root_exists:
-            from myrag.exceptions import FileOperationError
-
-            raise FileOperationError("Không thể kiểm tra đầy đủ thư mục tài liệu.")
+        scanned = await asyncio.to_thread(self.vault_sync.connector.scan)
         existing_rows = await self.store.list_vault_files()
         existing_by_path = {row["rel_path"]: row for row in existing_rows}
         scanned_paths = {sf.rel_path for sf in scanned}
@@ -111,23 +106,18 @@ class ConflictResolver:
     async def run_docs_update(
         self, *, on_progress: ProgressCallback | None = None
     ) -> DocsUpdateReport:
-        """Serialize the entire sync and conflict scan against cooperating writers."""
-        return await run_index_writer(
-            self.store.db_path.parent.resolve(),
-            lambda: self._run_docs_update_locked(on_progress=on_progress),
-        )
+        """Sync Vault changes, then run Tier 2 System One conflict checks on changed files."""
+        pre_manifest = {row["rel_path"]: row for row in await self.store.list_vault_files()}
+        sync_report = await self.vault_sync.sync(on_progress=on_progress)
+        post_manifest = {row["rel_path"]: row for row in await self.store.list_vault_files()}
 
-    async def _run_docs_update_locked(
-        self, *, on_progress: ProgressCallback | None = None
-    ) -> DocsUpdateReport:
-        sync_report = await self.vault_sync._sync_locked(on_progress=on_progress)
-        if sync_report.errors or not sync_report.scan_complete:
-            return DocsUpdateReport(
-                sync=sync_report,
-                new_conflicts=[],
-                total_pending_conflicts=len(await self.store.list_conflicts(status="pending")),
-            )
-        changed_files = await self.store.pending_conflict_revisions()
+        changed_files = [
+            row
+            for rel, row in post_manifest.items()
+            if row.get("lifecycle_status", "active") == "active"
+            and row["status"] == "indexed"
+            and (rel not in pre_manifest or pre_manifest[rel]["sha256"] != row["sha256"])
+        ]
 
         new_conflicts: list[dict[str, Any]] = []
         checked_file_pairs: set[tuple[str, str]] = set()
@@ -196,10 +186,6 @@ class ConflictResolver:
                             },
                         )
                         new_conflicts.append(conflict)
-
-            await self.store.ack_conflict_revision(
-                file_id_a, str(changed["sha256"]), int(changed["queue_revision"])
-            )
 
         total_pending = len(await self.store.list_conflicts(status="pending"))
         return DocsUpdateReport(

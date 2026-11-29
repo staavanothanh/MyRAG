@@ -54,12 +54,6 @@ async def scan_docs_update(
             skipped=rep.sync.skipped,
             errors=rep.sync.errors,
             duration_ms=round(rep.sync.duration_ms, 2),
-            scan_complete=rep.sync.scan_complete,
-            outcome=(
-                "completed_with_errors"
-                if rep.sync.errors or not rep.sync.scan_complete
-                else "completed"
-            ),
         ),
         new_conflicts=[ConflictItem(**c) for c in rep.new_conflicts],
         total_pending_conflicts=rep.total_pending_conflicts,
