@@ -426,6 +426,40 @@ class LocalStore:
     async def get_maintenance_state(self, key: str) -> dict[str, Any] | None:
         return await asyncio.to_thread(self._get_maintenance_state_sync, key)
 
+    def _pending_conflict_revisions_sync(self) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT vf.*, MAX(q.revision) AS queue_revision "
+                "FROM conflict_revision_queue q JOIN vault_files vf ON vf.id = q.file_id "
+                "WHERE vf.status = 'indexed' AND vf.lifecycle_status = 'active' "
+                "AND vf.sha256 = q.sha256 GROUP BY vf.id ORDER BY queue_revision DESC"
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    async def pending_conflict_revisions(self) -> list[dict[str, Any]]:
+        """Return queued revisions that still match an active indexed file."""
+        return await asyncio.to_thread(self._pending_conflict_revisions_sync)
+
+    def _ack_conflict_revision_sync(self, file_id: str, sha256: str, revision: int) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "DELETE FROM conflict_revision_queue WHERE file_id = ? AND revision <= ? "
+                    "AND EXISTS (SELECT 1 FROM vault_files WHERE id = ? AND sha256 = ? "
+                    "AND status = 'indexed' AND lifecycle_status = 'active')",
+                    (file_id, revision, file_id, sha256),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def ack_conflict_revision(self, file_id: str, sha256: str, revision: int) -> None:
+        await asyncio.to_thread(self._ack_conflict_revision_sync, file_id, sha256, revision)
+
     def _get_vault_tree_sync(self) -> dict[str, Any]:
         conn = self._connect()
         try:

@@ -151,6 +151,7 @@ async def test_legacy_migration_aliases_upgrade_seamlessly(tmp_path: Path) -> No
         "003_memory_conflicts_and_gdrive",
         "004_document_trees",
         "005_knowledge_maintenance",
+        "006_conflict_revision_queue",
     }
 
 

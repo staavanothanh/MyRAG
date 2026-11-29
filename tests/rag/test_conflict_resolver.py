@@ -83,3 +83,97 @@ async def test_conflict_resolver_tier1_tier2_and_all_actions(tmp_path: Path) -> 
     )
     assert [h.title for h in hits_arch] == ["policy_v2.md"]
     assert f_v1.exists()  # Never deletes user file from local Vault!
+
+
+@pytest.mark.asyncio
+async def test_sync_before_conflict_scan_keeps_revision_after_store_restart(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "first.md").write_text("# Policy\nThe allowance is twelve days.", encoding="utf-8")
+    db = tmp_path / "index.sqlite"
+    store = LocalStore(db, embedding_dim=1024)
+    await store.initialize()
+    embedder = FakeEmbeddingAdapter()
+    sync = VaultSync(connector=LocalFolderConnector(vault), store=store, embedder=embedder)
+    await sync.sync()
+    (vault / "second.md").write_text("# Policy\nThe allowance is fifteen days.", encoding="utf-8")
+    await sync.sync()
+
+    restarted_store = LocalStore(db, embedding_dim=1024)
+    await restarted_store.initialize()
+    sync = VaultSync(
+        connector=LocalFolderConnector(vault), store=restarted_store, embedder=embedder
+    )
+    judge = SystemOneJudge(
+        FakeSystemOneAdapter(
+            lambda state, questions: {
+                "contradicts_claim": 0.9,
+                "supersedes_by_date_or_authority": 0.0,
+            }
+        )
+    )
+    resolver = ConflictResolver(
+        store=restarted_store, vault_sync=sync, embedder=embedder, judge=judge
+    )
+    report = await resolver.run_docs_update()
+    assert report.sync.unchanged == 2
+    assert len(report.new_conflicts) == 1
+    assert await restarted_store.pending_conflict_revisions() == []
+
+
+@pytest.mark.asyncio
+async def test_old_ack_cannot_remove_new_revision(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    doc = vault / "a.md"
+    doc.write_text("first revision", encoding="utf-8")
+    store = LocalStore(tmp_path / "index.sqlite", embedding_dim=1024)
+    await store.initialize()
+    sync = VaultSync(
+        connector=LocalFolderConnector(vault), store=store, embedder=FakeEmbeddingAdapter()
+    )
+    await sync.sync()
+    old = (await store.pending_conflict_revisions())[0]
+    doc.write_text("second revision", encoding="utf-8")
+    await sync.sync()
+    await store.ack_conflict_revision(str(old["id"]), str(old["sha256"]), old["queue_revision"])
+    pending = await store.pending_conflict_revisions()
+    assert len(pending) == 1
+    assert pending[0]["sha256"] != old["sha256"]
+
+
+@pytest.mark.asyncio
+async def test_failed_conflict_check_keeps_revision_for_retry(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "a.md").write_text("# Policy\nTwelve days.", encoding="utf-8")
+    (vault / "b.md").write_text("# Policy\nFifteen days.", encoding="utf-8")
+    store = LocalStore(tmp_path / "index.sqlite", embedding_dim=1024)
+    await store.initialize()
+    embedder = FakeEmbeddingAdapter()
+    sync = VaultSync(connector=LocalFolderConnector(vault), store=store, embedder=embedder)
+
+    def fail(state, questions):
+        raise RuntimeError("judge unavailable")
+
+    resolver = ConflictResolver(
+        store=store,
+        vault_sync=sync,
+        embedder=embedder,
+        judge=SystemOneJudge(FakeSystemOneAdapter(fail)),
+    )
+    with pytest.raises(RuntimeError, match="judge unavailable"):
+        await resolver.run_docs_update()
+    assert len(await store.pending_conflict_revisions()) == 2
+
+    resolver.judge = SystemOneJudge(
+        FakeSystemOneAdapter(
+            lambda state, questions: {
+                "contradicts_claim": 0.9,
+                "supersedes_by_date_or_authority": 0.0,
+            }
+        )
+    )
+    result = await resolver.run_docs_update()
+    assert len(result.new_conflicts) == 1
+    assert await store.pending_conflict_revisions() == []

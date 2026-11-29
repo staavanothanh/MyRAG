@@ -111,17 +111,8 @@ class ConflictResolver:
         self, *, on_progress: ProgressCallback | None = None
     ) -> DocsUpdateReport:
         """Sync Vault changes, then run Tier 2 System One conflict checks on changed files."""
-        pre_manifest = {row["rel_path"]: row for row in await self.store.list_vault_files()}
         sync_report = await self.vault_sync.sync(on_progress=on_progress)
-        post_manifest = {row["rel_path"]: row for row in await self.store.list_vault_files()}
-
-        changed_files = [
-            row
-            for rel, row in post_manifest.items()
-            if row.get("lifecycle_status", "active") == "active"
-            and row["status"] == "indexed"
-            and (rel not in pre_manifest or pre_manifest[rel]["sha256"] != row["sha256"])
-        ]
+        changed_files = await self.store.pending_conflict_revisions()
 
         new_conflicts: list[dict[str, Any]] = []
         checked_file_pairs: set[tuple[str, str]] = set()
@@ -190,6 +181,10 @@ class ConflictResolver:
                             },
                         )
                         new_conflicts.append(conflict)
+
+            await self.store.ack_conflict_revision(
+                file_id_a, str(changed["sha256"]), int(changed["queue_revision"])
+            )
 
         total_pending = len(await self.store.list_conflicts(status="pending"))
         return DocsUpdateReport(
