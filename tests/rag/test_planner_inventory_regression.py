@@ -24,8 +24,11 @@ async def test_planner_sees_sheet_61() -> None:
     llm = PlannerLLM()
     catalog = [
         {
-            "file_id": "f1", "sheet_name": f"Sheet{i}", "title": "book.xlsx",
-            "columns": [], "banner": "",
+            "file_id": "f1",
+            "sheet_name": f"Sheet{i}",
+            "title": "book.xlsx",
+            "columns": [],
+            "banner": "",
         }
         for i in range(1, 62)
     ]

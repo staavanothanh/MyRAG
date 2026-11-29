@@ -18,6 +18,8 @@ class RouteTrace:
     planner_calls: int = 0
     planner_latency_ms: float = 0.0
     planner_used: bool = False
+    citation_count: int = 0
+    citation_payload_bytes: int = 0
     started_at: float = field(init=False)
     ttft_ms: float | None = None
 
@@ -46,4 +48,6 @@ class RouteTrace:
             "ttft_ms": None if self.ttft_ms is None else round(self.ttft_ms, 2),
             "total_latency_ms": round(max(0.0, (self.clock() - self.started_at) * 1000), 2),
             "outcome": outcome,
+            "citation_count": self.citation_count,
+            "citation_payload_bytes": self.citation_payload_bytes,
         }
