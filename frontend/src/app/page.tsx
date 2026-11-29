@@ -14,6 +14,7 @@ import { VaultSidebar } from "@/components/VaultSidebar";
 import {
   type CitationItem,
   type ConflictEventPayload,
+  createVaultSyncIdempotencyController,
   formatFriendlyError,
   isSyncOutcomeUnknownError,
   type MemoryEventPayload,
@@ -21,6 +22,7 @@ import {
   type SettingsUpdatePayload,
   streamChat,
   type VaultFileItem,
+  type VaultSyncIdempotencyController,
   type VerificationResult,
 } from "@/lib/api";
 import {
@@ -201,6 +203,13 @@ export default function HomePage() {
 
   const sawRunningJobRef = useRef<string | null>(null);
   const notifiedJobRef = useRef<string | null>(null);
+  const syncIdempotencyRef = useRef<VaultSyncIdempotencyController | null>(null);
+  const getSyncIdempotencyController = useCallback(() => {
+    if (!syncIdempotencyRef.current) {
+      syncIdempotencyRef.current = createVaultSyncIdempotencyController();
+    }
+    return syncIdempotencyRef.current;
+  }, []);
   const [syncOutcomeUnknownState, setSyncOutcomeUnknownState] = useState<{
     message: string;
     jobIdSnapshot: string | null;
@@ -237,6 +246,7 @@ export default function HomePage() {
         syncStatus.status === "unknown")
     ) {
       notifiedJobRef.current = syncStatus.job_id;
+      syncIdempotencyRef.current?.reset();
       queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
       queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
       triggerInspect(false);
@@ -313,7 +323,8 @@ export default function HomePage() {
   );
 
   const syncMutation = useMutation({
-    mutationFn: myragApi.startVaultSync,
+    mutationFn: () =>
+      getSyncIdempotencyController().execute((opts) => myragApi.startVaultSync(opts)),
     retry: false,
     onSuccess: (job) => {
       setSyncOutcomeUnknownState(null);
