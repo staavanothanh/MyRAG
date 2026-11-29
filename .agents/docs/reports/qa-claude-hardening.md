@@ -375,3 +375,156 @@ git diff --exit-code bc25019 -- myrag frontend
 - [ ] Giữ nguyên30caseđỏ,verify lại public seam và fullsuite;không hạ assertion để xanh — Owner:QA — Due:khi nhận artifact cuối.
 - [ ] Giải quyết regex/parser ADR-05 và8payloadlocation — Owner:FE/TechLead — Due:trước release.
 - [ ] Hoàn thành liveM5,differentialBT2026 và old->new rehearsal an toàn — Owner:TechLead/BE/FE — Due:trước chốt M5/M6.
+
+---
+
+# Báo cáo QA: artifact f7b7ed3 — acceptance bổ sung và safe E2E plan
+
+**NOT READY.** Các lỗi SQL/resolver/full-doc wave trước đã xanh trên artifact này; còn hai query hierarchy đã biết, ba failure acceptance mới và hai test planner lệch contract. Không dùng finding của source bc25019 làm finding mới.
+
+## 1. Phạm vi và môi trường
+
+- Source cố định: `f7b7ed3e2c8a5038a0150ca9ba8733be62e3eb90`, fast-forward từ nhánh QA sạch. Không đọc source X/Y chưa commit.
+- Cwd: `D:/Learning_Programing/my-project/MyRAG-worktrees/claude-qa`; Python venv gốc; `PYTHONPATH` trỏ cwd. Temp SQLite/DuckDB, ingest workbook thật, fake AI tại adapter boundary.
+- Chỉ thêm `tests/acceptance/test_public_scope_boundaries.py`, `test_metadata_boundaries.py` và phần báo cáo này. Source/frontend/sync-job không đổi.
+- Đọc AGENTS.md, claude-discuss.md và contract ADR-09; kế hoạch wave mới đọc path gốc. CBM generation theo brief TechLead, không coi graph gốc là snapshot source worktree; source kiểm trực tiếp.
+- Không đọc `.env`/secret, gọi paid provider, sửa Vault/index thật, bật browser/service nền, push hoặc merge main.
+- Ngoài phạm vi: final M5 artifact, browser E2E thực thi, live latency/cost, BT2026/differential thật và migration old->new.
+
+## 2. Đánh giá rủi ro
+
+| Khu vực | Risk | Lý do | Priority |
+|---|---|---|---|
+| Empty file scope | High | `[]` bị normalize thành None, truy xuất A thay vì scope rỗng | P0 |
+| Target sheet budget | High | 4 target được planner nhận nhưng chỉ 3 vào SQL catalog, không báo | P0 |
+| Hierarchy query | High | Đã ingest pointer/context nhưng executor vẫn bỏ context và dùng radius6/≤5 | P1 |
+| Standards | High | Regex ngôn ngữ citation vẫn còn, thêm regex hierarchy mới | P1 |
+| Live/E2E | Medium | Unit/API xanh chưa chứng minh Inspector và UI browser | P1 |
+
+## 3. Truy vết Requirement-to-Test
+
+| Requirement | Scenario/Test | Type | Result | Evidence |
+|---|---|---|---|---|
+| M1 explicit empty file scope | `test_explicit_empty_file_scope_does_not_mean_all_files` ×2 | Public RAG stream + ingest/DB | FAIL 2 | A citation trả về dù file_ids=[] |
+| M1 >3 explicit targets không mất âm thầm | `test_four_explicit_sheet_targets_are_not_silently_cut_to_three` | Public RAG stream + ingest/DB | FAIL 1 | 4 target khác nhau, SQL catalog chỉ3 |
+| M1 SQL binding trước/sau repair | `test_chat_sql_target_binding_also_applies_to_repair` initial/repair/valid-repair ×2 | Public RAG stream + DuckDB | PASS 6 | Attack B không citation; valid repair trả đúng A row2=11, không97 |
+| M6 reserved/duplicate column headers | `test_reserved_and_duplicate_headers_preserve_every_cell_through_ingest` | Real ingest/SQLite/DuckDB | PASS 1 | 6cell giữ nguyên, metadata không bị đè; Vault bytes giữ nguyên |
+| M3 scan cap | `test_hierarchy_cap_never_invents_unseen_root` | Public hierarchy helper + DuckDB | PASS 1 | Cap1 không invent root; cap10 đủ2ancestors |
+| M1/M2/M4 suite cũ | 60 acceptance trước wave này | Integration/API/SSE/contract | PASS 58 / FAIL 2 | Chỉ còn2 query hierarchy |
+| M0 full suite | Full pytest | Regression | FAIL 7 / PASS 158 | 133.83s, exit1 |
+| M0 static | Ruff/mypy | Static | PASS | Ruff exit0; mypy54files exit0 |
+
+Tổng acceptance hiện71:66PASS/5FAIL. Các test còn lại94:92PASS/2FAIL. Hai test planner ngoài acceptance chưa được QA sửa.
+
+## 4. Test Scenario
+
+### Happy Path
+- [x] Valid SQL repair trả A/Data/row2/value11 cả hai thứ tự catalog.
+- [x] User columns trùng reserved/duplicate header không mất cell sau ingest thật.
+- [x] Root trong scan cap được resolve đủ; cap ngắn không lấy sibling làm parent.
+
+### Validation và Boundary Case
+- [ ] Explicit empty `file_ids=[]` không mở rộng — FAIL2.
+- [ ] Bốn sheet explicit không mất target thứ tư — FAIL1.
+- [x] Repair SQL không được vượt target sau binder error.
+
+### Authorization và Security
+- [x] SQL attack initial/repair không trở thành chat evidence; chỉ fake boundary model, DuckDB thật.
+- [x] Tất cả DB/Vault trong temp. Không suy rộng scope source thành chứng minh multi-tenant authorization.
+
+### Failure và Recovery
+- [x] Binder error -> sửa SQL hợp lệ vẫn phục hồi, không reject mọi repair để xanh.
+- [ ] Query hierarchy vẫn lỗi1row/6rows dù ingest phaseB đã xanh.
+
+## 5. Finding
+
+### [HIGH] Explicit empty file scope bị coi như tất cả nguồn
+- **Environment:** artifact f7b7ed3, workbook temp A=11/B=97, hai catalog order.
+- **Precondition:** public `UnifiedChatRAG.stream_answer` nhận file_ids=[]; planner fake chọn A hợp lệ.
+- **Tái hiện:** chạy test empty scope trong `test_public_scope_boundaries.py`.
+- **Expected:** `None` là không giới hạn; explicit `[]` phải giữ scope rỗng hoặc từ chối rõ ràng, không query toàn kho. Đây là invariant safety được brief yêu cầu kiểm; UI hiện gửi null khi không chọn file.
+- **Actual:** cả2case trả citation A. `chat_engine.py:1035-1036` dùng `(file_ids or [])` rồi `or None` làm mất phân biệt.
+- **Impact:** API consumer truyền rỗng có thể lấy nguồn ngoài danh sách đã chọn.
+- **Regression:**2case commit207758d; không đổi source hoặc tự đặt alias workaround.
+
+### [HIGH] Target thứ tư biến mất khỏi catalog SQL không có thông báo
+- **Environment/precondition:**4workbook/sheet khác tên ingested thật; planner chọn đủ4.
+- **Tái hiện:** chạy test four targets; fake SQL chỉ đọc catalog thực sự được đưa tới adapter.
+- **Expected:** giữ đủ4 hoặc budget refusal/clarify rõ ràng trước thực thi; không chạy với target inventory thiếu âm thầm.
+- **Actual:** SQL adapter nhận3sheet; `_select_candidate_catalog` ở `tabular_query.py:220` còn `picked[:3]`.
+- **Impact:** compare nhiều nguồn có thể bỏ nguồn thứ tư mà user không biết.
+- **Regression:**1case commit207758d. Test kiểm public behavior tại model boundary, không assert source text.
+
+## Standards — review diff47cfe5c...f7b7ed3
+
+QA tự kiểm source/diff cố định, không giả định các reviewer wave trước đã tham gia wave này:
+
+1. **Còn mở — hard rule:** citation_ref.py:18-26 vẫn thêm regex có `trang/page/dòng/dong/row/line`, trái AGENTS.md quy tắc không custom regex/language-specific rules. Không coi functionality tiếng Việt/Anh xanh là standards pass.
+2. **Mới trong artifact — hard rule theo văn bản AGENTS:** track_a_tabular.py:31-32 thêm `_NUMERIC_ONLY_RE`, `_DASH_BULLET_RE`. Chúng generic structural, không hard-code nghiệp vụ/ngôn ngữ, nhưng vẫn là custom regex mới dưới myrag/. Cần giải quyết đúng policy hoặc TechLead ghi ngoại lệ rõ ràng; QA không tự cấp ngoại lệ.
+3. **Finding duplicated page/line resolver cũ đã giảm:** logic resolve interval thiếu tên file nay dùng chung `_resolve_fileless_interval`; không lặp lại finding277-379 của bản cũ như còn nguyên. Không tuyên bố toàn module không còn duplication.
+4. **Heuristic còn đáng chú ý:** hierarchy classification mới ở ingest/hierarchy cùng tồn tại với `_leading_dash_depth`/`_row_hierarchy_text`/radius6 cũ tại tabular_query.py; hai nguồn sự thật chưa được nối. Đây cũng là nguyên nhân behavior query đỏ, không chỉ smell.
+
+## Spec — review artifact hiện tại
+
+**Đã đóng bằng source + regression:** frozen SheetRef/S1..Sn; unknown/ambiguous và target scope; H1 đúng workbook; SQL actual table validator ở initial/repair; malformed resolver không500/coerce bool/float; full-doc gửi toàn safe_chunks vào verifier; old/new coverage API/SSE; phaseB note/orphan/parent pointer và reserved header tránh collision. SQL validator vẫn intentionally một bảng/query; test mới không đòi join nhiều bảng.
+
+**Còn/mới:**
+- M1 explicit empty scope và4target silent cut như defect trên.
+- M3 query executor vẫn radius6 vàlen(rows)≤5; hai acceptance đã biết còn đỏ. Helper phaseA/phaseB ingest chưa đủ đóng end-to-end.
+- Hai test planner hiện FAIL: `test_planner_sees_sheet_61` so sánh list[str] thay vì SheetRef; `test_unified_query_planner_selects_mode_target_sheets_and_multi_source` fixture thiếu file_id và còn kỳ vọng bỏ qua FAKE_SHEET. Đây là contract/fixture drift cần owner cập nhật có regression tương ứng theo ADR-09, không phải tự kết luận source phải quay lại list[str]. QA không sửa ngoài ownership.
+- M5 chưa có final instrumentation/live trace trong artifact này; M6 BT2026/migration/differential thật và UI browser còn OPEN.
+- Scope creep độc lập: chưa xác nhận.
+
+## 6. Flaky hoặc Blocked Test
+
+| Test/gate | Status | Symptom | Cause/Issue | Action/Owner |
+|---|---|---|---|---|
+|2queryhierarchy |FAIL đã biết |Thiếucontext1/6rows |Helper chưa nối executor |BE/TechLead |
+|3acceptance mới |FAIL tái hiện |Empty scope/target4 |Scope normalization/catalog cut |BE/TechLead |
+|2planner test cũ |FAIL contract drift |Expectedstr/unknownfiltered |Fixture/expectation cũ so với ADR09 |BE/TechLead |
+|BrowserE2E |NOT RUN |Không mở browser/service |Không chạy song song TechLead; cần isolated app |QA/TechLead |
+|LiveM5/M6 thật |OPEN |Chưa measured trace/differential |Ngoài nhiệm vụ không paidprovider/dữ liệu thật |TechLead |
+
+Không skip/xfail/quarantine hoặc thay assertion test cũ. Sync-job không thay đổi wave này và xanh trong full suite.
+
+## 7. Tóm tắt Coverage và Regression
+
+```powershell
+# cwd worktree QA; PYTHONPATH=cwd; Python venv repo gốc
+& $py -m pytest tests/acceptance/test_public_scope_boundaries.py tests/acceptance/test_metadata_boundaries.py -q --tb=short
+#3failed,8passed in12.03s;exit1
+& $py -m pytest tests/ -q --tb=short
+#7failed,158passed,1warning in133.83s;exit1
+& $py -m ruff check myrag tests
+#All checks passed;exit0
+& $py -m mypy myrag
+#Success:no issues found in54sourcefiles;exit0
+git diff --exit-code f7b7ed3 -- myrag frontend tests/ingest/test_sync_jobs.py
+#exit0
+```
+
+- Commit207758d:9public-scope cases (3FAIL/6PASS). Commit6fa62c6:2metadata/cap cases (2PASS).
+- Case mới có controls đúng scope, valid repair, cap đủ để tránh reject-all pass giả.
+- Không đo line/branch coverage; không suy luận flaky rate từ một lần full run. Warnings dependency hiện có giữ nguyên.
+
+### Kế hoạch browser E2E an toàn cho artifact cuối — chưa thực thi
+
+1. Chỉ chạy sau khi TechLead kết thúc browser lane và gửi final hash. Dùng Browser tích hợp, không dùng browser cá nhân hoặc service default5055/3000.
+2. Dựng isolated API app với injected container/fake3adapters và temp SQLite/DuckDB/Vault. Không import `myrag.api.main:app` để chạy default container: module đó xây default container ở import. Có thể dùng FastAPI riêng include các router cần thiết, override get_container, seed fixture deterministic và explicit lifespan initialize đúng tempstore. Không đọc default settings hoặc `.env`.
+3. Seed workbookA/B,PDF1/2 và20chunks; legacy missingcoverage,partial16/20,complete1/1,s1error messages. Tạo media/PDF artifact synthetic nếu Inspector cần trang thật; không dùng Vault người dùng.
+4. Frontend process dùng bản build cuối và `INTERNAL_API_URL=http://127.0.0.1:<isolated-api-port>` đã đọc từ next.config.ts; frontend isolatedport. Chạy dưới supervisor foreground có teardown khi test kết thúc, không detached/background job. Chỉ launch trong lượt được giao E2E, không tự dùng lại app đang chạy không rõ DB.
+5. Journey: chọnA/hỏi ->đúng11/file/sheet/row; reload history; citation1PDF mởtrang5;2PDFambiguous không tự điều hướng; page50/range5-99invalid không mở nhầm; partial20 hiển thịnhãn thận trọng cả stream/reload;legacy không xanhfull;complete đủcoverage mới full; error không spinnerkẹt; keyboard mở/đóngInspector và narrowviewport kiểm layout/focus.
+6. Evidence mỗi journey: semantic selector/wait điều kiện, screenshot failure và bảng expected/actual; ghi exactbuild+testfixture. Chặn network ngoài local và reject provider call để fail-loud nếu setup sai. Xác nhận mọi `/api` vào isolatedapp bằng fixture-only marker. Không chụp config/secret.
+7. Teardown server/connections/tempfiles thuộc fixture; kiểm byte/hash syntheticVault không đổi. Browser/API mock không thay thế liveM5; chỉ đánh giá hành vi UI với fakeboundary.
+
+Kế hoạch này chưa phải runnable server/E2E suite và chưa có browser screenshot/console/network evidence; không ghi browser PASS.
+
+## 8. Kết luận Release
+
+**NOT READY.** Có tiến bộ rõ từ30failure trước xuống7failure toàn suite hiện tại, nhưng không so trực tiếp như cùng sốtest: artifact hiện165test, thêm11case và source/testsworker mới. Còn5acceptance đỏ,2plannercontract drift,standards và cácgate thật/E2E chưađóng. Không merge main từ nhánhQA.
+
+## 9. Follow-up Action
+
+- [ ] TechLead tích hợp207758d rồi6fa62c6 và báo cáo; BE xử empty scope/target4 cùng queryhierarchy — Due:trước final fan-in.
+- [ ] Owner sửa2testplanner theo contract mới, giữ behavior invalidtarget/SheetRef bằng regression — Due:trước fullgreen.
+- [ ] TechLead gửi finalM5artifact và giải phóng browserlane; QA chạy lại toàngate và E2Eisolation theo kếhoạch — Due:nghiệmthu cuối.
