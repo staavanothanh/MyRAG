@@ -828,11 +828,10 @@ class UnifiedChatRAG:
 
         full_answer = "".join(tokens).strip()
         pending_fids = await self.store.list_pending_conflict_file_ids()
-        citations_payload = _select_full_doc_citations(
-            safe_chunks,
-            full_answer,
-            is_conflict=(file_id in pending_fids),
-        )
+        citations_payload = [
+            _full_doc_chunk_citation_payload(ch, is_conflict=(file_id in pending_fids))
+            for ch in safe_chunks
+        ]
         yield ChatStreamEvent(event="citations", data={"citations": citations_payload})
 
         verification_meta: dict[str, Any] | None = None
@@ -1177,7 +1176,11 @@ class UnifiedChatRAG:
                 vault_files=vault_files,
                 tabular_catalog=tabular_catalog,
             )
-            if query_plan.catalog_truncated:
+            if (
+                query_plan.catalog_truncated
+                or query_plan.invalid_target
+                or (query_plan.mode in {"tabular", "multi_source"} and not query_plan.target_sheets)
+            ):
                 message = (
                     "Kho có quá nhiều sheet để chọn nguồn an toàn trong một lượt. "
                     "Bạn vui lòng chọn phạm vi tài liệu hẹp hơn rồi thử lại."
@@ -1252,7 +1255,7 @@ class UnifiedChatRAG:
             tab_bundle = await self.tabular_engine.query(
                 effective_query,
                 collections=collections,
-                file_ids=scoped_file_ids,
+                file_ids=target_file_ids or None,
                 target_sheets=planned_sheets or None,
             )
             if not tab_bundle.evidences and not planned_sheets:
@@ -1285,7 +1288,7 @@ class UnifiedChatRAG:
             tab_task = self.tabular_engine.query(
                 effective_query,
                 collections=collections,
-                file_ids=scoped_file_ids,
+                file_ids=target_file_ids or None,
                 target_sheets=planned_sheets or None,
             )
             text_target_ids = non_tabular_target_ids if non_tabular_target_ids else target_file_ids

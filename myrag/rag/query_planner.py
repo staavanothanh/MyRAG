@@ -17,6 +17,7 @@ from loguru import logger
 
 from myrag.ai.llm import LLMAdapter
 from myrag.rag.retrieval_budget import RetrievalBudget
+from myrag.rag.sheet_ref import SheetRef
 
 _VALID_INTENTS = frozenset({"lookup", "count", "enumerate", "compare", "summarize"})
 _VALID_MODES = frozenset({"tabular", "text", "full_doc", "multi_source"})
@@ -41,7 +42,8 @@ class QueryPlan:
     intent: str = "lookup"  # "lookup" | "count" | "enumerate" | "compare" | "summarize"
     mode: str = "text"  # "tabular" | "text" | "full_doc" | "multi_source"
     target_files: list[str] = field(default_factory=list)
-    target_sheets: list[str] = field(default_factory=list)
+    target_sheets: list[SheetRef] = field(default_factory=list)
+    invalid_target: bool = False
     searches: list[PlannedSearch] = field(default_factory=list)
     catalog_truncated: bool = False
 
@@ -56,7 +58,7 @@ _ENTRY_SYSTEM_PROMPT = (
     '  "mode": "tabular" | "text" | "full_doc" | "multi_source",\n'
     '  "intent": "lookup" | "count" | "enumerate" | "compare" | "summarize",\n'
     '  "target_files": ["<exact title from ACTIVE_FILES if scoped, else []>"],\n'
-    '  "target_sheets": ["<exact sheet_name from ACTIVE_SHEETS if spreadsheet needed, else []>"],\n'
+    '  "target_sheets": ["<S1, S2, etc. from ACTIVE_SHEETS if needed>"],\n'
     '  "searches": [\n'
     '    {"term": "<sharp search query 1>", "instructions": "<what to extract>"}\n'
     "  ]\n"
@@ -77,7 +79,7 @@ _ENTRY_SYSTEM_PROMPT = (
     '   - `"enumerate"`: asks to list all items, chapters, groups, or full overview contents.\n'
     '   - `"compare"`: differences/conflicts; `"summarize"`: broad summaries; else `"lookup"`.\n'
     "4. Only put exact verbatim filenames from ACTIVE_FILES into `target_files`, and exact "
-    "verbatim sheet_name values from ACTIVE_SHEETS into `target_sheets`. Notice some sheets "
+    "sheet aliases S1, S2, etc. from ACTIVE_SHEETS into `target_sheets`. Notice some sheets "
     "have numeric banners (e.g. `1.0 ; 2.0`): inspect BOTH `sheet_name` and `headers` to pick "
     "the right main or specialized sheet.\n"
     "5. Produce 1 to 4 distinct `searches`. For specific item lookups inside a named section or "
@@ -159,7 +161,19 @@ class QueryPlanner:
                 searches=[PlannedSearch(term=query)],
                 catalog_truncated=True,
             )
-        sheet_lines = [_sheet_summary_line(sh) for sh in sheet_catalog if sh.get("sheet_name")]
+        refs: list[SheetRef] = []
+        for sh in sheet_catalog:
+            ref = SheetRef(
+                file_id=str(sh.get("file_id", "")), sheet_name=str(sh.get("sheet_name", ""))
+            )
+            if ref in refs:
+                raise ValueError("Duplicate sheet identity in catalog")
+            refs.append(ref)
+        sheet_lines = [
+            f"S{i}: {_sheet_summary_line(sh)}"
+            for i, sh in enumerate(sheet_catalog, 1)
+            if sh.get("sheet_name")
+        ]
         hist_lines = [
             f"{m.get('role', 'user').upper()}: {str(m.get('content', ''))[:300]}"
             for m in recent_history[-4:]
@@ -215,18 +229,33 @@ class QueryPlanner:
                 if canon and canon not in valid_targets:
                     valid_targets.append(canon)
 
-        sheet_by_lower = {
-            str(sh["sheet_name"]).strip().lower(): str(sh["sheet_name"])
-            for sh in sheet_catalog
-            if sh.get("sheet_name")
-        }
-        valid_sheets: list[str] = []
+        invalid_target = isinstance(raw_targets, list) and any(
+            str(item).strip()
+            and sum(
+                str(f.get("title", "")).strip().casefold() == str(item).strip().casefold()
+                for f in active_files
+            )
+            != 1
+            for item in raw_targets
+        )
+        target_ids = {str(f.get("id", "")) for f in active_files if f.get("title") in valid_targets}
+        eligible = [ref for ref in refs if not valid_targets or ref.file_id in target_ids]
+        valid_sheets: list[SheetRef] = []
         raw_sheets = data.get("target_sheets")
         if isinstance(raw_sheets, list):
             for item in raw_sheets:
-                canon_sh = sheet_by_lower.get(str(item).strip().lower())
-                if canon_sh and canon_sh not in valid_sheets:
-                    valid_sheets.append(canon_sh)
+                value = str(item).strip()
+                aliases = {f"s{i}": ref for i, ref in enumerate(refs, 1)}
+                if value.lower() in aliases:
+                    matches = [aliases[value.lower()]] if aliases[value.lower()] in eligible else []
+                else:
+                    matches = [
+                        ref for ref in eligible if ref.sheet_name.casefold() == value.casefold()
+                    ]
+                if len(matches) != 1:
+                    invalid_target = True
+                elif matches[0] not in valid_sheets:
+                    valid_sheets.append(matches[0])
 
         raw_mode = str(data.get("mode") or "").strip().lower()
         if raw_mode in _VALID_MODES:
@@ -277,5 +306,6 @@ class QueryPlanner:
             mode=mode,
             target_files=valid_targets,
             target_sheets=valid_sheets,
+            invalid_target=invalid_target,
             searches=searches,
         )

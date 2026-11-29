@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
+import duckdb
 from loguru import logger
 
 from myrag.ai.llm import LLMAdapter
 from myrag.db.store import LocalStore
 from myrag.db.tabular_store import TabularQueryResult, TabularStore
 from myrag.exceptions import DatabaseOperationError, InvalidInputError
+from myrag.rag.sheet_ref import SheetRef
 from myrag.utils.text_utils import clean_thinking_content
 
 _SQL_FENCE_RE = re.compile(r"^```(?:sql)?\s*|```$", re.IGNORECASE | re.MULTILINE)
@@ -52,6 +56,39 @@ def _strip_sql_fences(raw_sql: str) -> str:
     cleaned = clean_thinking_content(raw_sql).strip()
     cleaned = _SQL_FENCE_RE.sub("", cleaned).strip()
     return cleaned.rstrip(";").strip()
+
+
+def _validate_target_sql_sync(sql: str, allowed: set[str]) -> None:
+    """Parse SQL before execution; never bind external table functions or other tables."""
+    try:
+        with duckdb.connect(config={"enable_external_access": "false"}) as con:
+            result = con.execute("SELECT json_serialize_sql(?)", [sql]).fetchone()
+            if result is None:
+                raise InvalidInputError("Invalid SQL")
+            tree = json.loads(result[0])
+            if tree.get("error") or len(tree.get("statements", [])) != 1:
+                raise InvalidInputError("Invalid SQL")
+
+            def inspect(node: Any) -> None:
+                if isinstance(node, dict):
+                    if node.get("type") == "TABLE_FUNCTION":
+                        raise InvalidInputError("Table functions are not allowed")
+                    if node.get("type") == "BASE_TABLE" and (
+                        node.get("schema_name") or node.get("catalog_name")
+                    ):
+                        raise InvalidInputError("Qualified tables are not allowed")
+                    for value in node.values():
+                        inspect(value)
+                elif isinstance(node, list):
+                    for value in node:
+                        inspect(value)
+
+            inspect(tree)
+            names = {name.casefold() for name in con.get_table_names(sql)}
+            if len(names) != 1 or not names.issubset({name.casefold() for name in allowed}):
+                raise InvalidInputError("SQL must use exactly one selected sheet")
+    except duckdb.Error as exc:
+        raise InvalidInputError("Invalid or unsupported SQL") from exc
 
 
 def _pick_target_sheet(sql: str, catalog: list[dict[str, Any]]) -> dict[str, Any]:
@@ -141,16 +178,28 @@ class TabularQueryEngine:
     def _select_candidate_catalog(
         catalog: list[dict[str, Any]],
         user_query: str,
-        target_sheets: list[str] | None,
+        target_sheets: Sequence[SheetRef | str] | None,
     ) -> list[dict[str, Any]]:
         if target_sheets:
             picked: list[dict[str, Any]] = []
             for name in target_sheets:
-                matches = [
-                    sh
-                    for sh in catalog
-                    if str(sh["sheet_name"]).strip().casefold() == name.strip().casefold()
-                ]
+                matches = (
+                    [
+                        sh
+                        for sh in catalog
+                        if (
+                            str(sh["file_id"]) == name.file_id
+                            and str(sh["sheet_name"]) == name.sheet_name
+                        )
+                        if isinstance(name, SheetRef)
+                    ]
+                    if isinstance(name, SheetRef)
+                    else [
+                        sh
+                        for sh in catalog
+                        if str(sh["sheet_name"]).strip().casefold() == name.strip().casefold()
+                    ]
+                )
                 # Never silently pick a workbook for a missing or ambiguous name.
                 if len(matches) != 1:
                     return []
@@ -243,7 +292,7 @@ class TabularQueryEngine:
         *,
         collections: list[str] | None = None,
         file_ids: list[str] | None = None,
-        target_sheets: list[str] | None = None,
+        target_sheets: Sequence[SheetRef | str] | None = None,
     ) -> TabularLookupBundle:
         catalog = await self.store.list_tabular_catalog(collections=collections, file_ids=file_ids)
         if not catalog:
@@ -275,6 +324,11 @@ class TabularQueryEngine:
 
         qres: TabularQueryResult | None = None
         last_err = ""
+        allowed_tables = {str(sh["table_name"]) for sh in compact_catalog}
+        try:
+            await asyncio.to_thread(_validate_target_sql_sync, sql, allowed_tables)
+        except InvalidInputError as exc:
+            return TabularLookupBundle(error=str(exc))
         try:
             qres = await self.tabular_store.query_readonly(sql, max_rows=self.max_rows)
         except (InvalidInputError, DatabaseOperationError) as exc:
@@ -302,6 +356,7 @@ class TabularQueryEngine:
             if repaired_sql:
                 sql = repaired_sql
                 try:
+                    await asyncio.to_thread(_validate_target_sql_sync, sql, allowed_tables)
                     qres = await self.tabular_store.query_readonly(sql, max_rows=self.max_rows)
                     last_err = ""
                 except (InvalidInputError, DatabaseOperationError) as exc2:
@@ -335,6 +390,7 @@ class TabularQueryEngine:
             retried_sql = await self._generate_sql(code_retry_prompt)
             if retried_sql:
                 try:
+                    await asyncio.to_thread(_validate_target_sql_sync, retried_sql, allowed_tables)
                     retried_res = await self.tabular_store.query_readonly(
                         retried_sql, max_rows=self.max_rows
                     )
