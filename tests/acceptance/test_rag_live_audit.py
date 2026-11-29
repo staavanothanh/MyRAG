@@ -6,7 +6,7 @@ import socket
 import httpx
 import pytest
 
-from scripts import m5_live_runner as runner
+from scripts.benchmarks import rag_live as runner
 
 
 def test_missing_config_never_initializes_settings_or_opens_network(monkeypatch, capsys):

@@ -4,7 +4,7 @@ import builtins
 import json
 import socket
 
-from scripts import m5_live_runner as runner
+from scripts.benchmarks import rag_live as runner
 
 
 def test_dry_run_avoids_dotenv_network_and_live(monkeypatch, capsys):

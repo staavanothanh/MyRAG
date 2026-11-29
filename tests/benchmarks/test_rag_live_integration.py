@@ -4,7 +4,7 @@ import asyncio
 
 import httpx
 
-from scripts import m5_live_runner as runner
+from scripts.benchmarks import rag_live as runner
 from tests.fakes import FakeEmbeddingAdapter, FakeLLMAdapter, FakeSystemOneAdapter
 
 

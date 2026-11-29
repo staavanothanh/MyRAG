@@ -29,6 +29,28 @@ Single-user, local-first Chatbot RAG application powered by SQLite (`FTS5` + `sq
 .\.venv\Scripts\python.exe -m mypy myrag
 ```
 
+## RAG benchmark
+
+Run the isolated benchmark in dry-run mode (no network calls):
+
+```powershell
+.\\.venv\\Scripts\\python.exe -m scripts.benchmarks.rag_live
+```
+
+The benchmark tests are offline and use fake adapters:
+
+```powershell
+.\\.venv\\Scripts\\python.exe -m pytest tests/benchmarks/test_rag_live.py tests/benchmarks/test_rag_live_integration.py tests/acceptance/test_rag_live_audit.py -q
+```
+
+Live mode is opt-in, uses temporary fixture/storage, and may incur provider charges. Export the three provider roles explicitly before running it:
+
+```powershell
+.\\.venv\\Scripts\\python.exe -m scripts.benchmarks.rag_live --live --repeats 1
+```
+
+The runner does not load `.env`, does not use the real Vault/index, and keeps live output to safe aggregate telemetry.
+
 ## License & Attribution
 
 Licensed under the MIT License (`LICENSE`). Derived selectively from Open Notebook — see `THIRD_PARTY_NOTICES.md`.
