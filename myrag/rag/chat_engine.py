@@ -1177,6 +1177,25 @@ class UnifiedChatRAG:
                 vault_files=vault_files,
                 tabular_catalog=tabular_catalog,
             )
+            if query_plan.catalog_truncated:
+                message = (
+                    "Kho có quá nhiều sheet để chọn nguồn an toàn trong một lượt. "
+                    "Bạn vui lòng chọn phạm vi tài liệu hẹp hơn rồi thử lại."
+                )
+                saved = await self.store.add_message(
+                    session_id=session_id,
+                    role="assistant",
+                    content=message,
+                    citations=[],
+                    metadata={"route": "clarify", "catalog_truncated": True},
+                )
+                yield ChatStreamEvent(event="token", data={"text": message})
+                yield ChatStreamEvent(event="citations", data={"citations": []})
+                yield ChatStreamEvent(
+                    event="done",
+                    data={"message_id": saved["id"], "abstained": True, "route": "clarify"},
+                )
+                return
             effective_query = query_plan.standalone_query
             if query_plan.target_files:
                 target_set = set(query_plan.target_files)

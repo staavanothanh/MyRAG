@@ -16,11 +16,11 @@ from typing import Any
 from loguru import logger
 
 from myrag.ai.llm import LLMAdapter
+from myrag.rag.retrieval_budget import RetrievalBudget
 
 _VALID_INTENTS = frozenset({"lookup", "count", "enumerate", "compare", "summarize"})
 _VALID_MODES = frozenset({"tabular", "text", "full_doc", "multi_source"})
 _MAX_SEARCHES = 4
-_MAX_SHEETS_IN_PROMPT = 60
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 
@@ -43,6 +43,7 @@ class QueryPlan:
     target_files: list[str] = field(default_factory=list)
     target_sheets: list[str] = field(default_factory=list)
     searches: list[PlannedSearch] = field(default_factory=list)
+    catalog_truncated: bool = False
 
 
 _ENTRY_SYSTEM_PROMPT = (
@@ -123,8 +124,9 @@ def _sheet_summary_line(sh: dict[str, Any]) -> str:
 class QueryPlanner:
     """Decomposes conversational queries into an actionable multi-query retrieval plan."""
 
-    def __init__(self, *, llm: LLMAdapter) -> None:
+    def __init__(self, *, llm: LLMAdapter, budget: RetrievalBudget | None = None) -> None:
         self.llm = llm
+        self.budget = budget or RetrievalBudget()
 
     async def plan(
         self,
@@ -147,11 +149,17 @@ class QueryPlanner:
             if f.get("title")
         ]
         sheet_catalog = tabular_catalog or []
-        sheet_lines = [
-            _sheet_summary_line(sh)
-            for sh in sheet_catalog[:_MAX_SHEETS_IN_PROMPT]
-            if sh.get("sheet_name")
-        ]
+        catalog_truncated = len(sheet_catalog) > self.budget.max_planner_sheets
+        # Do not ask a model to choose from an incomplete inventory: the caller
+        # must narrow scope instead of allowing a plausible but wrong source.
+        if catalog_truncated:
+            return QueryPlan(
+                standalone_query=query,
+                reasoning="Sheet inventory exceeds planner budget; narrow the scope.",
+                searches=[PlannedSearch(term=query)],
+                catalog_truncated=True,
+            )
+        sheet_lines = [_sheet_summary_line(sh) for sh in sheet_catalog if sh.get("sheet_name")]
         hist_lines = [
             f"{m.get('role', 'user').upper()}: {str(m.get('content', ''))[:300]}"
             for m in recent_history[-4:]
