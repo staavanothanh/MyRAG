@@ -111,6 +111,11 @@ def summarize(traces: list[dict[str, Any]], attempted: int) -> dict[str, Any]:
             if row.get("total_latency_ms") is not None
         ]
         ttft = [float(row["ttft_ms"]) for row in completed if row.get("ttft_ms") is not None]
+        planner_latency = [
+            float(row["planner_latency_ms"])
+            for row in completed
+            if row.get("planner_latency_ms") is not None
+        ]
         routes.append(
             {
                 "executed_action": action,
@@ -124,6 +129,9 @@ def summarize(traces: list[dict[str, Any]], attempted: int) -> dict[str, Any]:
                 "ttft_samples": len(ttft),
                 "p50_ttft_ms": percentile(ttft, 0.5),
                 "p95_ttft_ms": percentile(ttft, 0.95),
+                "planner_latency_samples": len(planner_latency),
+                "p50_planner_latency_ms": percentile(planner_latency, 0.5),
+                "p95_planner_latency_ms": percentile(planner_latency, 0.95),
                 "planner_calls": sum_if_present(rows, "planner_calls"),
                 "planner_wasted_calls": sum_if_present(rows, "planner_wasted_calls"),
                 "citation_count": sum_if_present(rows, "citation_count"),

@@ -97,6 +97,36 @@ def test_summary_missing_failure_and_small_samples():
     )
 
 
+def test_summary_preserves_planner_duration_without_inventing_missing_samples():
+    rows = [
+        {
+            "executed_action": "retrieve",
+            "executed_route": "tabular_sql",
+            "outcome": "completed",
+            "planner_latency_ms": 37.0,
+        },
+        {
+            "executed_action": "retrieve",
+            "executed_route": "tabular_sql",
+            "outcome": "error",
+            "planner_latency_ms": 999.0,
+        },
+        {
+            "executed_action": "retrieve",
+            "executed_route": "tabular_sql",
+            "outcome": "completed",
+        },
+    ]
+    route = runner.summarize(rows, 3)["routes"][0]
+    assert route["planner_latency_samples"] == 1
+    assert route["p50_planner_latency_ms"] == 37.0
+    assert route["p95_planner_latency_ms"] == 37.0
+    missing = runner.summarize([rows[-1]], 1)["routes"][0]
+    assert missing["planner_latency_samples"] == 0
+    assert missing["p50_planner_latency_ms"] is None
+    assert missing["p95_planner_latency_ms"] is None
+
+
 def test_setup_failure_is_redacted(monkeypatch, capsys):
     for name in runner.REQUIRED:
         monkeypatch.setenv(name, "secret-test-value")
