@@ -72,6 +72,11 @@ class _EvidenceAuthority:
     per_file_tabular_pairs: dict[str, set[tuple[str, str]]]
     per_file_containers: dict[str, set[str]]
     known_titles: set[str]
+    labeled_files: set[str]
+    labeled_titles: set[str]
+    unlabeled_file_kinds: dict[str, set[str]]
+    unlabeled_title_kinds: dict[str, set[str]]
+    unlabeled_global_kinds: set[str]
 
 
 def _safe_str(val: Any) -> str:
@@ -215,6 +220,11 @@ def _build_evidence_authority(citations: Sequence[dict[str, Any]]) -> _EvidenceA
     per_file_tabular_pairs: dict[str, set[tuple[str, str]]] = {}
     per_file_containers: dict[str, set[str]] = {}
     known_titles: set[str] = set()
+    labeled_files: set[str] = set()
+    labeled_titles: set[str] = set()
+    unlabeled_file_kinds: dict[str, set[str]] = {}
+    unlabeled_title_kinds: dict[str, set[str]] = {}
+    unlabeled_global_kinds: set[str] = set()
 
     for cit in citations:
         if not isinstance(cit, dict):
@@ -223,13 +233,20 @@ def _build_evidence_authority(citations: Sequence[dict[str, Any]]) -> _EvidenceA
         fid = _safe_str(cit.get("file_id"))
         if not title and not fid:
             continue
-        if title:
-            known_titles.add(title.casefold())
+        title_low = title.casefold()
+        if title_low:
+            known_titles.add(title_low)
         f_key = _file_identity(cit)
         ev_kind = _evidence_struct_kind(cit)
 
         raw_ev_label = _safe_str(cit.get("label"))
         if not raw_ev_label:
+            if ev_kind in {"page", "line", "chunk", "tabular"}:
+                unlabeled_file_kinds.setdefault(f_key, set()).add(ev_kind)
+                if title_low:
+                    unlabeled_title_kinds.setdefault(title_low, set()).add(ev_kind)
+                if ev_kind in {"page", "line"}:
+                    unlabeled_global_kinds.add(ev_kind)
             continue
         ev_loc = raw_ev_label.split("|", 1)[1].strip() if "|" in raw_ev_label else raw_ev_label
         if not ev_loc:
@@ -238,6 +255,10 @@ def _build_evidence_authority(citations: Sequence[dict[str, Any]]) -> _EvidenceA
         loc_type, _, _, c_name, _, s_prefix, c_prefix, _, valid = _parse_location_structure(ev_loc)
         if not valid:
             continue
+
+        labeled_files.add(f_key)
+        if title_low:
+            labeled_titles.add(title_low)
 
         if ev_kind == "tabular":
             if loc_type == "container_span" and s_prefix is not None:
@@ -262,7 +283,20 @@ def _build_evidence_authority(citations: Sequence[dict[str, Any]]) -> _EvidenceA
         per_file_tabular_pairs=per_file_tabular_pairs,
         per_file_containers=per_file_containers,
         known_titles=known_titles,
+        labeled_files=labeled_files,
+        labeled_titles=labeled_titles,
+        unlabeled_file_kinds=unlabeled_file_kinds,
+        unlabeled_title_kinds=unlabeled_title_kinds,
+        unlabeled_global_kinds=unlabeled_global_kinds,
     )
+
+
+def _unlabeled_titleless_kinds(ref: CitationRef, authority: _EvidenceAuthority) -> set[str]:
+    """Return unique span kind only when turn evidence omits labels entirely."""
+    if not authority.global_span_kinds and not ref.has_hash:
+        if len(authority.unlabeled_global_kinds) == 1:
+            return authority.unlabeled_global_kinds
+    return set()
 
 
 def _refine_with_authority(ref: CitationRef, authority: _EvidenceAuthority) -> CitationRef:
@@ -285,6 +319,15 @@ def _refine_with_authority(ref: CitationRef, authority: _EvidenceAuthority) -> C
         )
     if ref.loc_type == "span" and ref.loc_prefix:
         kinds = authority.global_span_kinds.get(ref.loc_prefix)
+        if not kinds:
+            if ref.title:
+                t_low = ref.title.strip().casefold()
+                if t_low not in authority.labeled_titles:
+                    tk = authority.unlabeled_title_kinds.get(t_low, set())
+                    if len(tk) == 1:
+                        kinds = tk
+            else:
+                kinds = _unlabeled_titleless_kinds(ref, authority)
         if kinds and len(kinds) == 1:
             resolved_kind = next(iter(kinds))
             if resolved_kind in {"page", "line", "chunk"}:
@@ -543,7 +586,11 @@ def _resolve_file_group(
             return []
         pair = (ref.container_prefix or "", ref.loc_prefix or "")
         allowed_pairs = authority.per_file_tabular_pairs.get(f_key, set())
-        if pair not in allowed_pairs:
+        unlabeled_tabular = (
+            f_key not in authority.labeled_files
+            and "tabular" in authority.unlabeled_file_kinds.get(f_key, set())
+        )
+        if pair not in allowed_pairs and not unlabeled_tabular:
             return []
         sheet_low = (ref.sheet_name or "").strip().casefold()
         tab_grp = [
@@ -557,6 +604,10 @@ def _resolve_file_group(
         if ref.span_start is None or ref.span_end is None or not ref.loc_prefix:
             return []
         kinds = authority.per_file_span_kinds.get(f_key, {}).get(ref.loc_prefix, set())
+        if not kinds and f_key not in authority.labeled_files:
+            uf_kinds = authority.unlabeled_file_kinds.get(f_key, set())
+            if len(uf_kinds) == 1:
+                kinds = uf_kinds
         if "page" in kinds and ref.span_start >= 1:
             return _resolve_interval_group(
                 grp, (ref.span_start, ref.span_end), "page_start", "page_end"
@@ -621,6 +672,8 @@ def resolve_citation(label: str, citations: Sequence[dict[str, Any]]) -> Citatio
     if ref.title is None:
         if ref.loc_prefix and ref.span_start is not None and ref.span_end is not None:
             kinds = authority.global_span_kinds.get(ref.loc_prefix, set())
+            if not kinds:
+                kinds = _unlabeled_titleless_kinds(ref, authority)
             if not kinds:
                 return _invalid_resolution(
                     ref, "Nhãn trích dẫn không khớp định dạng bằng chứng lượt hiện tại."

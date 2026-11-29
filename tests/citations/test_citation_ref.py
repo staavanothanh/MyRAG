@@ -466,3 +466,19 @@ def test_generic_evidence_resolution_across_languages_and_rejects_random_numbers
         "content": "Sec",
     }
     assert resolve_citation("[manual.md | § 2.1 Overview]", [sec_chunk]).state == "resolved"
+
+    # Minimal structured evidence payloads omitting "label" resolve cleanly without keywords
+    unlabeled_pdf = [{"title": "manual.pdf", "file_id": "f1", "page_start": 5, "page_end": 5}]
+    assert resolve_citation("Page 5", unlabeled_pdf).state == "resolved"
+    assert resolve_citation("[manual.pdf | Page 5]", unlabeled_pdf).state == "resolved"
+    assert resolve_citation("[5]", unlabeled_pdf).state == "invalid"
+    unlabeled_tab = [
+        {
+            "title": "rates.xlsx",
+            "file_id": "f2",
+            "source_type": "tabular",
+            "sheet_name": "Data",
+            "row_index": 2,
+        }
+    ]
+    assert resolve_citation("rates.xlsx | Sheet Data, Row 2", unlabeled_tab).state == "resolved"
