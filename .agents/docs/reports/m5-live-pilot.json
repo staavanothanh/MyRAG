@@ -1,0 +1,75 @@
+{
+  "chot1_decisions": {
+    "direct:hybrid_chunks": 2,
+    "retrieve:tabular_sql": 2
+  },
+  "attempted": 4,
+  "traces": 4,
+  "missing_traces": 0,
+  "routes": [
+    {
+      "executed_action": "direct",
+      "executed_route": "direct",
+      "count": 2,
+      "completed": 2,
+      "failed_or_incomplete": 0,
+      "latency_samples": 2,
+      "p50_latency_ms": 2931.57,
+      "p95_latency_ms": 3018.72,
+      "ttft_samples": 2,
+      "p50_ttft_ms": 2852.36,
+      "p95_ttft_ms": 2906.18,
+      "planner_latency_samples": 2,
+      "p50_planner_latency_ms": 0.0,
+      "p95_planner_latency_ms": 0.0,
+      "planner_calls": 0,
+      "planner_wasted_calls": 0,
+      "citation_count": 0,
+      "citation_payload_bytes": 4,
+      "small_sample": true
+    },
+    {
+      "executed_action": "retrieve",
+      "executed_route": "tabular_sql",
+      "count": 2,
+      "completed": 2,
+      "failed_or_incomplete": 0,
+      "latency_samples": 2,
+      "p50_latency_ms": 9587.22,
+      "p95_latency_ms": 10740.2,
+      "ttft_samples": 2,
+      "p50_ttft_ms": 7383.45,
+      "p95_ttft_ms": 8028.31,
+      "planner_latency_samples": 2,
+      "p50_planner_latency_ms": 1705.12,
+      "p95_planner_latency_ms": 1970.06,
+      "planner_calls": 2,
+      "planner_wasted_calls": 0,
+      "citation_count": 3,
+      "citation_payload_bytes": 1829,
+      "small_sample": true
+    }
+  ],
+  "usage": "unavailable",
+  "cost": "unavailable",
+  "limitations": "Synthetic prompts and fixture; small route samples do not establish production percentiles. Actual route coverage is not guaranteed.",
+  "status": "completed",
+  "artifact": "159eda2",
+  "repeats": 1,
+  "max_questions": 4,
+  "request_limit": 30,
+  "elapsed_seconds": 29.18,
+  "provider_requests": {
+    "embedding": 3,
+    "shared_endpoint": 14
+  },
+  "provider_http_statuses": {
+    "embedding:200": 3,
+    "shared_endpoint:200": 14
+  },
+  "transport_error_types": {},
+  "embedding_dimension_source": "project_default_1024",
+  "data": "synthetic_temporary_only",
+  "usd_cap": "not_available",
+  "measured_at_utc": "2026-11-29T12:29:11.704366+00:00"
+}
