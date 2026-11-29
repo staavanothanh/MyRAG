@@ -5,8 +5,10 @@ import {
   AlertTriangle,
   Brain,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   CloudDownload,
   FolderOpen,
   ListTree,
@@ -18,7 +20,9 @@ import {
   Settings,
   Sun,
   Trash2,
+  Wrench,
   X,
+  XCircle,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -27,10 +31,15 @@ import { Input } from "@/components/ui/input";
 import { Separator } from "@/components/ui/separator";
 import type {
   ChatSession,
+  PendingDiffResponse,
   SyncJobStatusResponse,
   VaultFileItem,
   VaultTreeResponse,
 } from "@/lib/api";
+import {
+  formatSyncProgressLabel,
+  type VaultStatusDisplay,
+} from "@/lib/knowledgeMaintenance";
 import { useTheme } from "@/lib/stores/theme-store";
 import { cn } from "@/lib/utils";
 
@@ -44,12 +53,16 @@ interface VaultSidebarProps {
   onSyncVault: () => void;
   isSyncing: boolean;
   syncProgress?: SyncJobStatusResponse | null;
+  vaultStatus: VaultStatusDisplay;
+  pendingDiff?: PendingDiffResponse;
+  isCheckingDiff: boolean;
+  onCheckDiff: () => void;
+  onOpenTroubleshoot: () => void;
   gdriveConfigured: boolean;
   onSyncGDrive: () => void;
   isSyncingGDrive: boolean;
   memoryCount: number;
   pendingConflictsCount: number;
-  pendingChangesCount: number;
   onOpenMemories: () => void;
   onOpenConflicts: () => void;
   sessions: ChatSession[];
@@ -84,12 +97,16 @@ export function VaultSidebar({
   onSyncVault,
   isSyncing,
   syncProgress,
+  vaultStatus,
+  pendingDiff,
+  isCheckingDiff,
+  onCheckDiff,
+  onOpenTroubleshoot,
   gdriveConfigured,
   onSyncGDrive,
   isSyncingGDrive,
   memoryCount,
   pendingConflictsCount,
-  pendingChangesCount,
   onOpenMemories,
   onOpenConflicts,
   sessions,
@@ -103,6 +120,8 @@ export function VaultSidebar({
   const { isDark, setTheme } = useTheme();
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [sidebarFilter, setSidebarFilter] = useState("");
+  const [showVaultDetails, setShowVaultDetails] = useState(false);
+  const [showTechnicalDetails, setShowTechnicalDetails] = useState(false);
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
   const [editTitleDraft, setEditTitleDraft] = useState("");
   const [renamingBusy, setRenamingBusy] = useState(false);
@@ -213,7 +232,7 @@ export function VaultSidebar({
                   pendingConflictsCount > 0 ? "text-warn" : "text-muted-foreground"
                 )}
               />
-              Xung đột
+              Mâu thuẫn
             </span>
             <Badge
               variant={pendingConflictsCount > 0 ? "destructive" : "secondary"}
@@ -375,67 +394,212 @@ export function VaultSidebar({
 
       <Separator />
 
-      <div className="flex items-center justify-between px-3 pt-3 pb-2 gap-1">
+      <div className="flex items-center justify-between px-3 pt-3 pb-2 gap-1.5">
         <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground truncate">
           <FolderOpen className="h-3.5 w-3.5 shrink-0" />
           <span>Kho tài liệu ({tree?.total_files ?? 0})</span>
         </div>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 shrink-0">
           {gdriveConfigured && (
             <Button
               variant="outline"
               size="icon"
-              className="h-7 w-7"
+              className="h-11 w-11 md:h-7 md:w-7"
               onClick={onSyncGDrive}
               disabled={isSyncingGDrive}
               title="Đồng bộ từ Google Drive"
               aria-label="Đồng bộ từ Google Drive"
             >
-              <CloudDownload className={cn("h-3.5 w-3.5", isSyncingGDrive && "animate-pulse")} />
+              <CloudDownload
+                className={cn(
+                  "h-3.5 w-3.5",
+                  isSyncingGDrive && "animate-pulse motion-reduce:animate-none"
+                )}
+              />
             </Button>
           )}
           <Button
-            variant="outline"
+            variant="default"
             size="sm"
-            className="h-7 px-2 text-xs gap-1"
+            className="h-11 md:h-7 px-2.5 text-xs gap-1"
             onClick={onSyncVault}
             disabled={isSyncing}
           >
-            <RefreshCw className={cn("h-3 w-3", isSyncing && "animate-spin")} />
-            {isSyncing ? "Đang đồng bộ" : "Đồng bộ kho"}
+            <RefreshCw
+              className={cn("h-3 w-3", isSyncing && "animate-spin motion-reduce:animate-none")}
+            />
+            {isSyncing ? "Đang cập nhật" : "Cập nhật kho tài liệu"}
           </Button>
         </div>
       </div>
 
-      {pendingChangesCount > 0 && !isSyncing && (
-        <div className="mx-3 mb-2 rounded-md border border-warn/40 bg-warn-tint px-2.5 py-1.5 text-xs text-warn-deep">
-          Có <strong>{pendingChangesCount}</strong> thay đổi chưa đồng bộ — bấm{" "}
-          <strong>Đồng bộ kho</strong> để cập nhật.
-        </div>
-      )}
-
-      {syncProgress && syncProgress.status === "running" && (
-        <div className="mx-3 mb-2 rounded-md border border-border bg-muted/40 px-2.5 py-2 space-y-1">
-          <div className="flex items-center justify-between text-xs font-medium text-foreground">
-            <span className="truncate pr-2">{syncProgress.detail || "Đang đồng bộ kho…"}</span>
-            {syncProgress.total_files > 0 && (
-              <span className="font-mono text-[11px] text-muted-foreground shrink-0">
-                {syncProgress.processed_files}/{syncProgress.total_files}
-              </span>
+      {/* KM03 P0 Vault freshness, inspection, and error panel */}
+      <div className="mx-3 mb-2 space-y-1.5">
+        <div
+          aria-live="polite"
+          className={cn(
+            "rounded-md border px-2.5 py-2 text-xs space-y-1",
+            vaultStatus.tone === "ok" && "border-primary/35 bg-fern-tint/40 text-foreground",
+            vaultStatus.tone === "warn" && "border-warn/45 bg-warn-tint text-warn-deep",
+            vaultStatus.tone === "destructive" &&
+              "border-destructive/45 bg-destructive-tint text-danger-deep",
+            vaultStatus.tone === "neutral" && "border-border bg-muted/35 text-foreground"
+          )}
+        >
+          <div className="flex items-start gap-1.5">
+            {vaultStatus.tone === "ok" ? (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 mt-0.5 text-primary" />
+            ) : vaultStatus.tone === "destructive" ? (
+              <XCircle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-destructive" />
+            ) : vaultStatus.tone === "warn" ? (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-warn" />
+            ) : (
+              <Clock className="h-3.5 w-3.5 shrink-0 mt-0.5 text-muted-foreground" />
             )}
-          </div>
-          {syncProgress.total_files > 0 && (
-            <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
-              <div
-                className="h-full bg-primary transition-all duration-300"
-                style={{
-                  width: `${Math.min(100, Math.round((syncProgress.processed_files / syncProgress.total_files) * 100))}%`,
-                }}
-              />
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div className="font-medium leading-snug break-words">{vaultStatus.headline}</div>
+              <p className="text-[11px] leading-snug opacity-90 break-words">
+                {vaultStatus.detail}
+              </p>
             </div>
+          </div>
+
+          {syncProgress && syncProgress.status === "running" && (() => {
+            const prog = formatSyncProgressLabel(syncProgress);
+            return (
+              <div className="pt-1 space-y-1">
+                <div className="flex items-center justify-between text-[11px] text-foreground">
+                  <span className="truncate pr-2">{prog.label}</span>
+                  {prog.countLabel && (
+                    <span className="font-mono text-[11px] text-muted-foreground shrink-0">
+                      {prog.countLabel}
+                    </span>
+                  )}
+                </div>
+                {prog.percent !== null && (
+                  <div className="h-1 w-full overflow-hidden rounded-full bg-muted">
+                    <div
+                      className="h-full bg-primary transition-all duration-300 motion-reduce:transition-none"
+                      style={{ width: `${prog.percent}%` }}
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {vaultStatus.conflictsCount > 0 && (
+            <button
+              type="button"
+              onClick={onOpenConflicts}
+              className="mt-1 flex w-full items-center justify-between rounded border border-warn/40 bg-background/80 px-2 py-1 text-[11px] font-medium text-warn-deep hover:bg-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              <span>Mâu thuẫn cần xem: {vaultStatus.conflictsCount}</span>
+              <span>Xem →</span>
+            </button>
           )}
         </div>
-      )}
+
+        <div
+          role="group"
+          aria-label="Thao tác phụ kho tài liệu"
+          className="flex flex-wrap items-center justify-between gap-1 text-[11px] text-muted-foreground px-0.5"
+        >
+          <button
+            type="button"
+            onClick={onCheckDiff}
+            disabled={isCheckingDiff || isSyncing}
+            className="inline-flex items-center gap-1 rounded px-1.5 py-1 hover:bg-accent hover:text-foreground disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <RefreshCw
+              className={cn(
+                "h-3 w-3",
+                isCheckingDiff && "animate-spin motion-reduce:animate-none"
+              )}
+            />
+            <span>Kiểm tra thay đổi</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowVaultDetails((prev) => !prev)}
+            aria-expanded={showVaultDetails}
+            className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span>{showVaultDetails ? "Thu gọn" : "Chi tiết cập nhật"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={onOpenTroubleshoot}
+            className="inline-flex items-center gap-1 rounded px-1.5 py-1 hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <Wrench className="h-3 w-3" />
+            <span>Khắc phục sự cố</span>
+          </button>
+        </div>
+
+        {showVaultDetails && (
+          <div className="rounded-md border border-border bg-background p-2.5 text-[11px] space-y-2">
+            <div className="space-y-1">
+              <div className="font-medium text-foreground">Chi tiết thay đổi &amp; xử lý</div>
+              {pendingDiff ? (
+                <div className="text-muted-foreground">
+                  +{pendingDiff.added.length} mới · ~{pendingDiff.modified.length} sửa · -
+                  {pendingDiff.deleted.length} xóa
+                </div>
+              ) : (
+                <div className="text-muted-foreground">Chưa có dữ liệu đối chiếu thay đổi.</div>
+              )}
+              {vaultStatus.checkedTimeText && (
+                <div className="text-muted-foreground">
+                  Kiểm tra lần cuối lúc {vaultStatus.checkedTimeText}
+                </div>
+              )}
+              {vaultStatus.syncedTimeText && (
+                <div className="text-muted-foreground">
+                  Cập nhật xong lúc {vaultStatus.syncedTimeText}
+                </div>
+              )}
+              {vaultStatus.failedFileCount > 0 && (
+                <div className="text-destructive">
+                  Tài liệu lỗi chưa đọc được: {vaultStatus.failedFileCount}
+                </div>
+              )}
+              {vaultStatus.unsupportedFileCount > 0 && (
+                <div className="text-warn-deep">
+                  Tài liệu chưa hỗ trợ / cần OCR: {vaultStatus.unsupportedFileCount}
+                </div>
+              )}
+            </div>
+
+            {(vaultStatus.technicalErrors.length > 0 || vaultStatus.technicalJobId) && (
+              <div className="border-t border-border/60 pt-1.5 space-y-1">
+                <button
+                  type="button"
+                  onClick={() => setShowTechnicalDetails((prev) => !prev)}
+                  aria-expanded={showTechnicalDetails}
+                  className="font-medium text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded"
+                >
+                  {showTechnicalDetails ? "Ẩn chi tiết kỹ thuật" : "Chi tiết kỹ thuật"}
+                </button>
+                {showTechnicalDetails && (
+                  <div className="space-y-1 font-mono text-[10px] text-muted-foreground break-all">
+                    {vaultStatus.technicalJobId && (
+                      <div>Job: {vaultStatus.technicalJobId}</div>
+                    )}
+                    {vaultStatus.technicalErrors.map((errMsg, idx) => (
+                      <div key={idx} className="text-destructive">
+                        • {errMsg}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
 
       <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-1.5">
         <label className="flex items-center gap-2 rounded-md px-2 py-1 text-xs cursor-pointer hover:bg-accent/50">
@@ -537,7 +701,7 @@ export function VaultSidebar({
         {tree && tree.collections.length === 0 && (
           <div className="rounded-md border border-dashed border-border p-3 text-xs text-muted-foreground">
             Kho đang trống. Đặt tài liệu Word, PDF, Excel, CSV hoặc văn bản vào thư mục kho rồi
-            bấm <strong>Đồng bộ kho</strong>.
+            bấm <strong>Cập nhật kho tài liệu</strong>.
           </div>
         )}
       </div>

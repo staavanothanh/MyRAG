@@ -9,7 +9,7 @@ import { ConflictDialog } from "@/components/ConflictDialog";
 import { FileOutlineDialog } from "@/components/FileOutlineDialog";
 import { MemoryDialog } from "@/components/MemoryDialog";
 import { QuickSwitcherDialog } from "@/components/QuickSwitcherDialog";
-import { SettingsDialog } from "@/components/SettingsDialog";
+import { SettingsDialog, type SettingsTab } from "@/components/SettingsDialog";
 import { VaultSidebar } from "@/components/VaultSidebar";
 import {
   type CitationItem,
@@ -22,6 +22,10 @@ import {
   type VaultFileItem,
   type VerificationResult,
 } from "@/lib/api";
+import {
+  deriveVaultStatusDisplay,
+  shouldCheckDiffOnFocus,
+} from "@/lib/knowledgeMaintenance";
 
 export default function HomePage() {
   const queryClient = useQueryClient();
@@ -34,6 +38,7 @@ export default function HomePage() {
   } | null>(null);
   const resolveSeqRef = useRef(0);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("basic");
   const [memoriesOpen, setMemoriesOpen] = useState(false);
   const [conflictsOpen, setConflictsOpen] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -101,7 +106,14 @@ export default function HomePage() {
     queryFn: myragApi.listConflicts,
   });
 
-  const { data: pendingDiff } = useQuery({
+  const {
+    data: pendingDiff,
+    isFetching: isCheckingDiff,
+    isError: pendingDiffError,
+    error: pendingDiffErrObj,
+    dataUpdatedAt: pendingDiffUpdatedAt,
+    refetch: refetchPendingDiff,
+  } = useQuery({
     queryKey: ["pending-diff"],
     queryFn: myragApi.getPendingDiff,
   });
@@ -173,9 +185,6 @@ export default function HomePage() {
       queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
       if (syncStatus.status === "completed" && syncStatus.result) {
         const rep = syncStatus.result;
-        toast.success(
-          `Đồng bộ xong (+${rep.added} mới, ~${rep.updated} cập nhật, -${rep.deleted} xóa)`
-        );
         if (rep.errors.length > 0) {
           const preview = rep.errors
             .slice(0, 2)
@@ -183,13 +192,17 @@ export default function HomePage() {
             .join(" • ");
           const suffix =
             rep.errors.length > 2 ? ` (+${rep.errors.length - 2} lỗi khác)` : "";
-          toast.warning(`Có ${rep.errors.length} lỗi khi đọc tài liệu`, {
+          toast.warning(`Đã cập nhật một phần (${rep.errors.length} tài liệu chưa đọc được)`, {
             description: `${preview}${suffix}`,
             duration: 10000,
           });
+        } else {
+          toast.success(
+            `Cập nhật kho xong (+${rep.added} mới, ~${rep.updated} sửa, -${rep.deleted} xóa)`
+          );
         }
       } else if (syncStatus.status === "failed") {
-        toast.error(`Lỗi đồng bộ kho: ${syncStatus.error || "Không xác định"}`);
+        toast.error(`Lỗi cập nhật kho: ${syncStatus.error || "Không xác định"}`);
       }
     }
   }, [syncStatus, queryClient]);
@@ -421,6 +434,48 @@ export default function HomePage() {
     .filter((f) => selectedFileIds.includes(f.id))
     .map((f) => ({ id: f.id, title: f.title }));
 
+  const isSyncRunning = syncMutation.isPending || syncStatus?.status === "running";
+  const lastCheckedAtIso =
+    pendingDiff !== undefined && pendingDiffUpdatedAt > 0 && !pendingDiffError
+      ? new Date(pendingDiffUpdatedAt).toISOString()
+      : null;
+
+  useEffect(() => {
+    const checkOnReturn = () => {
+      if (document.visibilityState && document.visibilityState !== "visible") {
+        return;
+      }
+      if (
+        shouldCheckDiffOnFocus({
+          lastCheckedAtMs: pendingDiffUpdatedAt > 0 ? pendingDiffUpdatedAt : null,
+          nowMs: Date.now(),
+          isChecking: isCheckingDiff,
+          isSyncing: isSyncRunning,
+        })
+      ) {
+        void refetchPendingDiff();
+      }
+    };
+    window.addEventListener("focus", checkOnReturn);
+    document.addEventListener("visibilitychange", checkOnReturn);
+    return () => {
+      window.removeEventListener("focus", checkOnReturn);
+      document.removeEventListener("visibilitychange", checkOnReturn);
+    };
+  }, [isCheckingDiff, isSyncRunning, pendingDiffUpdatedAt, refetchPendingDiff]);
+
+  const vaultStatus = deriveVaultStatusDisplay({
+    tree,
+    pendingDiff,
+    pendingDiffError,
+    pendingDiffErrorMessage:
+      pendingDiffErrObj instanceof Error ? pendingDiffErrObj.message : undefined,
+    isCheckingDiff,
+    lastCheckedAt: lastCheckedAtIso,
+    syncStatus,
+    pendingConflictsCount,
+  });
+
   return (
     <div className="flex h-dvh w-screen overflow-hidden bg-background text-foreground">
       <div
@@ -443,14 +498,22 @@ export default function HomePage() {
             setMobileSidebarOpen(false);
           }}
           onSyncVault={() => syncMutation.mutate()}
-          isSyncing={syncMutation.isPending || syncStatus?.status === "running"}
+          isSyncing={isSyncRunning}
           syncProgress={syncStatus?.status === "running" ? syncStatus : null}
+          vaultStatus={vaultStatus}
+          pendingDiff={pendingDiff}
+          isCheckingDiff={isCheckingDiff}
+          onCheckDiff={() => void refetchPendingDiff()}
+          onOpenTroubleshoot={() => {
+            setSettingsInitialTab("troubleshoot");
+            setSettingsOpen(true);
+            setMobileSidebarOpen(false);
+          }}
           gdriveConfigured={Boolean(settings?.gdrive_configured)}
           onSyncGDrive={() => gdriveMutation.mutate()}
           isSyncingGDrive={gdriveMutation.isPending}
           memoryCount={memories.length}
           pendingConflictsCount={pendingConflictsCount}
-          pendingChangesCount={pendingDiff?.total_changes ?? 0}
           onOpenMemories={() => setMemoriesOpen(true)}
           onOpenConflicts={() => setConflictsOpen(true)}
           sessions={sessions}
@@ -467,7 +530,10 @@ export default function HomePage() {
             await renameSessionMutation.mutateAsync({ id, title });
           }}
           onDeleteSession={(id) => deleteSessionMutation.mutate(id)}
-          onOpenSettings={() => setSettingsOpen(true)}
+          onOpenSettings={() => {
+            setSettingsInitialTab("basic");
+            setSettingsOpen(true);
+          }}
         />
       </div>
 
@@ -572,6 +638,9 @@ export default function HomePage() {
       <SettingsDialog
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
+        initialTab={settingsInitialTab}
+        totalVaultFiles={tree?.total_files ?? 0}
+        lastSyncedTimeText={vaultStatus.syncedTimeText}
         settings={settings}
         securityPosture={securityPosture}
         telemetrySummary={telemetrySummary}
@@ -614,7 +683,10 @@ export default function HomePage() {
         onInspectFile={(file) => setInspectingFile(file)}
         onOpenMemories={() => setMemoriesOpen(true)}
         onOpenConflicts={() => setConflictsOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => {
+          setSettingsInitialTab("basic");
+          setSettingsOpen(true);
+        }}
       />
     </div>
   );
