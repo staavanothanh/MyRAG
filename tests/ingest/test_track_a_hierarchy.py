@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
+import shutil
 from pathlib import Path
 
+import duckdb
 import pytest
 
+from myrag.db.store import LocalStore
 from myrag.db.tabular_store import TabularStore
 from myrag.ingest.track_a_tabular import extract_track_a
+from myrag.ingest.vault_sync import LocalFolderConnector, VaultSync
 from myrag.rag.hierarchy import resolve_parent_context
+from myrag.utils.chunking import ChunkSpec
+from tests.fakes import FakeEmbeddingAdapter
 
 
 @pytest.mark.asyncio
@@ -120,3 +127,198 @@ async def test_differential_phase_a_and_phase_b_across_all_fixtures(tmp_path: Pa
     r1_row = next(r for r in all_rows if r["code"] == "R1")
     assert sub_alpha["parent_row_index"] == r1_row["row_index"]
     assert sub_alpha["parent_context"] == "Group Alpha"
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _seed_legacy_duckdb_table(db_path: Path, table_name: str) -> None:
+    """Create a pre-M6 DuckDB table without `parent_row_index` and with legacy note leakage."""
+    con = duckdb.connect(str(db_path))
+    try:
+        con.execute(
+            f'CREATE TABLE "{table_name}" ('
+            '"row_index" INTEGER, "parent_context" VARCHAR, '
+            '"code" VARCHAR, "desc" VARCHAR, "qty" VARCHAR, "team" VARCHAR)'
+        )
+        con.execute(
+            f'INSERT INTO "{table_name}" VALUES '
+            "(2, '', '', 'Opening note only', '', ''),"
+            "(3, 'Opening note only', 'R1', 'Group Alpha', '0', 'Ops'),"
+            "(4, 'Opening note only', 'A1', '- Sub Alpha', '2', 'Ops')"
+        )
+    finally:
+        con.close()
+
+
+@pytest.mark.asyncio
+async def test_old_to_new_index_upgrade_reindex_and_rollback_rehearsal(tmp_path: Path) -> None:
+    vault_dir = tmp_path / "vault"
+    index_dir = tmp_path / "index"
+    backup_dir = tmp_path / "backup"
+    (vault_dir / "ops").mkdir(parents=True)
+    index_dir.mkdir(parents=True)
+    backup_dir.mkdir(parents=True)
+
+    # Read-only vault fixture with all 3 reserved column names colliding in user headers
+    csv_path = vault_dir / "ops" / "workbook.csv"
+    csv_bytes = (
+        b"Code,Desc,Qty,row_index,parent_context,parent_row_index\n"
+        b",Opening note only,,,,\n"
+        b"R1,Group Alpha,0,u-r0,u-pc0,u-pr0\n"
+        b",Interleaved note,,,,\n"
+        b"A1,- Sub Alpha,2,u-r1,u-pc1,u-pr1\n"
+        b"A2,- - Leaf Alpha,3,u-r2,u-pc2,u-pr2\n"
+        + b"".join(f"S{i},- - - Sib {i},{i},u-s{i},u-pcs{i},u-prs{i}\n".encode() for i in range(32))
+        + b"ADJ,Adjustment,-10.5,u-adj,u-pc-adj,u-pr-adj\n"
+    )
+    csv_path.write_bytes(csv_bytes)
+    note_path = vault_dir / "ops" / "readme.md"
+    note_path.write_text("# Operations\nCheck workbook rows.\n", encoding="utf-8")
+
+    vault_hashes_before = {
+        "ops/workbook.csv": _sha256(csv_path),
+        "ops/readme.md": _sha256(note_path),
+    }
+
+    # Pre-compute expected canonical table name via extract_track_a (without mutating Vault)
+    preview = await extract_track_a(
+        rel_path="ops/workbook.csv",
+        title="workbook.csv",
+        file_ext=".csv",
+        raw=csv_bytes,
+    )
+    table_name = preview.sheets[0].table_name
+
+    # Step 1: Seed old-schema SQLite + DuckDB index pair
+    sqlite_path = index_dir / "myrag.sqlite"
+    duckdb_path = index_dir / "myrag.duckdb"
+    embedder = FakeEmbeddingAdapter()
+    old_store = LocalStore(sqlite_path, embedding_dim=1024)
+    await old_store.initialize()
+    legacy_vec = (await embedder.embed(["legacy workbook chunk"]))[0]
+    old_file_id = await old_store.upsert_vault_file_with_chunks(
+        rel_path="ops/workbook.csv",
+        collection="ops",
+        title="workbook.csv",
+        file_ext=".csv",
+        sha256="legacy-pre-upgrade-hash",
+        size_bytes=len(csv_bytes),
+        mtime_ns=csv_path.stat().st_mtime_ns,
+        track="track_a",
+        status="indexed",
+        status_message="Legacy pre-M6 sheet",
+        chunks=[
+            ChunkSpec(
+                chunk_index=0,
+                content="Legacy sheet summary",
+                token_count=3,
+                page_start=None,
+                page_end=None,
+                section_path="",
+                line_start=None,
+                line_end=None,
+            )
+        ],
+        embeddings=[legacy_vec],
+    )
+    await old_store.replace_tabular_catalog_for_file(
+        file_id=old_file_id,
+        rel_path="ops/workbook.csv",
+        collection="ops",
+        title="workbook.csv",
+        sheets=[
+            {
+                "sheet_name": "Sheet1",
+                "table_name": table_name,
+                "row_count": 3,
+                "data_start_row": 2,
+                "banner": "",
+                "columns": ["code", "desc", "qty", "team"],
+                "sample_rows": [
+                    {"row_index": 4, "code": "A1", "parent_context": "Opening note only"}
+                ],
+            }
+        ],
+    )
+    _seed_legacy_duckdb_table(duckdb_path, table_name)
+
+    old_tstore = TabularStore(duckdb_path)
+    pre_upgrade = await old_tstore.query_readonly(
+        f'SELECT * FROM "{table_name}" ORDER BY row_index'
+    )
+    assert "parent_row_index" not in pre_upgrade.columns
+    assert pre_upgrade.rows[2]["parent_context"] == "Opening note only"
+
+    # Step 2: Back up old (myrag.sqlite, myrag.duckdb) pair byte-for-byte
+    shutil.copy2(sqlite_path, backup_dir / "myrag.sqlite")
+    shutil.copy2(duckdb_path, backup_dir / "myrag.duckdb")
+    backup_hashes = {
+        "sqlite": _sha256(backup_dir / "myrag.sqlite"),
+        "duckdb": _sha256(backup_dir / "myrag.duckdb"),
+    }
+
+    # Step 3: Controlled upgrade/re-index into fresh clean DB pair in index_dir
+    sqlite_path.unlink()
+    duckdb_path.unlink()
+    new_store = LocalStore(sqlite_path, embedding_dim=1024)
+    await new_store.initialize()
+    new_tstore = TabularStore(duckdb_path)
+    syncer = VaultSync(
+        connector=LocalFolderConnector(vault_dir),
+        store=new_store,
+        embedder=embedder,
+        tabular_store=new_tstore,
+        index_dir=index_dir,
+    )
+    report = await syncer.sync()
+    assert report.errors == []
+    assert report.added == 2
+
+    upgraded = await new_tstore.query_readonly(
+        f'SELECT * FROM "{table_name}" ORDER BY row_index',
+        max_rows=200,
+    )
+    assert {"row_index", "parent_context", "parent_row_index"} <= set(upgraded.columns)
+    assert {"row_index_2", "parent_context_2", "parent_row_index_2"} <= set(upgraded.columns)
+
+    for row in upgraded.rows:
+        phase_a = await resolve_parent_context(
+            tabular_store=new_tstore,
+            table_name=table_name,
+            row=row,
+            scan_cap=10000,
+        )
+        assert " > ".join(phase_a) == row["parent_context"]
+
+    last_sib = next(r for r in upgraded.rows if r["code"] == "S31")
+    assert last_sib["parent_context"] == "Group Alpha > Sub Alpha > Leaf Alpha"
+    assert last_sib["parent_context_2"] == "u-pcs31"
+    assert last_sib["row_index_2"] == "u-s31"
+    assert last_sib["parent_row_index_2"] == "u-prs31"
+
+    adj = next(r for r in upgraded.rows if r["code"] == "ADJ")
+    assert adj["parent_row_index"] is None
+    assert adj["parent_context"] == ""
+
+    catalog_sheets = await new_store.list_tabular_catalog(collections=["ops"])
+    assert len(catalog_sheets) == 1
+    catalog_sql_cols = {col["sql_name"] for col in catalog_sheets[0]["columns"]}
+    assert {"row_index_2", "parent_context_2", "parent_row_index_2"} <= catalog_sql_cols
+
+    # Step 4: Rollback rehearsal restores exact old byte-for-byte DB pair & schema
+    shutil.copy2(backup_dir / "myrag.sqlite", sqlite_path)
+    shutil.copy2(backup_dir / "myrag.duckdb", duckdb_path)
+    assert _sha256(sqlite_path) == backup_hashes["sqlite"]
+    assert _sha256(duckdb_path) == backup_hashes["duckdb"]
+
+    rolled_back = await TabularStore(duckdb_path).query_readonly(
+        f'SELECT * FROM "{table_name}" ORDER BY row_index'
+    )
+    assert "parent_row_index" not in rolled_back.columns
+    assert rolled_back.rows[2]["parent_context"] == "Opening note only"
+
+    # Vault remains strictly read-only throughout upgrade + rollback
+    assert _sha256(csv_path) == vault_hashes_before["ops/workbook.csv"]
+    assert _sha256(note_path) == vault_hashes_before["ops/readme.md"]
