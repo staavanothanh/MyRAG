@@ -144,12 +144,18 @@ class TabularQueryEngine:
         target_sheets: list[str] | None,
     ) -> list[dict[str, Any]]:
         if target_sheets:
-            by_lower = {str(sh["sheet_name"]).strip().lower(): sh for sh in catalog}
             picked: list[dict[str, Any]] = []
             for name in target_sheets:
-                matched = by_lower.get(name.strip().lower())
-                if matched is not None and matched not in picked:
-                    picked.append(matched)
+                matches = [
+                    sh
+                    for sh in catalog
+                    if str(sh["sheet_name"]).strip().casefold() == name.strip().casefold()
+                ]
+                # Never silently pick a workbook for a missing or ambiguous name.
+                if len(matches) != 1:
+                    return []
+                if matches[0] not in picked:
+                    picked.append(matches[0])
             if picked:
                 return [
                     {
@@ -163,6 +169,7 @@ class TabularQueryEngine:
                     }
                     for sh in picked[:3]
                 ]
+            return []
 
         q_terms = {t for t in re.findall(r"[0-9a-zA-Z]+", user_query.lower()) if len(t) >= 2}
 
@@ -243,6 +250,8 @@ class TabularQueryEngine:
             return TabularLookupBundle()
 
         compact_catalog = self._select_candidate_catalog(catalog, user_query, target_sheets)
+        if target_sheets and not compact_catalog:
+            return TabularLookupBundle(error="Requested sheet is unknown or ambiguous")
         prompt = (
             "You are a DuckDB SQL generator. Given the JSON Sheet Catalog "
             "(where `row_index` is INTEGER and data columns are VARCHAR) and a user question, "
