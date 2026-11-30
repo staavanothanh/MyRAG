@@ -59,7 +59,17 @@ async def test_crash_then_restart_does_not_retry_provider(tmp_path, phase, exit_
     await store.initialize()
     session = await store.create_session()
     child = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve()), str(db), session["id"], str(marker), phase],
+        [
+            sys.executable,
+            "-m",
+            "tests.acceptance.test_chat_attempt_recovery",
+            str(db),
+            session["id"],
+            str(marker),
+            phase,
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
         timeout=30,
         check=False,
         capture_output=True,

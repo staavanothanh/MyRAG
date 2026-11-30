@@ -1084,21 +1084,26 @@ class LocalStore:
     async def complete_chat_attempt(self, attempt_id: str, message_id: str) -> None:
         await asyncio.to_thread(self._complete_chat_attempt_sync, attempt_id, message_id)
 
-    def _list_chat_attempts_sync(self, session_id: str) -> list[dict[str, Any]]:
+    def _list_chat_attempts_sync(
+        self, session_id: str, limit: int, before: tuple[str, str] | None
+    ) -> list[dict[str, Any]]:
         conn = self._connect()
         try:
             rows = conn.execute(
                 "SELECT id, session_id, query, status, created_at, assistant_message_id "
                 "FROM chat_attempts WHERE session_id = ? AND status = 'unresolved' "
-                "ORDER BY created_at DESC LIMIT 100",
-                (session_id,),
+                "AND (? IS NULL OR (created_at, id) < (?, ?)) "
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
+                (session_id, before[0] if before else None, *(before or (None, None)), limit),
             ).fetchall()
             return [dict(row) for row in rows]
         finally:
             conn.close()
 
-    async def list_unresolved_chat_attempts(self, session_id: str) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._list_chat_attempts_sync, session_id)
+    async def list_unresolved_chat_attempts(
+        self, session_id: str, limit: int = 101, before: tuple[str, str] | None = None
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_chat_attempts_sync, session_id, limit, before)
 
     def _list_messages_sync(self, session_id: str, limit: int = 100) -> list[dict[str, Any]]:
         conn = self._connect()
