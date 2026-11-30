@@ -1049,6 +1049,57 @@ class LocalStore:
             self._add_message_sync, session_id, role, content, citations, metadata
         )
 
+    def _create_chat_attempt_sync(self, session_id: str, query: str) -> str:
+        attempt_id = str(uuid.uuid4())
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "INSERT INTO chat_attempts(id, session_id, query, status, created_at) "
+                    "VALUES (?, ?, ?, 'unresolved', ?)",
+                    (attempt_id, session_id, query, _utc_now_iso()),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        return attempt_id
+
+    async def create_chat_attempt(self, session_id: str, query: str) -> str:
+        return await asyncio.to_thread(self._create_chat_attempt_sync, session_id, query)
+
+    def _complete_chat_attempt_sync(self, attempt_id: str, message_id: str) -> None:
+        with self._write_lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "UPDATE chat_attempts SET status = 'completed', assistant_message_id = ? "
+                    "WHERE id = ? AND session_id = "
+                    "(SELECT session_id FROM chat_messages WHERE id = ? AND role = 'assistant')",
+                    (message_id, attempt_id, message_id),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    async def complete_chat_attempt(self, attempt_id: str, message_id: str) -> None:
+        await asyncio.to_thread(self._complete_chat_attempt_sync, attempt_id, message_id)
+
+    def _list_chat_attempts_sync(self, session_id: str) -> list[dict[str, Any]]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT id, session_id, query, status, created_at, assistant_message_id "
+                "FROM chat_attempts WHERE session_id = ? AND status = 'unresolved' "
+                "ORDER BY created_at DESC LIMIT 100",
+                (session_id,),
+            ).fetchall()
+            return [dict(row) for row in rows]
+        finally:
+            conn.close()
+
+    async def list_unresolved_chat_attempts(self, session_id: str) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_chat_attempts_sync, session_id)
+
     def _list_messages_sync(self, session_id: str, limit: int = 100) -> list[dict[str, Any]]:
         conn = self._connect()
         try:

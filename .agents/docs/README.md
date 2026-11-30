@@ -8,6 +8,7 @@
 | **[adrs/README.md](./adrs/README.md)** | **Architecture Decision Records (`ADR-01`..`ADR-08`)** | Thư mục chứa 8 quyết định kiến trúc nền tảng tách riêng: phạm vi tái sử dụng ONB, `SQLite + DuckDB`, tách cấu hình 3 vai trò model/provider, Local-First/GDrive, lõi phi-miền, ngân sách/quota, ranh giới privacy và chiến lược `myrag/`. |
 | [phase0-report.md](./phase0-report.md) | **Kết quả thực nghiệm Phase 0 (`5/5 PASS`)** | Tổng hợp số đo thực tế trên Windows & OpenRouter (`0a` `clef-flash` 100%, `0b` OCR `TT33` \$0.031, `0c` DuckDB 22.83s & 10/10 SQL, `0d` FTS5+`sqlite-vec`, `0e` Baseline 65% → System One 100%). |
 | [claude-discuss.md](./claude-discuss.md) | **Kế hoạch hardening năm đánh đổi v4** | M0–M6: định danh sheet, citation resolver, phân cấp Excel, coverage Chốt 3, telemetry; phân biệt triển khai ngay và tối ưu có điều kiện. |
+| [km06-local-plan.md](./km06-local-plan.md) | **Kế hoạch local gọn cho chat gián đoạn và rebuild** | Tách gate release chat khỏi rebuild; không tự retry provider, giữ rebuild HOLD. |
 | [discuss4.md](./discuss4.md) | **Unified Strategy v4 và năm đánh đổi** | Lõi đã có ở commit `1519553`; không đồng nghĩa các đánh đổi đã được nghiệm thu. |
 | [discuss5.md](./discuss5.md) | **Định hướng UX** | Đối chiếu các commit UI `cff11b0`, `65397de`, `47cfe5c` và kiểm thử thực tế. |
 | [progress.md](./progress.md) | **Tiến độ và bằng chứng kiểm thử** | Baseline backend ngày 29/11/2026: 54 test, ruff và mypy xanh. |
