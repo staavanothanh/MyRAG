@@ -30,6 +30,11 @@ import {
   isSyncRunningStale,
   shouldCheckDiffOnFocus,
 } from "@/lib/knowledgeMaintenance";
+import {
+  classifyStreamFailure,
+  type InterruptedChatTurn,
+  resolveInterruptedTurnForSession,
+} from "@/lib/chatInterrupted";
 
 export default function HomePage() {
   const queryClient = useQueryClient();
@@ -69,7 +74,12 @@ export default function HomePage() {
     useState<VerificationResult | null>(null);
   const [pendingMemoryCard, setPendingMemoryCard] = useState<MemoryEventPayload | null>(null);
   const [pendingConflictCard, setPendingConflictCard] = useState<ConflictEventPayload | null>(null);
+  const [recordedInterruptedTurn, setRecordedInterruptedTurn] =
+    useState<InterruptedChatTurn | null>(null);
+  const [dismissedInterruptKeys, setDismissedInterruptKeys] = useState<Record<string, boolean>>({});
   const abortControllerRef = useRef<AbortController | null>(null);
+  const streamingTextRef = useRef("");
+  const interruptSeqRef = useRef(0);
 
   const { data: tree } = useQuery({
     queryKey: ["vault-tree"],
@@ -447,7 +457,9 @@ export default function HomePage() {
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
+      let sawStreamErrorToast = false;
 
+      streamingTextRef.current = "";
       setIsStreaming(true);
       setPendingUserQuery(query);
       setStreamingText("");
@@ -455,6 +467,7 @@ export default function HomePage() {
       setStreamingVerification(null);
       setPendingMemoryCard(null);
       setPendingConflictCard(null);
+      setRecordedInterruptedTurn((prev) => (prev?.sessionId === sid ? null : prev));
 
       try {
         await streamChat(
@@ -471,7 +484,10 @@ export default function HomePage() {
                 setStreamingVerification({ status: "verifying" });
               }
             },
-            onToken: (piece) => setStreamingText((prev) => prev + piece),
+            onToken: (piece) => {
+              streamingTextRef.current += piece;
+              setStreamingText((prev) => prev + piece);
+            },
             onVerification: (ver) => setStreamingVerification(ver),
             onMemoryEvent: (evt) => {
               setPendingMemoryCard(evt);
@@ -483,23 +499,35 @@ export default function HomePage() {
               queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
               queryClient.invalidateQueries({ queryKey: ["vault-inspection"] });
             },
+            onDone: () => {
+              setRecordedInterruptedTurn((prev) => (prev?.sessionId === sid ? null : prev));
+            },
             onError: (detail) => {
+              sawStreamErrorToast = true;
               toast.error(formatFriendlyError(detail), { duration: 8000 });
             },
           },
           controller.signal
         );
       } catch (err) {
-        const isAborted =
-          (err instanceof DOMException && err.name === "AbortError") ||
-          (err instanceof Error && err.name === "AbortError");
-        if (isAborted) {
+        interruptSeqRef.current += 1;
+        const interrupted = classifyStreamFailure({
+          err,
+          query,
+          sessionId: sid,
+          partialText: streamingTextRef.current,
+          sequence: interruptSeqRef.current,
+        });
+        setRecordedInterruptedTurn(interrupted);
+
+        if (interrupted.reasonKind === "aborted") {
           toast.info("Đã dừng tạo câu trả lời.");
-        } else {
-          toast.error(err instanceof Error ? err.message : "Lỗi kết nối phản hồi");
+        } else if (!sawStreamErrorToast) {
+          toast.error(formatFriendlyError(interrupted.detail), { duration: 8000 });
         }
       } finally {
         abortControllerRef.current = null;
+        streamingTextRef.current = "";
         setIsStreaming(false);
         setPendingUserQuery(null);
         setStreamingStatus("");
@@ -563,6 +591,13 @@ export default function HomePage() {
 
   const pendingConflictsCount = conflicts.filter((c) => c.resolution_status === "pending").length;
   const activeSession = sessions.find((s) => s.id === activeSessionId);
+  const activeInterruptedTurn = resolveInterruptedTurnForSession({
+    sessionId: activeSessionId,
+    isStreaming,
+    recordedTurn: recordedInterruptedTurn,
+    messages,
+    dismissedKeys: dismissedInterruptKeys,
+  });
   const vaultFiles = (tree?.collections ?? []).flatMap((col) =>
     col.files.filter((f) => !f.lifecycle_status || f.lifecycle_status === "active")
   );
@@ -764,6 +799,12 @@ export default function HomePage() {
         isStreaming={isStreaming}
         onSendMessage={handleSendMessage}
         onStopStreaming={handleStopStreaming}
+        interruptedTurn={activeInterruptedTurn}
+        onRetryInterrupted={(retryQuery) => void handleSendMessage(retryQuery)}
+        onDismissInterrupted={(key) => {
+          setDismissedInterruptKeys((prev) => ({ ...prev, [key]: true }));
+          setRecordedInterruptedTurn((prev) => (prev?.dismissKey === key ? null : prev));
+        }}
         onSelectCitation={(cits, idx) =>
           setInspectorState({ citations: cits, index: idx, ambiguityNotice: null })
         }

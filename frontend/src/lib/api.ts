@@ -673,6 +673,22 @@ export const myragApi = {
     apiFetch<DocumentTreeResponse>(`/api/vault/trees/${encodeURIComponent(fileId)}`),
 };
 
+export type ChatStreamInterruptionKind =
+  | "aborted"
+  | "stream_error"
+  | "premature_end"
+  | "network_error";
+
+export class ChatStreamInterruptedError extends Error {
+  readonly kind: ChatStreamInterruptionKind;
+
+  constructor(kind: ChatStreamInterruptionKind, message: string) {
+    super(message);
+    this.name = "ChatStreamInterruptedError";
+    this.kind = kind;
+  }
+}
+
 export interface StreamHandlers {
   onStatus?: (message: string, phase?: string) => void;
   onToken?: (text: string) => void;
@@ -713,12 +729,14 @@ export async function streamChat(
     } catch {
       // ignore
     }
-    throw new Error(msg);
+    throw new ChatStreamInterruptedError("stream_error", msg);
   }
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let sawDone = false;
+  let streamErrorDetail: string | null = null;
 
   const processBlock = (block: string) => {
     const lines = block.split(/\r?\n/);
@@ -750,12 +768,14 @@ export async function streamChat(
     } else if (eventName === "conflict_event") {
       handlers.onConflictEvent?.(parsed as unknown as ConflictEventPayload);
     } else if (eventName === "done") {
+      sawDone = true;
       handlers.onDone?.({
         message_id: String(parsed.message_id ?? ""),
         abstained: Boolean(parsed.abstained),
       });
     } else if (eventName === "error") {
-      handlers.onError?.(String(parsed.detail ?? "Lỗi xử lý"));
+      streamErrorDetail = String(parsed.detail ?? "Lỗi xử lý");
+      handlers.onError?.(streamErrorDetail);
     }
   };
 
@@ -773,5 +793,15 @@ export async function streamChat(
   }
   if (buffer.trim()) {
     processBlock(buffer);
+  }
+
+  if (streamErrorDetail !== null) {
+    throw new ChatStreamInterruptedError("stream_error", streamErrorDetail);
+  }
+  if (!sawDone) {
+    throw new ChatStreamInterruptedError(
+      "premature_end",
+      "Kết nối phản hồi bị ngắt trước khi máy chủ xác nhận hoàn tất."
+    );
   }
 }

@@ -41,6 +41,7 @@ import type {
   VaultFileItem,
   VerificationResult,
 } from "@/lib/api";
+import { getInterruptedTurnCopy, type InterruptedChatTurn } from "@/lib/chatInterrupted";
 import { getVerificationDisplay } from "@/lib/verification";
 import { cn } from "@/lib/utils";
 
@@ -63,6 +64,9 @@ interface ChatWorkspaceProps {
   isStreaming: boolean;
   onSendMessage: (query: string) => void;
   onStopStreaming: () => void;
+  interruptedTurn?: InterruptedChatTurn | null;
+  onRetryInterrupted?: (query: string) => void;
+  onDismissInterrupted?: (dismissKey: string) => void;
   onSelectCitation: (citations: CitationItem[], index: number) => void;
   onResolveCitation: (citations: CitationItem[], label: string) => void;
   selectedChunkId: number | null;
@@ -408,6 +412,9 @@ export function ChatWorkspace({
   isStreaming,
   onSendMessage,
   onStopStreaming,
+  interruptedTurn,
+  onRetryInterrupted,
+  onDismissInterrupted,
   onSelectCitation,
   onResolveCitation,
   selectedChunkId,
@@ -786,7 +793,7 @@ export function ChatWorkspace({
                           size="sm"
                           className="h-7 px-2 text-xs gap-1 text-muted-foreground hover:text-foreground"
                           onClick={() => onSendMessage(prevUserMsg.content)}
-                          title="Hỏi lại câu hỏi này"
+                          title="Gửi lại câu hỏi này (tạo request mới và có thể phát sinh phí)"
                         >
                           <RotateCw className="h-3.5 w-3.5" /> Hỏi lại
                         </Button>
@@ -829,6 +836,100 @@ export function ChatWorkspace({
             )}
           </div>
         )}
+
+        {!isStreaming && interruptedTurn && (() => {
+          const copy = getInterruptedTurnCopy(interruptedTurn);
+          return (
+            <div
+              role="alert"
+              data-testid="interrupted-turn-card"
+              data-interrupted-reason={interruptedTurn.reasonKind}
+              className="mx-auto max-w-3xl rounded-lg border border-warn/45 bg-warn-tint p-3.5 text-xs space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+                  <div className="space-y-1 min-w-0">
+                    <div className="font-semibold text-sm text-foreground">{copy.title}</div>
+                    <p className="text-muted-foreground leading-snug">{interruptedTurn.detail}</p>
+                  </div>
+                </div>
+                {onDismissInterrupted && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
+                    onClick={() => onDismissInterrupted(interruptedTurn.dismissKey)}
+                    aria-label="Đóng thông báo gián đoạn"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </Button>
+                )}
+              </div>
+
+              {interruptedTurn.partialText.trim() && (
+                <div
+                  data-testid="interrupted-partial-text"
+                  className="rounded-md border border-border bg-background/90 p-2.5 space-y-1"
+                >
+                  <div className="text-[11px] font-medium text-muted-foreground">
+                    Nội dung nhận được trước khi gián đoạn (chưa hoàn tất):
+                  </div>
+                  <p className="text-xs text-foreground whitespace-pre-wrap break-words line-clamp-6">
+                    {interruptedTurn.partialText}
+                  </p>
+                </div>
+              )}
+
+              <p
+                data-testid="interrupted-cost-notice"
+                className="text-xs text-warn-deep leading-snug font-medium"
+              >
+                {copy.costNotice}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-8 gap-1.5 text-xs"
+                  disabled={isStreaming}
+                  onClick={() =>
+                    (onRetryInterrupted ?? onSendMessage)(interruptedTurn.query)
+                  }
+                >
+                  <RotateCw className="h-3.5 w-3.5" />
+                  Thử lại thủ công
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 text-xs bg-card"
+                  disabled={isStreaming}
+                  onClick={() => {
+                    setDraft(interruptedTurn.query);
+                    textareaRef.current?.focus();
+                  }}
+                >
+                  Đưa vào ô nhập
+                </Button>
+                {onDismissInterrupted && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-8 text-xs"
+                    onClick={() => onDismissInterrupted(interruptedTurn.dismissKey)}
+                  >
+                    Bỏ qua
+                  </Button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
         {pendingMemoryCard &&
           (pendingMemoryCard.event_type === "proposed" ||
