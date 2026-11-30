@@ -11,7 +11,6 @@ import {
   Copy,
   List,
   Menu,
-  PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
   RotateCw,
@@ -578,16 +577,12 @@ export function ChatWorkspace({
           <Button
             variant="ghost"
             size="icon"
-            className="hidden md:inline-flex h-8 w-8 shrink-0"
+            className={desktopSidebarOpen ? "hidden" : "hidden md:inline-flex h-8 w-8 shrink-0"}
             onClick={onToggleDesktopSidebar}
-            title={desktopSidebarOpen ? "Thu gọn thanh bên" : "Mở rộng thanh bên"}
-            aria-label={desktopSidebarOpen ? "Thu gọn thanh bên" : "Mở rộng thanh bên"}
+            title="Mở rộng thanh bên"
+            aria-label="Mở rộng thanh bên"
           >
-            {desktopSidebarOpen ? (
-              <PanelLeftClose className="h-4 w-4" />
-            ) : (
-              <PanelLeftOpen className="h-4 w-4" />
-            )}
+            <PanelLeftOpen className="h-4 w-4" />
           </Button>
           <div className="min-w-0">
             <h1 className="truncate text-sm font-semibold text-foreground">

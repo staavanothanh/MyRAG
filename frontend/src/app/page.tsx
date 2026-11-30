@@ -868,6 +868,8 @@ export default function HomePage() {
             setSettingsInitialTab("basic");
             setSettingsOpen(true);
           }}
+          onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
+          onToggleDesktopSidebar={() => setDesktopSidebarOpen((prev) => !prev)}
         />
       </div>
 
