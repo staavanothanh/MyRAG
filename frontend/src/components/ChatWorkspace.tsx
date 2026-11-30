@@ -67,9 +67,10 @@ interface ChatWorkspaceProps {
   interruptedTurn?: InterruptedChatTurn | null;
   onRetryInterrupted?: (query: string) => void;
   onDismissInterrupted?: (dismissKey: string) => void;
-  onSelectCitation: (citations: CitationItem[], index: number) => void;
-  onResolveCitation: (citations: CitationItem[], label: string) => void;
+  onSelectCitation: (citations: CitationItem[], index: number, messageId: string) => void;
+  onResolveCitation: (citations: CitationItem[], label: string, messageId: string) => void;
   selectedChunkId: number | null;
+  selectedCitationRef?: { messageId: string | null; sourceIndex: number | null } | null;
   onToggleSidebar: () => void;
   desktopSidebarOpen: boolean;
   onToggleDesktopSidebar: () => void;
@@ -418,6 +419,7 @@ export function ChatWorkspace({
   onSelectCitation,
   onResolveCitation,
   selectedChunkId,
+  selectedCitationRef,
   onToggleSidebar,
   desktopSidebarOpen,
   onToggleDesktopSidebar,
@@ -710,7 +712,7 @@ export function ChatWorkspace({
                     <MarkdownContent
                       content={m.content}
                       citations={allCits}
-                      onResolveCitation={(label) => onResolveCitation(allCits, label)}
+                      onResolveCitation={(label) => onResolveCitation(allCits, label, m.id)}
                     />
                   </div>
 
@@ -721,12 +723,16 @@ export function ChatWorkspace({
 
                     {visibleCits.map((c, idx) => {
                       const loc = formatCitationLocation(c);
-                      const isActiveCit = selectedChunkId === c.chunk_id;
+                      const isActiveCit =
+                        selectedCitationRef && selectedCitationRef.messageId
+                          ? selectedCitationRef.messageId === m.id &&
+                            selectedCitationRef.sourceIndex === idx
+                          : selectedChunkId === c.chunk_id;
                       return (
                         <button
                           key={`${m.id}-${c.chunk_id}-${idx}`}
                           type="button"
-                          onClick={() => onSelectCitation(allCits, idx)}
+                          onClick={() => onSelectCitation(allCits, idx, m.id)}
                           title={c.label}
                           className={cn(
                             "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors",
