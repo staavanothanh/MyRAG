@@ -102,6 +102,26 @@ async def list_session_messages(
     return [MessageResponse(**row) for row in rows]
 
 
+class ChatAttemptResponse(BaseModel):
+    id: str
+    session_id: str
+    query: str
+    status: Literal["unresolved"]
+    created_at: str
+    assistant_message_id: str | None
+
+
+@router.get("/sessions/{session_id}/unresolved-attempts", response_model=list[ChatAttemptResponse])
+async def list_unresolved_attempts(
+    session_id: str,
+    container: AppContainer = Depends(get_container),
+) -> list[ChatAttemptResponse]:
+    """Unresolved includes active requests; it does not prove a provider was contacted."""
+    await container.store.get_session(session_id)
+    rows = await container.store.list_unresolved_chat_attempts(session_id)
+    return [ChatAttemptResponse(**row) for row in rows]
+
+
 @router.post("/stream")
 async def stream_chat(
     payload: ChatStreamRequest,
@@ -112,12 +132,20 @@ async def stream_chat(
 
     async def event_generator() -> AsyncIterator[str]:
         try:
+            attempt_id = await container.store.create_chat_attempt(
+                payload.session_id, payload.query
+            )
+            yield _format_sse("attempt", {"attempt_id": attempt_id})
             async for evt in container.chat_rag.stream_answer(
                 session_id=payload.session_id,
                 user_query=payload.query,
                 collections=payload.collections,
                 file_ids=payload.file_ids,
             ):
+                if evt.event == "done" and isinstance(evt.data.get("message_id"), str):
+                    await container.store.complete_chat_attempt(
+                        attempt_id, str(evt.data["message_id"])
+                    )
                 yield _format_sse(evt.event, evt.data)
         except MyRAGError as exc:
             logger.opt(exception=exc).error(
