@@ -284,6 +284,30 @@ export interface UnresolvedChatAttempt {
   assistant_message_id: string | null;
 }
 
+export interface ChatAttemptCursor {
+  created_at: string;
+  id: string;
+}
+
+export interface UnresolvedChatAttemptPage {
+  items: UnresolvedChatAttempt[];
+  next_cursor: ChatAttemptCursor | null;
+}
+
+export interface UnresolvedAttemptsLoadResult {
+  attempts: UnresolvedChatAttempt[];
+  isComplete: boolean;
+  pagesFetched: number;
+  error: string | null;
+}
+
+export interface LoadAllUnresolvedAttemptsOptions {
+  limit?: number;
+  maxPages?: number;
+  signal?: AbortSignal;
+  isCurrent?: () => boolean;
+}
+
 export interface S1Thresholds {
   injection: number;
   relevance: number;
@@ -710,6 +734,39 @@ export const myragApi = {
     apiFetch<UnresolvedChatAttempt[]>(
       `/api/chat/sessions/${encodeURIComponent(sessionId)}/unresolved-attempts`
     ),
+  listUnresolvedAttemptsPage: (
+    sessionId: string,
+    options?: {
+      limit?: number;
+      beforeCreatedAt?: string;
+      beforeId?: string;
+      signal?: AbortSignal;
+    }
+  ) => {
+    const params = new URLSearchParams();
+    if (options?.limit !== undefined) {
+      params.set("limit", String(options.limit));
+    }
+    const hasCreatedAt =
+      typeof options?.beforeCreatedAt === "string" && options.beforeCreatedAt.length > 0;
+    const hasId = typeof options?.beforeId === "string" && options.beforeId.length > 0;
+    if (hasCreatedAt !== hasId) {
+      throw new Error("Both beforeCreatedAt and beforeId are required for keyset pagination.");
+    }
+    if (hasCreatedAt && hasId) {
+      params.set("before_created_at", options!.beforeCreatedAt!);
+      params.set("before_id", options!.beforeId!);
+    }
+    const qs = params.toString();
+    return apiFetch<UnresolvedChatAttemptPage>(
+      `/api/chat/sessions/${encodeURIComponent(sessionId)}/unresolved-attempts/page${qs ? `?${qs}` : ""}`,
+      { signal: options?.signal }
+    );
+  },
+  listAllUnresolvedAttempts: (
+    sessionId: string,
+    options?: LoadAllUnresolvedAttemptsOptions
+  ) => fetchAllUnresolvedAttempts(sessionId, options),
   resolveCitation: (
     label: string,
     citations: CitationItem[],
@@ -871,5 +928,160 @@ export async function streamChat(
       "premature_end",
       "Kết nối phản hồi bị ngắt trước khi máy chủ xác nhận hoàn tất."
     );
+  }
+}
+
+function createRequestAbortError(): Error {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function isRequestAbortError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === "object" && (err as { name?: unknown }).name === "AbortError"
+  );
+}
+
+/**
+ * Loads every page of unresolved attempts for a session using keyset pagination.
+ * Never treats partial, aborted, or errored pagination as complete.
+ */
+export async function fetchAllUnresolvedAttempts(
+  sessionId: string,
+  options?: LoadAllUnresolvedAttemptsOptions
+): Promise<UnresolvedAttemptsLoadResult> {
+  const cleanSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!cleanSessionId) {
+    return { attempts: [], isComplete: true, pagesFetched: 0, error: null };
+  }
+
+  const limit = options?.limit ?? 100;
+  const maxPages = options?.maxPages ?? 200;
+  const seenCursors = new Set<string>();
+  const attemptsById = new Map<string, UnresolvedChatAttempt>();
+  let cursor: ChatAttemptCursor | null = null;
+  let pagesFetched = 0;
+
+  const assertActive = () => {
+    if (options?.signal?.aborted || (options?.isCurrent && !options.isCurrent())) {
+      throw createRequestAbortError();
+    }
+  };
+
+  while (true) {
+    assertActive();
+    if (pagesFetched >= maxPages) {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: "Vượt quá giới hạn số trang khi tải danh sách lượt chưa hoàn tất.",
+      };
+    }
+
+    let page: UnresolvedChatAttemptPage;
+    try {
+      page = await myragApi.listUnresolvedAttemptsPage(cleanSessionId, {
+        limit,
+        beforeCreatedAt: cursor?.created_at,
+        beforeId: cursor?.id,
+        signal: options?.signal,
+      });
+    } catch (err) {
+      if (
+        isRequestAbortError(err) ||
+        options?.signal?.aborted ||
+        (options?.isCurrent && !options.isCurrent())
+      ) {
+        throw isRequestAbortError(err) ? err : createRequestAbortError();
+      }
+      const detail =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : "Không thể tải danh sách lượt chưa hoàn tất.";
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: detail,
+      };
+    }
+
+    assertActive();
+
+    if (!page || !Array.isArray(page.items)) {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: "Phản hồi phân trang lượt chưa hoàn tất không hợp lệ.",
+      };
+    }
+
+    pagesFetched += 1;
+    for (const item of page.items) {
+      if (
+        item &&
+        typeof item.id === "string" &&
+        item.id.trim() !== "" &&
+        item.session_id === cleanSessionId &&
+        !attemptsById.has(item.id)
+      ) {
+        attemptsById.set(item.id, item);
+      }
+    }
+
+    if (page.next_cursor === null) {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: true,
+        pagesFetched,
+        error: null,
+      };
+    }
+
+    if (!page.next_cursor || typeof page.next_cursor !== "object") {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: "Thiếu cursor phân trang hợp lệ từ máy chủ.",
+      };
+    }
+
+    const nextCreatedAt =
+      typeof page.next_cursor.created_at === "string" ? page.next_cursor.created_at.trim() : "";
+    const nextId = typeof page.next_cursor.id === "string" ? page.next_cursor.id.trim() : "";
+    if (!nextCreatedAt || !nextId) {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: "Cursor phân trang từ máy chủ không hợp lệ.",
+      };
+    }
+
+    if (page.items.length === 0) {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: "Trang rỗng nhưng máy chủ vẫn trả về next_cursor.",
+      };
+    }
+
+    const cursorKey = `${nextCreatedAt}\u0000${nextId}`;
+    if (seenCursors.has(cursorKey)) {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: "Phát hiện vòng lặp cursor khi tải danh sách lượt chưa hoàn tất.",
+      };
+    }
+
+    seenCursors.add(cursorKey);
+    cursor = { created_at: nextCreatedAt, id: nextId };
   }
 }

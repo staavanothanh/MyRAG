@@ -1,4 +1,8 @@
-import type { ChatMessage, UnresolvedChatAttempt } from "@/lib/api";
+import type {
+  ChatMessage,
+  UnresolvedAttemptsLoadResult,
+  UnresolvedChatAttempt,
+} from "@/lib/api";
 
 export type ChatInterruptionKind =
   | "aborted"
@@ -54,6 +58,17 @@ function compareIsoDesc(a: string, b: string): number {
   }
   if (b > a) return 1;
   if (b < a) return -1;
+  return 0;
+}
+
+function compareAttemptDesc(
+  a: Pick<UnresolvedChatAttempt, "created_at" | "id">,
+  b: Pick<UnresolvedChatAttempt, "created_at" | "id">
+): number {
+  const byTime = compareIsoDesc(a.created_at, b.created_at);
+  if (byTime !== 0) return byTime;
+  if (b.id > a.id) return 1;
+  if (b.id < a.id) return -1;
   return 0;
 }
 
@@ -119,6 +134,7 @@ export function resolveInterruptedTurnForSession(params: {
   isStreaming: boolean;
   recordedTurn: InterruptedChatTurn | null;
   unresolvedAttempts?: UnresolvedChatAttempt[] | null;
+  unresolvedAttemptsComplete?: boolean;
   isUnresolvedAttemptsLoading?: boolean;
   isMessagesLoading?: boolean;
   messages: Pick<ChatMessage, "id" | "role" | "content">[];
@@ -129,6 +145,7 @@ export function resolveInterruptedTurnForSession(params: {
     isStreaming,
     recordedTurn,
     unresolvedAttempts,
+    unresolvedAttemptsComplete,
     isUnresolvedAttemptsLoading = false,
     isMessagesLoading = false,
     messages,
@@ -156,6 +173,9 @@ export function resolveInterruptedTurnForSession(params: {
     return null;
   }
 
+  const isListComplete =
+    Array.isArray(unresolvedAttempts) && unresolvedAttemptsComplete !== false;
+
   if (Array.isArray(unresolvedAttempts)) {
     const candidates = unresolvedAttempts
       .filter(
@@ -168,25 +188,29 @@ export function resolveInterruptedTurnForSession(params: {
           !hasReliableAttemptAnswerLink(a, messages)
       )
       .slice()
-      .sort((a, b) => compareIsoDesc(a.created_at, b.created_at));
+      .sort(compareAttemptDesc);
 
     const latestAttempt = candidates[0];
-    if (!latestAttempt) return null;
+    if (latestAttempt) {
+      const dismissKey = `attempt:${latestAttempt.id}`;
+      return {
+        sessionId,
+        query: latestAttempt.query.trim(),
+        reasonKind: "unresolved_attempt",
+        detail:
+          "Yêu cầu này hiện ở trạng thái chưa xác nhận hoàn tất trên máy chủ (có thể vẫn đang xử lý, đã bị ngắt kết nối, dừng giữa chừng, hoặc câu trả lời đã lưu nhưng chưa gắn xác nhận hoàn tất). Không thể chắc chắn mô hình AI đã nhận hay xử lý yêu cầu này chưa. Nếu phía trên đã có câu trả lời bạn cần, hãy bấm Bỏ qua.",
+        partialText: "",
+        dismissKey,
+        attemptId: latestAttempt.id,
+      };
+    }
 
-    const dismissKey = `attempt:${latestAttempt.id}`;
-    return {
-      sessionId,
-      query: latestAttempt.query.trim(),
-      reasonKind: "unresolved_attempt",
-      detail:
-        "Yêu cầu này hiện ở trạng thái chưa xác nhận hoàn tất trên máy chủ (có thể vẫn đang xử lý, đã bị ngắt kết nối, dừng giữa chừng, hoặc câu trả lời đã lưu nhưng chưa gắn xác nhận hoàn tất). Không thể chắc chắn mô hình AI đã nhận hay xử lý yêu cầu này chưa. Nếu phía trên đã có câu trả lời bạn cần, hãy bấm Bỏ qua.",
-      partialText: "",
-      dismissKey,
-      attemptId: latestAttempt.id,
-    };
+    if (isListComplete) {
+      return null;
+    }
   }
 
-  // Fallback only when unresolved-attempts could not be loaded (e.g. endpoint failure).
+  // Fallback only when unresolved-attempts could not be loaded completely (e.g. endpoint or later-page failure).
   if (messages.length > 0) {
     const last = messages[messages.length - 1];
     if (last && last.role === "user" && last.content.trim()) {
@@ -199,6 +223,19 @@ export function resolveInterruptedTurnForSession(params: {
       ) {
         return null;
       }
+      const matchingKnownAttemptDismissedOrAnswered = Array.isArray(unresolvedAttempts)
+        ? unresolvedAttempts.some(
+            (a) =>
+              a.session_id === sessionId &&
+              typeof a.query === "string" &&
+              a.query.trim() === lastQuery &&
+              (Boolean(dismissedKeys?.[`attempt:${a.id}`]) ||
+                hasReliableAttemptAnswerLink(a, messages))
+          )
+        : false;
+      if (matchingKnownAttemptDismissedOrAnswered) {
+        return null;
+      }
       const dismissKey = `reload:${last.id}`;
       if (dismissedKeys?.[dismissKey]) {
         return null;
@@ -208,7 +245,7 @@ export function resolveInterruptedTurnForSession(params: {
         query: lastQuery,
         reasonKind: "unanswered_reload",
         detail:
-          "Không thể kiểm tra danh sách lượt chưa hoàn tất từ máy chủ; câu hỏi cuối hiện chưa có phản hồi được lưu và không rõ trạng thái xử lý trước đó.",
+          "Không thể kiểm tra đầy đủ danh sách lượt chưa hoàn tất từ máy chủ; câu hỏi cuối hiện chưa có phản hồi được lưu và không rõ trạng thái xử lý trước đó.",
         partialText: "",
         dismissKey,
       };
@@ -216,6 +253,71 @@ export function resolveInterruptedTurnForSession(params: {
   }
 
   return null;
+}
+
+export interface InterruptedWorkspaceState {
+  interruptedTurn: InterruptedChatTurn | null;
+  incompleteError: string | null;
+}
+
+export function resolveInterruptedWorkspaceState(params: {
+  sessionId: string | null | undefined;
+  isStreaming: boolean;
+  recordedTurn: InterruptedChatTurn | null;
+  unresolvedAttemptsResult?: UnresolvedAttemptsLoadResult | null;
+  unresolvedAttemptsQueryError?: string | null;
+  isUnresolvedAttemptsLoading?: boolean;
+  isMessagesLoading?: boolean;
+  messages: Pick<ChatMessage, "id" | "role" | "content">[];
+  dismissedKeys?: Record<string, boolean>;
+}): InterruptedWorkspaceState {
+  const {
+    sessionId,
+    isStreaming,
+    recordedTurn,
+    unresolvedAttemptsResult,
+    unresolvedAttemptsQueryError = null,
+    isUnresolvedAttemptsLoading = false,
+    isMessagesLoading = false,
+    messages,
+    dismissedKeys,
+  } = params;
+
+  if (!sessionId || isStreaming) {
+    return { interruptedTurn: null, incompleteError: null };
+  }
+
+  const interruptedTurn = resolveInterruptedTurnForSession({
+    sessionId,
+    isStreaming,
+    recordedTurn,
+    unresolvedAttempts: unresolvedAttemptsResult ? unresolvedAttemptsResult.attempts : undefined,
+    unresolvedAttemptsComplete: unresolvedAttemptsResult
+      ? unresolvedAttemptsResult.isComplete
+      : false,
+    isUnresolvedAttemptsLoading,
+    isMessagesLoading,
+    messages,
+    dismissedKeys,
+  });
+
+  let incompleteError: string | null = null;
+  if (!isMessagesLoading && !isUnresolvedAttemptsLoading) {
+    if (unresolvedAttemptsQueryError) {
+      incompleteError = unresolvedAttemptsQueryError;
+    } else if (unresolvedAttemptsResult && !unresolvedAttemptsResult.isComplete) {
+      incompleteError =
+        unresolvedAttemptsResult.error ||
+        "Không thể tải đầy đủ danh sách lượt xử lý chưa hoàn tất.";
+    } else if (!unresolvedAttemptsResult) {
+      incompleteError = "Không thể tải danh sách lượt xử lý chưa hoàn tất từ máy chủ.";
+    }
+  }
+
+  return {
+    interruptedTurn,
+    incompleteError,
+  };
 }
 
 export function getInterruptedTurnCopy(turn: InterruptedChatTurn): InterruptedTurnCopy {

@@ -33,7 +33,7 @@ import {
 import {
   classifyStreamFailure,
   type InterruptedChatTurn,
-  resolveInterruptedTurnForSession,
+  resolveInterruptedWorkspaceState,
 } from "@/lib/chatInterrupted";
 import {
   type CitationInspectorState,
@@ -97,6 +97,16 @@ export default function HomePage() {
   });
 
   const activeSessionId = manualSessionId ?? sessions[0]?.id ?? null;
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+    return () => {
+      if (activeSessionId) {
+        void queryClient.cancelQueries({ queryKey: ["unresolved-attempts", activeSessionId] });
+      }
+    };
+  }, [activeSessionId, queryClient]);
 
   const { data: settings } = useQuery({
     queryKey: ["app-settings"],
@@ -182,14 +192,24 @@ export default function HomePage() {
   });
 
   const {
-    data: unresolvedAttempts,
+    data: unresolvedAttemptsResult,
     isLoading: isLoadingUnresolvedAttempts,
+    isFetching: isFetchingUnresolvedAttempts,
     isError: unresolvedAttemptsError,
+    error: unresolvedAttemptsQueryErrObj,
+    refetch: refetchUnresolvedAttempts,
   } = useQuery({
     queryKey: ["unresolved-attempts", activeSessionId],
-    queryFn: () => myragApi.listUnresolvedAttempts(activeSessionId!),
+    queryFn: ({ signal }) => {
+      const targetSessionId = activeSessionId!;
+      return myragApi.listAllUnresolvedAttempts(targetSessionId, {
+        signal,
+        isCurrent: () => activeSessionIdRef.current === targetSessionId,
+      });
+    },
     enabled: Boolean(activeSessionId),
     staleTime: 0,
+    retry: false,
   });
 
   const selectedCitation =
@@ -583,7 +603,10 @@ export default function HomePage() {
         setStreamingText("");
         setStreamingVerification(null);
         await queryClient.invalidateQueries({ queryKey: ["chat-messages", sid] });
-        await queryClient.invalidateQueries({ queryKey: ["unresolved-attempts", sid] });
+        await queryClient.invalidateQueries(
+          { queryKey: ["unresolved-attempts", sid] },
+          { cancelRefetch: true }
+        );
         await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       }
     },
@@ -657,11 +680,20 @@ export default function HomePage() {
 
   const pendingConflictsCount = conflicts.filter((c) => c.resolution_status === "pending").length;
   const activeSession = sessions.find((s) => s.id === activeSessionId);
-  const activeInterruptedTurn = resolveInterruptedTurnForSession({
+  const unresolvedAttemptsQueryError = unresolvedAttemptsError
+    ? unresolvedAttemptsQueryErrObj instanceof Error
+      ? unresolvedAttemptsQueryErrObj.message
+      : "Không thể tải danh sách lượt chưa hoàn tất."
+    : null;
+  const {
+    interruptedTurn: activeInterruptedTurn,
+    incompleteError: unresolvedAttemptsIncompleteError,
+  } = resolveInterruptedWorkspaceState({
     sessionId: activeSessionId,
     isStreaming,
     recordedTurn: recordedInterruptedTurn,
-    unresolvedAttempts: unresolvedAttemptsError ? undefined : unresolvedAttempts,
+    unresolvedAttemptsResult: unresolvedAttemptsError ? null : unresolvedAttemptsResult,
+    unresolvedAttemptsQueryError,
     isUnresolvedAttemptsLoading: isLoadingUnresolvedAttempts,
     isMessagesLoading: isLoadingMessages,
     messages,
@@ -815,6 +847,11 @@ export default function HomePage() {
           activeSessionId={activeSessionId}
           onSelectSession={(id) => {
             cancelPendingCitationRequests();
+            if (activeSessionId && activeSessionId !== id) {
+              void queryClient.cancelQueries({
+                queryKey: ["unresolved-attempts", activeSessionId],
+              });
+            }
             setManualSessionId(id);
             setInspectorState(null);
             setMobileSidebarOpen(false);
@@ -881,6 +918,11 @@ export default function HomePage() {
             ...(matchingAttemptId ? { [`attempt:${matchingAttemptId}`]: true } : {}),
           }));
           setRecordedInterruptedTurn((prev) => (prev?.dismissKey === key ? null : prev));
+        }}
+        unresolvedAttemptsIncompleteError={unresolvedAttemptsIncompleteError}
+        isReloadingUnresolvedAttempts={isFetchingUnresolvedAttempts}
+        onReloadUnresolvedAttempts={() => {
+          void refetchUnresolvedAttempts();
         }}
         onSelectCitation={(cits, idx, messageId) => {
           cancelPendingCitationRequests();

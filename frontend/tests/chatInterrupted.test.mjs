@@ -1,12 +1,18 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ChatStreamInterruptedError, myragApi, streamChat } from "../src/lib/api.ts";
+import {
+  ChatStreamInterruptedError,
+  fetchAllUnresolvedAttempts,
+  myragApi,
+  streamChat,
+} from "../src/lib/api.ts";
 import {
   MANUAL_RETRY_COST_NOTICE,
   classifyStreamFailure,
   getInterruptedTurnCopy,
   hasReliableAttemptAnswerLink,
   resolveInterruptedTurnForSession,
+  resolveInterruptedWorkspaceState,
 } from "../src/lib/chatInterrupted.ts";
 
 function sseResponse(chunks, status = 200) {
@@ -589,4 +595,389 @@ test("multiple unresolved attempts, sequential dismiss, recordedTurn dismiss, an
     messages: messagesWithB,
   });
   assert.equal(unlinkedARevealed?.attemptId, "A");
+});
+
+function jsonResponse(payload, status = 200) {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+test("fetchAllUnresolvedAttempts loads >100 tied-timestamp attempts across pages and dismiss crosses page boundary", async () => {
+  const originalFetch = globalThis.fetch;
+  const requestedUrls = [];
+  const total = 205;
+  const tiedTs = "2026-11-30T06:00:00.000000+00:00";
+  // Ordered newest (id-204) to oldest (id-000)
+  const allAttempts = Array.from({ length: total }, (_, idx) => {
+    const num = total - 1 - idx;
+    const id = `id-${String(num).padStart(3, "0")}`;
+    return {
+      id,
+      session_id: "s1",
+      query: `Question ${id}`,
+      status: "unresolved",
+      created_at: tiedTs,
+      assistant_message_id: null,
+    };
+  });
+
+  try {
+    globalThis.fetch = async (url) => {
+      const urlStr = String(url);
+      requestedUrls.push(urlStr);
+      const parsed = new URL(urlStr, "http://127.0.0.1:3000");
+      const limit = Number(parsed.searchParams.get("limit") ?? "100");
+      const beforeCreatedAt = parsed.searchParams.get("before_created_at");
+      const beforeId = parsed.searchParams.get("before_id");
+
+      let startIdx = 0;
+      if (beforeCreatedAt && beforeId) {
+        startIdx = allAttempts.findIndex(
+          (a) => a.created_at === beforeCreatedAt && a.id === beforeId
+        );
+        assert.ok(startIdx >= 0, `Unknown cursor ${beforeId}`);
+        startIdx += 1;
+      }
+      const items = allAttempts.slice(startIdx, startIdx + limit);
+      const hasMore = startIdx + limit < allAttempts.length;
+      const lastItem = items[items.length - 1];
+      return jsonResponse({
+        items,
+        next_cursor: hasMore
+          ? { created_at: lastItem.created_at, id: lastItem.id }
+          : null,
+      });
+    };
+
+    // Guard against partial cursor arguments
+    assert.throws(() =>
+      myragApi.listUnresolvedAttemptsPage("s1", { beforeId: "id-105" })
+    );
+
+    const result = await fetchAllUnresolvedAttempts("s1");
+    assert.equal(result.isComplete, true);
+    assert.equal(result.error, null);
+    assert.equal(result.pagesFetched, 3);
+    assert.equal(result.attempts.length, 205);
+    assert.equal(requestedUrls.length, 3);
+    assert.equal(
+      requestedUrls[0],
+      "/api/chat/sessions/s1/unresolved-attempts/page?limit=100"
+    );
+    assert.match(requestedUrls[1], /before_created_at=.*&before_id=id-105$/);
+    assert.match(requestedUrls[2], /before_created_at=.*&before_id=id-005$/);
+
+    // Dismissing all 100 attempts on page 1 reveals id-104 from page 2, and keep cost notice
+    const dismissedPage1 = {};
+    for (let num = 204; num >= 105; num -= 1) {
+      dismissedPage1[`attempt:id-${String(num).padStart(3, "0")}`] = true;
+    }
+    const page2Top = resolveInterruptedTurnForSession({
+      sessionId: "s1",
+      isStreaming: false,
+      recordedTurn: null,
+      unresolvedAttempts: result.attempts,
+      unresolvedAttemptsComplete: result.isComplete,
+      messages: [],
+      dismissedKeys: dismissedPage1,
+    });
+    assert.equal(page2Top?.attemptId, "id-104");
+    assert.equal(getInterruptedTurnCopy(page2Top).costNotice, MANUAL_RETRY_COST_NOTICE);
+
+    // Dismissing page 1 + page 2 reveals id-004 from page 3
+    const dismissedPages1And2 = { ...dismissedPage1 };
+    for (let num = 104; num >= 5; num -= 1) {
+      dismissedPages1And2[`attempt:id-${String(num).padStart(3, "0")}`] = true;
+    }
+    const page3Top = resolveInterruptedTurnForSession({
+      sessionId: "s1",
+      isStreaming: false,
+      recordedTurn: null,
+      unresolvedAttempts: result.attempts,
+      unresolvedAttemptsComplete: result.isComplete,
+      messages: [],
+      dismissedKeys: dismissedPages1And2,
+    });
+    assert.equal(page3Top?.attemptId, "id-004");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("later-page error never auto-retries and never treats partial list as complete", async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+
+  const page1Items = Array.from({ length: 100 }, (_, i) => ({
+    id: `att-${String(200 - i).padStart(3, "0")}`,
+    session_id: "s1",
+    query: `Question ${200 - i}`,
+    status: "unresolved",
+    created_at: "2026-11-30T06:00:00.000000+00:00",
+    assistant_message_id: null,
+  }));
+
+  try {
+    globalThis.fetch = async (url) => {
+      fetchCalls += 1;
+      if (!String(url).includes("before_id=")) {
+        return jsonResponse({
+          items: page1Items,
+          next_cursor: {
+            created_at: page1Items[99].created_at,
+            id: page1Items[99].id,
+          },
+        });
+      }
+      return jsonResponse({ detail: "Database busy" }, 500);
+    };
+
+    const partialResult = await fetchAllUnresolvedAttempts("s1");
+    assert.equal(fetchCalls, 2); // No automatic retry
+    assert.equal(partialResult.isComplete, false);
+    assert.equal(partialResult.pagesFetched, 1);
+    assert.equal(partialResult.attempts.length, 100);
+    assert.match(partialResult.error ?? "", /Database busy/);
+
+    // Before dismissing page 1, newest loaded turn is shown along with incomplete warning
+    const initialWorkspace = resolveInterruptedWorkspaceState({
+      sessionId: "s1",
+      isStreaming: false,
+      recordedTurn: null,
+      unresolvedAttemptsResult: partialResult,
+      messages: [{ id: "a1", role: "assistant", content: "Later answer" }],
+    });
+    assert.equal(initialWorkspace.interruptedTurn?.attemptId, "att-200");
+    assert.ok(initialWorkspace.incompleteError);
+
+    // After dismissing all 100 loaded items from page 1, incomplete warning MUST remain
+    const allPage1Dismissed = {};
+    for (const item of page1Items) {
+      allPage1Dismissed[`attempt:${item.id}`] = true;
+    }
+    const afterDismissWorkspace = resolveInterruptedWorkspaceState({
+      sessionId: "s1",
+      isStreaming: false,
+      recordedTurn: null,
+      unresolvedAttemptsResult: partialResult,
+      messages: [{ id: "a1", role: "assistant", content: "Later answer" }],
+      dismissedKeys: allPage1Dismissed,
+    });
+    assert.equal(afterDismissWorkspace.interruptedTurn, null);
+    assert.ok(afterDismissWorkspace.incompleteError);
+
+    // Dismissed page-1 query must not resurrect as unanswered_reload when trailing user message matches
+    const trailingUserDismissed = resolveInterruptedWorkspaceState({
+      sessionId: "s1",
+      isStreaming: false,
+      recordedTurn: null,
+      unresolvedAttemptsResult: partialResult,
+      messages: [{ id: "u-200", role: "user", content: "Question 200" }],
+      dismissedKeys: allPage1Dismissed,
+    });
+    assert.equal(trailingUserDismissed.interruptedTurn, null);
+    assert.ok(trailingUserDismissed.incompleteError);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("cursor loop, empty-page cursor, and maxPages guard terminate safely as incomplete", async () => {
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // Alternating cursor loop: c1 -> c2 -> c1
+    let step = 0;
+    globalThis.fetch = async () => {
+      step += 1;
+      const cursor =
+        step % 2 === 1
+          ? { created_at: "2026-11-30T06:00:00Z", id: "c1" }
+          : { created_at: "2026-11-30T05:59:00Z", id: "c2" };
+      return jsonResponse({
+        items: [
+          {
+            id: `att-${step}`,
+            session_id: "s1",
+            query: `Q${step}`,
+            status: "unresolved",
+            created_at: cursor.created_at,
+            assistant_message_id: null,
+          },
+        ],
+        next_cursor: cursor,
+      });
+    };
+
+    const loopResult = await fetchAllUnresolvedAttempts("s1");
+    assert.equal(loopResult.isComplete, false);
+    assert.equal(loopResult.pagesFetched, 3);
+    assert.match(loopResult.error ?? "", /vòng lặp cursor/i);
+
+    // Empty items with non-null next_cursor
+    globalThis.fetch = async () =>
+      jsonResponse({
+        items: [],
+        next_cursor: { created_at: "2026-11-30T06:00:00Z", id: "c1" },
+      });
+    const emptyCursorResult = await fetchAllUnresolvedAttempts("s1");
+    assert.equal(emptyCursorResult.isComplete, false);
+    assert.equal(emptyCursorResult.pagesFetched, 1);
+
+    // maxPages cap
+    let seq = 0;
+    globalThis.fetch = async () => {
+      seq += 1;
+      const id = `att-${seq}`;
+      return jsonResponse({
+        items: [
+          {
+            id,
+            session_id: "s1",
+            query: `Q${seq}`,
+            status: "unresolved",
+            created_at: `2026-11-30T06:00:${String(60 - seq).padStart(2, "0")}Z`,
+            assistant_message_id: null,
+          },
+        ],
+        next_cursor: {
+          created_at: `2026-11-30T06:00:${String(60 - seq).padStart(2, "0")}Z`,
+          id,
+        },
+      });
+    };
+    const cappedResult = await fetchAllUnresolvedAttempts("s1", { maxPages: 2 });
+    assert.equal(cappedResult.isComplete, false);
+    assert.equal(cappedResult.pagesFetched, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("session switch aborts in-flight pagination and deduplicates cross-page mutations", async () => {
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // 1. AbortSignal during page 2 rejects with AbortError
+    const controller = new AbortController();
+    globalThis.fetch = async (url, init) => {
+      if (!String(url).includes("before_id=")) {
+        return jsonResponse({
+          items: [
+            {
+              id: "s1-1",
+              session_id: "s1",
+              query: "Q1",
+              status: "unresolved",
+              created_at: "2026-11-30T06:00:00Z",
+              assistant_message_id: null,
+            },
+          ],
+          next_cursor: { created_at: "2026-11-30T06:00:00Z", id: "s1-1" },
+        });
+      }
+      return new Promise((_, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+        });
+        controller.abort();
+      });
+    };
+
+    await assert.rejects(
+      () => fetchAllUnresolvedAttempts("s1", { signal: controller.signal }),
+      (err) => err?.name === "AbortError"
+    );
+
+    // 2. isCurrent becoming false after page 1 stops before page 2
+    let currentSession = "s1";
+    let pageCalls = 0;
+    globalThis.fetch = async () => {
+      pageCalls += 1;
+      currentSession = "s2";
+      return jsonResponse({
+        items: [
+          {
+            id: "s1-1",
+            session_id: "s1",
+            query: "Q1",
+            status: "unresolved",
+            created_at: "2026-11-30T06:00:00Z",
+            assistant_message_id: null,
+          },
+        ],
+        next_cursor: { created_at: "2026-11-30T06:00:00Z", id: "s1-1" },
+      });
+    };
+
+    await assert.rejects(
+      () =>
+        fetchAllUnresolvedAttempts("s1", {
+          isCurrent: () => currentSession === "s1",
+        }),
+      (err) => err?.name === "AbortError"
+    );
+    assert.equal(pageCalls, 1);
+
+    // 3. Cross-page overlap & foreign-session item filtering
+    let callIdx = 0;
+    globalThis.fetch = async () => {
+      callIdx += 1;
+      if (callIdx === 1) {
+        return jsonResponse({
+          items: [
+            {
+              id: "att-2",
+              session_id: "s1",
+              query: "Q2",
+              status: "unresolved",
+              created_at: "2026-11-30T06:02:00Z",
+              assistant_message_id: null,
+            },
+            {
+              id: "foreign-1",
+              session_id: "s2",
+              query: "Foreign",
+              status: "unresolved",
+              created_at: "2026-11-30T06:01:30Z",
+              assistant_message_id: null,
+            },
+          ],
+          next_cursor: { created_at: "2026-11-30T06:01:00Z", id: "att-deleted" },
+        });
+      }
+      return jsonResponse({
+        items: [
+          {
+            id: "att-2",
+            session_id: "s1",
+            query: "Q2",
+            status: "unresolved",
+            created_at: "2026-11-30T06:02:00Z",
+            assistant_message_id: null,
+          },
+          {
+            id: "att-1",
+            session_id: "s1",
+            query: "Q1",
+            status: "unresolved",
+            created_at: "2026-11-30T06:00:00Z",
+            assistant_message_id: null,
+          },
+        ],
+        next_cursor: null,
+      });
+    };
+
+    const merged = await fetchAllUnresolvedAttempts("s1");
+    assert.equal(merged.isComplete, true);
+    assert.deepEqual(
+      merged.attempts.map((a) => a.id),
+      ["att-2", "att-1"]
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

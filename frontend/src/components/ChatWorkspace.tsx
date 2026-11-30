@@ -67,6 +67,9 @@ interface ChatWorkspaceProps {
   interruptedTurn?: InterruptedChatTurn | null;
   onRetryInterrupted?: (query: string) => void;
   onDismissInterrupted?: (dismissKey: string) => void;
+  unresolvedAttemptsIncompleteError?: string | null;
+  isReloadingUnresolvedAttempts?: boolean;
+  onReloadUnresolvedAttempts?: () => void;
   onSelectCitation: (citations: CitationItem[], index: number, messageId: string) => void;
   onResolveCitation: (citations: CitationItem[], label: string, messageId: string) => void;
   selectedChunkId: number | null;
@@ -416,6 +419,9 @@ export function ChatWorkspace({
   interruptedTurn,
   onRetryInterrupted,
   onDismissInterrupted,
+  unresolvedAttemptsIncompleteError,
+  isReloadingUnresolvedAttempts = false,
+  onReloadUnresolvedAttempts,
   onSelectCitation,
   onResolveCitation,
   selectedChunkId,
@@ -944,6 +950,41 @@ export function ChatWorkspace({
             </div>
           );
         })()}
+
+        {!isStreaming && unresolvedAttemptsIncompleteError && (
+          <div
+            role="status"
+            data-testid="unresolved-attempts-incomplete-banner"
+            className="mx-auto max-w-3xl rounded-lg border border-warn/45 bg-warn-tint/70 p-3 text-xs flex flex-wrap items-center justify-between gap-2"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-medium text-foreground">
+                  Chưa thể tải đầy đủ danh sách lượt xử lý chưa hoàn tất
+                </div>
+                <p className="text-muted-foreground leading-snug">
+                  Danh sách hiện tại có thể chưa đầy đủ và vẫn có thể còn lượt cũ hơn chưa được kiểm tra ({unresolvedAttemptsIncompleteError}).
+                </p>
+              </div>
+            </div>
+            {onReloadUnresolvedAttempts && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs bg-card shrink-0"
+                disabled={isReloadingUnresolvedAttempts}
+                onClick={onReloadUnresolvedAttempts}
+              >
+                <RotateCw
+                  className={cn("h-3 w-3 mr-1", isReloadingUnresolvedAttempts && "animate-spin")}
+                />
+                {isReloadingUnresolvedAttempts ? "Đang kiểm tra…" : "Kiểm tra lại"}
+              </Button>
+            )}
+          </div>
+        )}
 
         {pendingMemoryCard &&
           (pendingMemoryCard.event_type === "proposed" ||
