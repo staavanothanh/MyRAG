@@ -4,12 +4,7 @@ import type {
   TabularPreviewResponse,
 } from "@/lib/api";
 
-/**
- * Contract flag: keeps 200 historical/live preview unlocking disabled until BE+FE
- * prove an end-to-end generation + content digest verification contract.
- */
-export const VERIFIED_PREVIEW_CONTRACT_PROVEN = false;
-
+/** Verification tags describe confidence; they do not prevent preview. */
 export type CitationOrigin = "live" | "historical";
 
 export type CitationPreviewStatus =
@@ -50,20 +45,19 @@ export interface CitationPreviewEvaluation {
   verifiedGeneration: string | null;
 }
 
-export const PREVIEW_TEMPORARILY_UNAVAILABLE_TITLE =
-  "Bản xem trước tạm không khả dụng";
+export const PREVIEW_BEST_EFFORT_TITLE = "Bản xem trước tham khảo";
 
 export const DEFAULT_UNVERIFIED_PREVIEW_DETAIL =
-  "Không thể chứng minh trích dẫn gắn đúng phiên bản (generation) và nội dung gốc; bản xem trước đoạn trích, bảng và ảnh trang tạm không khả dụng.";
+  "Đây là dữ liệu hiện có trong Vault hiện tại; chưa khẳng định trùng với dữ liệu tại thời điểm câu trả lời được tạo.";
 
-export const FAIL_CLOSED_UNVERIFIED_EVALUATION: CitationPreviewEvaluation = {
+export const BEST_EFFORT_UNVERIFIED_EVALUATION: CitationPreviewEvaluation = {
   status: "unverified",
-  allowChunkPreview: false,
+  allowChunkPreview: true,
   allowTabularPreview: false,
-  allowPageImagePreview: false,
-  allowStoredContentPreview: false,
+  allowPageImagePreview: true,
+  allowStoredContentPreview: true,
   bannerKind: "warning",
-  bannerTitle: PREVIEW_TEMPORARILY_UNAVAILABLE_TITLE,
+  bannerTitle: PREVIEW_BEST_EFFORT_TITLE,
   bannerDetail: DEFAULT_UNVERIFIED_PREVIEW_DETAIL,
   resolvedContent: null,
   resolvedPageImageUrl: null,
@@ -129,8 +123,8 @@ export function mapResolvedIndicesForInspector(
 }
 
 /**
- * Both live and historical citations fail closed until generation + content proof exists.
- * Neither client-side session tokens nor matching chunk/file IDs may unlock preview endpoints.
+ * Live and historical citations use the same best-effort preview path.
+ * Verification affects the warning, not the user's ability to inspect data.
  */
 export function decideCitationPreviewPolicy(params: {
   origin?: CitationOrigin | null;
@@ -154,7 +148,7 @@ export function decideCitationPreviewPolicy(params: {
     historicalCitationIndex: null,
     targetKey: null,
     blockReason:
-      "Thiếu mã tin nhắn hoặc vị trí trích dẫn gốc đáng tin cậy; bản xem trước tạm không khả dụng.",
+      "Thiếu mã tin nhắn hoặc vị trí trích dẫn gốc; vẫn hiển thị dữ liệu hiện có để anh tự kiểm tra.",
   };
 }
 
@@ -211,11 +205,19 @@ export function evaluateCitationPreview(params: {
   data?: HistoricalCitationPreviewResponse | null;
   error?: unknown;
 }): CitationPreviewEvaluation {
+  const citationContent = params.citation.content || params.citation.excerpt || null;
+  const fallbackEvaluation = (
+    overrides: Partial<CitationPreviewEvaluation> = {}
+  ): CitationPreviewEvaluation => ({
+    ...BEST_EFFORT_UNVERIFIED_EVALUATION,
+    allowPageImagePreview: Boolean(params.citation.page_image_url),
+    resolvedContent: citationContent,
+    resolvedPageImageUrl: params.citation.page_image_url ?? null,
+    ...overrides,
+  });
+
   if (params.policy.mode === "blocked" || !params.policy.targetKey) {
-    return {
-      ...FAIL_CLOSED_UNVERIFIED_EVALUATION,
-      bannerDetail: params.policy.blockReason || DEFAULT_UNVERIFIED_PREVIEW_DETAIL,
-    };
+    return fallbackEvaluation({ bannerDetail: params.policy.blockReason || DEFAULT_UNVERIFIED_PREVIEW_DETAIL });
   }
 
   const hasStaleResponse =
@@ -224,71 +226,51 @@ export function evaluateCitationPreview(params: {
     params.responseTargetKey !== params.policy.targetKey;
 
   if (params.isLoading || hasStaleResponse) {
-    return {
+    return fallbackEvaluation({
       status: "verifying",
-      allowChunkPreview: false,
-      allowTabularPreview: false,
-      allowPageImagePreview: false,
-      allowStoredContentPreview: false,
       bannerKind: "info",
-      bannerTitle: "Đang kiểm tra xác minh nguồn trích dẫn…",
-      bannerDetail:
-        "Bản xem trước được giữ khóa trong lúc đối chiếu bằng chứng phiên bản và nội dung với máy chủ.",
-      resolvedContent: null,
-      resolvedPageImageUrl: null,
-      resolvedTabularPreview: null,
-      verifiedGeneration: null,
-    };
+      bannerTitle: "Đang kiểm tra nguồn trích dẫn…",
+      bannerDetail: "Đang đối chiếu nguồn; bản xem trước hiện có vẫn được hiển thị để anh tự kiểm tra.",
+    });
   }
 
   if (params.error) {
     const info = extractApiErrorInfo(params.error);
     if (info.isAborted) {
-      return {
-        ...FAIL_CLOSED_UNVERIFIED_EVALUATION,
-        bannerDetail: "Yêu cầu kiểm tra trích dẫn đã bị hủy khi chuyển nguồn; bản xem trước tạm không khả dụng.",
-      };
+      return fallbackEvaluation({
+        bannerDetail: "Yêu cầu kiểm tra đã bị hủy khi chuyển nguồn; đang hiển thị bản xem trước hiện có.",
+      });
     }
     if (info.status === 401) {
-      return {
+      return fallbackEvaluation({
         status: "auth_required",
-        allowChunkPreview: false,
-        allowTabularPreview: false,
-        allowPageImagePreview: false,
-        allowStoredContentPreview: false,
         bannerKind: "error",
         bannerTitle: "Cần xác thực để kiểm tra nguồn trích dẫn",
         bannerDetail:
-          "Vui lòng nhập mật khẩu truy cập trong Cài đặt rồi mở lại trích dẫn này; bản xem trước tạm không khả dụng.",
-        resolvedContent: null,
-        resolvedPageImageUrl: null,
-        resolvedTabularPreview: null,
-        verifiedGeneration: null,
-      };
+          "Chưa xác minh được Vault hiện tại; bản xem trước hiện có vẫn hiển thị để anh tự kiểm tra.",
+      });
     }
 
     const detail =
       info.status === 409 && info.message
-        ? info.message
+        ? `Không thể xác minh nguồn: ${info.message}. Dữ liệu hiện có vẫn hiển thị để anh tự kiểm tra.`
         : info.status === 404
-          ? "Máy chủ chưa hỗ trợ xác minh generation và nội dung cho trích dẫn này; bản xem trước tạm không khả dụng."
+          ? "Máy chủ chưa hỗ trợ xác minh generation và nội dung; dữ liệu hiện có vẫn hiển thị để anh tự kiểm tra."
           : DEFAULT_UNVERIFIED_PREVIEW_DETAIL;
 
-    return {
-      ...FAIL_CLOSED_UNVERIFIED_EVALUATION,
-      bannerDetail: detail,
-    };
+    return fallbackEvaluation({ bannerDetail: detail });
   }
 
-  if (!VERIFIED_PREVIEW_CONTRACT_PROVEN) {
-    // Response 200 with only verified/generation/file_id (or unproven content) MUST NOT unlock preview.
-    return {
-      ...FAIL_CLOSED_UNVERIFIED_EVALUATION,
-      bannerDetail: params.data
-        ? "Phản hồi 200 từ máy chủ chưa kèm bằng chứng hợp lệ gắn generation và nội dung đã được kiểm chứng; bản xem trước tạm không khả dụng."
-        : DEFAULT_UNVERIFIED_PREVIEW_DETAIL,
-    };
-  }
-
-  return FAIL_CLOSED_UNVERIFIED_EVALUATION;
+  const data = params.data;
+  return fallbackEvaluation({
+    resolvedContent: data?.content || citationContent,
+    resolvedPageImageUrl: data?.page_image_url || params.citation.page_image_url || null,
+    resolvedTabularPreview: data?.tabular_preview ?? null,
+    allowPageImagePreview: Boolean(data?.page_image_url || params.citation.page_image_url),
+    allowTabularPreview: Boolean(data?.tabular_preview),
+    verifiedGeneration: data?.generation ?? null,
+    bannerDetail: data
+      ? "Đang hiển thị dữ liệu hiện có để anh tự kiểm tra; trạng thái kiểm chứng vẫn được giữ nguyên."
+      : DEFAULT_UNVERIFIED_PREVIEW_DETAIL,
+  });
 }

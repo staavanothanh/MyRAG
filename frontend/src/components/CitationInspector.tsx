@@ -29,7 +29,7 @@ import {
 } from "@/lib/api";
 import {
   type CitationPreviewEvaluation,
-  FAIL_CLOSED_UNVERIFIED_EVALUATION,
+  BEST_EFFORT_UNVERIFIED_EVALUATION,
 } from "@/lib/citationSafety";
 import { cn } from "@/lib/utils";
 
@@ -159,7 +159,7 @@ export function CitationInspector({
 
   if (!citation) return null;
 
-  const effectiveEval = previewEvaluation ?? FAIL_CLOSED_UNVERIFIED_EVALUATION;
+  const effectiveEval = previewEvaluation ?? BEST_EFFORT_UNVERIFIED_EVALUATION;
   const resolvedImageUrl = effectiveEval.allowPageImagePreview
     ? (effectiveEval.resolvedPageImageUrl ?? pageImageUrl ?? citation.page_image_url ?? null)
     : null;
@@ -479,13 +479,13 @@ export function CitationInspector({
                 <span>
                   {effectiveEval.status === "verifying"
                     ? "Đang kiểm tra bản xem trước nguồn…"
-                    : "Bản xem trước tạm không khả dụng"}
+                    : "Bản xem trước tham khảo"}
                 </span>
               </div>
               <p className="leading-snug">
                 {effectiveEval.status === "verifying"
-                  ? "Đoạn trích, bảng dữ liệu và ảnh trang được giữ khóa cho đến khi máy chủ hoàn tất xác minh."
-                  : "Hệ thống mặc định chặn hiển thị đoạn trích, bảng dữ liệu và ảnh trang từ chỉ mục cho cả phiên hiện tại và lịch sử khi chưa chứng minh được trích dẫn gắn đúng generation và nội dung gốc."}
+                  ? "Đang kiểm tra nguồn; dữ liệu hiện có vẫn hiển thị để anh tự đối chiếu."
+                  : "Dữ liệu hiện có trong Vault được hiển thị để anh tự kiểm tra; chưa khẳng định trùng với dữ liệu tại thời điểm câu trả lời được tạo."}
               </p>
             </div>
           )}
