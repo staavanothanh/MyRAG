@@ -167,6 +167,17 @@ export interface ResolveCitationResponse {
   reason: string;
 }
 
+export interface HistoricalCitationPreviewResponse {
+  verified?: boolean;
+  generation?: string | null;
+  file_id?: string | null;
+  chunk_id?: number | null;
+  content?: string | null;
+  page_image_url?: string | null;
+  tabular_preview?: TabularPreviewResponse | null;
+  reason?: string | null;
+}
+
 export interface MemoryItem {
   id: string;
   memory_key: string;
@@ -453,6 +464,27 @@ export function isSyncOutcomeUnknownError(err: unknown): boolean {
   return false;
 }
 
+export function isHistoricalCitationUnverifiedError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const maybe = err as { status?: unknown; errorCode?: unknown };
+  return (
+    maybe.errorCode === "historical_citation_unverified" ||
+    maybe.status === 409
+  );
+}
+
+export function buildHistoricalCitationPreviewPath(
+  messageId: string,
+  citationIndex: number
+): string | null {
+  if (typeof messageId !== "string") return null;
+  const cleanId = messageId.trim();
+  if (!cleanId || typeof citationIndex !== "number" || !Number.isInteger(citationIndex) || citationIndex < 0) {
+    return null;
+  }
+  return `/api/vault/historical-citations/${encodeURIComponent(cleanId)}/${citationIndex}/preview`;
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -608,6 +640,20 @@ export const myragApi = {
     apiFetch<TabularPreviewResponse>(
       `/api/vault/tabular/${encodeURIComponent(fileId)}/${encodeURIComponent(sheetName)}?row_index=${rowIndex}&radius=4`
     ),
+  getHistoricalCitationPreview: async (
+    messageId: string,
+    citationIndex: number
+  ): Promise<HistoricalCitationPreviewResponse> => {
+    const path = buildHistoricalCitationPreviewPath(messageId, citationIndex);
+    if (!path) {
+      throw new ApiError(
+        "Thiếu mã tin nhắn hoặc vị trí trích dẫn hợp lệ.",
+        400,
+        "historical_citation_unverified"
+      );
+    }
+    return apiFetch<HistoricalCitationPreviewResponse>(path);
+  },
   getGDriveStatus: () => apiFetch<GDriveStatusResponse>("/api/vault/gdrive/status"),
   syncGDrive: () => apiFetch<GDriveSyncResponse>("/api/vault/gdrive/sync", { method: "POST" }),
   listMemories: () => apiFetch<MemoryItem[]>("/api/memories"),
