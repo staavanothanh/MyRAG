@@ -458,3 +458,135 @@ test("never hides unresolved attempt A when later turn B has an assistant answer
   const danglingAttempt = { ...attemptA, id: "att-dangling", assistant_message_id: "u1" };
   assert.equal(hasReliableAttemptAnswerLink(danglingAttempt, savedAfterCrash), false);
 });
+
+test("multiple unresolved attempts, sequential dismiss, recordedTurn dismiss, and session switching", () => {
+  const makeAttempt = (id, createdAt, sessionId = "s1", assistantMessageId = null) => ({
+    id,
+    session_id: sessionId,
+    query: `Question ${id}`,
+    status: "unresolved",
+    created_at: createdAt,
+    assistant_message_id: assistantMessageId,
+  });
+
+  const attA = makeAttempt("A", "2026-11-30T06:00:00.000000+00:00");
+  const attB = makeAttempt("B", "2026-11-30T06:01:00.000000+00:00");
+  const attC = makeAttempt("C", "2026-11-30T06:02:00.000000+00:00");
+  const attS2 = makeAttempt("S2-1", "2026-11-30T06:00:30.000000+00:00", "s2");
+  const messagesWithB = [
+    { id: "uB", role: "user", content: "Question B" },
+    { id: "answerB", role: "assistant", content: "Answer B" },
+  ];
+
+  // Unsorted array [A, B, C] still picks newest C first, then reveals B, then A, then null
+  const first = resolveInterruptedTurnForSession({
+    sessionId: "s1",
+    isStreaming: false,
+    recordedTurn: null,
+    unresolvedAttempts: [attA, attC, attB],
+    messages: messagesWithB,
+  });
+  assert.equal(first?.attemptId, "C");
+
+  const afterDismissC = resolveInterruptedTurnForSession({
+    sessionId: "s1",
+    isStreaming: false,
+    recordedTurn: null,
+    unresolvedAttempts: [attA, attB, attC],
+    messages: messagesWithB,
+    dismissedKeys: { "attempt:C": true },
+  });
+  assert.equal(afterDismissC?.attemptId, "B");
+
+  const afterDismissCB = resolveInterruptedTurnForSession({
+    sessionId: "s1",
+    isStreaming: false,
+    recordedTurn: null,
+    unresolvedAttempts: [attA, attB, attC],
+    messages: messagesWithB,
+    dismissedKeys: { "attempt:C": true, "attempt:B": true },
+  });
+  assert.equal(afterDismissCB?.attemptId, "A");
+
+  const afterDismissAll = resolveInterruptedTurnForSession({
+    sessionId: "s1",
+    isStreaming: false,
+    recordedTurn: null,
+    unresolvedAttempts: [attA, attB, attC],
+    messages: messagesWithB,
+    dismissedKeys: { "attempt:C": true, "attempt:B": true, "attempt:A": true },
+  });
+  assert.equal(afterDismissAll, null);
+
+  // Dismissing a locally recorded turn (with attemptId or without attemptId) still reveals unresolved A
+  const recordedB = classifyStreamFailure({
+    err: new ChatStreamInterruptedError("network_error", "Network down"),
+    query: "Question B",
+    sessionId: "s1",
+    partialText: "",
+    sequence: 1,
+    attemptId: "B",
+  });
+  const revealAAfterRecordedB = resolveInterruptedTurnForSession({
+    sessionId: "s1",
+    isStreaming: false,
+    recordedTurn: recordedB,
+    unresolvedAttempts: [attA, attB],
+    messages: messagesWithB,
+    dismissedKeys: { [recordedB.dismissKey]: true, "attempt:B": true },
+  });
+  assert.equal(revealAAfterRecordedB?.attemptId, "A");
+
+  const recordedPreAttempt = classifyStreamFailure({
+    err: new ChatStreamInterruptedError("network_error", "Failed before SSE"),
+    query: "Question X",
+    sessionId: "s1",
+    partialText: "",
+    sequence: 2,
+    attemptId: null,
+  });
+  const revealAAfterPreAttempt = resolveInterruptedTurnForSession({
+    sessionId: "s1",
+    isStreaming: false,
+    recordedTurn: recordedPreAttempt,
+    unresolvedAttempts: [attA],
+    messages: messagesWithB,
+    dismissedKeys: { [recordedPreAttempt.dismissKey]: true },
+  });
+  assert.equal(revealAAfterPreAttempt?.attemptId, "A");
+
+  // Switching to session s2 ignores s1 recordedTurn and s1 attempts, showing s2's attempt
+  const switchedToS2 = resolveInterruptedTurnForSession({
+    sessionId: "s2",
+    isStreaming: false,
+    recordedTurn: recordedB,
+    unresolvedAttempts: [attA, attS2],
+    messages: [],
+    dismissedKeys: { "attempt:B": true },
+  });
+  assert.equal(switchedToS2?.sessionId, "s2");
+  assert.equal(switchedToS2?.attemptId, "S2-1");
+
+  // Switching back to s1 still preserves un-dismissed A
+  const switchedBackToS1 = resolveInterruptedTurnForSession({
+    sessionId: "s1",
+    isStreaming: false,
+    recordedTurn: null,
+    unresolvedAttempts: [attA, attS2],
+    messages: messagesWithB,
+    dismissedKeys: { "attempt:B": true, "attempt:S2-1": true },
+  });
+  assert.equal(switchedBackToS1?.sessionId, "s1");
+  assert.equal(switchedBackToS1?.attemptId, "A");
+
+  // Linked B does not shadow unlinked A
+  const linkedB = makeAttempt("B", "2026-11-30T06:01:00.000000+00:00", "s1", "answerB");
+  const unlinkedARevealed = resolveInterruptedTurnForSession({
+    sessionId: "s1",
+    isStreaming: false,
+    recordedTurn: null,
+    unresolvedAttempts: [attA, linkedB],
+    messages: messagesWithB,
+  });
+  assert.equal(unlinkedARevealed?.attemptId, "A");
+});

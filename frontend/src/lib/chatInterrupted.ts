@@ -52,7 +52,9 @@ function compareIsoDesc(a: string, b: string): number {
   if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
     return tb - ta;
   }
-  return String(b).localeCompare(String(a));
+  if (b > a) return 1;
+  if (b < a) return -1;
+  return 0;
 }
 
 export function classifyStreamFailure(params: {
@@ -135,20 +137,19 @@ export function resolveInterruptedTurnForSession(params: {
   if (!sessionId || isStreaming) return null;
 
   if (recordedTurn && recordedTurn.sessionId === sessionId) {
-    if (
-      dismissedKeys?.[recordedTurn.dismissKey] ||
-      (recordedTurn.attemptId && dismissedKeys?.[`attempt:${recordedTurn.attemptId}`])
-    ) {
-      return null;
-    }
+    const isRecordedDismissed =
+      Boolean(dismissedKeys?.[recordedTurn.dismissKey]) ||
+      Boolean(recordedTurn.attemptId && dismissedKeys?.[`attempt:${recordedTurn.attemptId}`]);
     const matchingAttempt =
       recordedTurn.attemptId && Array.isArray(unresolvedAttempts)
         ? unresolvedAttempts.find((a) => a.id === recordedTurn.attemptId)
         : undefined;
-    if (matchingAttempt && hasReliableAttemptAnswerLink(matchingAttempt, messages)) {
-      return null;
+    const isRecordedReliablyAnswered = Boolean(
+      matchingAttempt && hasReliableAttemptAnswerLink(matchingAttempt, messages)
+    );
+    if (!isRecordedDismissed && !isRecordedReliablyAnswered) {
+      return recordedTurn;
     }
-    return recordedTurn;
   }
 
   if (isMessagesLoading || isUnresolvedAttemptsLoading) {
@@ -163,6 +164,7 @@ export function resolveInterruptedTurnForSession(params: {
           a.status === "unresolved" &&
           typeof a.query === "string" &&
           a.query.trim().length > 0 &&
+          !dismissedKeys?.[`attempt:${a.id}`] &&
           !hasReliableAttemptAnswerLink(a, messages)
       )
       .slice()
@@ -172,10 +174,6 @@ export function resolveInterruptedTurnForSession(params: {
     if (!latestAttempt) return null;
 
     const dismissKey = `attempt:${latestAttempt.id}`;
-    if (dismissedKeys?.[dismissKey]) {
-      return null;
-    }
-
     return {
       sessionId,
       query: latestAttempt.query.trim(),
@@ -192,13 +190,22 @@ export function resolveInterruptedTurnForSession(params: {
   if (messages.length > 0) {
     const last = messages[messages.length - 1];
     if (last && last.role === "user" && last.content.trim()) {
+      const lastQuery = last.content.trim();
+      if (
+        recordedTurn &&
+        recordedTurn.sessionId === sessionId &&
+        dismissedKeys?.[recordedTurn.dismissKey] &&
+        recordedTurn.query === lastQuery
+      ) {
+        return null;
+      }
       const dismissKey = `reload:${last.id}`;
       if (dismissedKeys?.[dismissKey]) {
         return null;
       }
       return {
         sessionId,
-        query: last.content.trim(),
+        query: lastQuery,
         reasonKind: "unanswered_reload",
         detail:
           "Không thể kiểm tra danh sách lượt chưa hoàn tất từ máy chủ; câu hỏi cuối hiện chưa có phản hồi được lưu và không rõ trạng thái xử lý trước đó.",
