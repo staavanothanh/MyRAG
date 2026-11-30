@@ -167,6 +167,17 @@ export interface ResolveCitationResponse {
   reason: string;
 }
 
+export interface HistoricalCitationPreviewResponse {
+  verified?: boolean;
+  generation?: string | null;
+  file_id?: string | null;
+  chunk_id?: number | null;
+  content?: string | null;
+  page_image_url?: string | null;
+  tabular_preview?: TabularPreviewResponse | null;
+  reason?: string | null;
+}
+
 export interface MemoryItem {
   id: string;
   memory_key: string;
@@ -262,6 +273,39 @@ export interface ChatMessage {
     abstained?: boolean;
   };
   created_at: string;
+}
+
+export interface UnresolvedChatAttempt {
+  id: string;
+  session_id: string;
+  query: string;
+  status: "unresolved";
+  created_at: string;
+  assistant_message_id: string | null;
+}
+
+export interface ChatAttemptCursor {
+  created_at: string;
+  id: string;
+}
+
+export interface UnresolvedChatAttemptPage {
+  items: UnresolvedChatAttempt[];
+  next_cursor: ChatAttemptCursor | null;
+}
+
+export interface UnresolvedAttemptsLoadResult {
+  attempts: UnresolvedChatAttempt[];
+  isComplete: boolean;
+  pagesFetched: number;
+  error: string | null;
+}
+
+export interface LoadAllUnresolvedAttemptsOptions {
+  limit?: number;
+  maxPages?: number;
+  signal?: AbortSignal;
+  isCurrent?: () => boolean;
 }
 
 export interface S1Thresholds {
@@ -453,6 +497,27 @@ export function isSyncOutcomeUnknownError(err: unknown): boolean {
   return false;
 }
 
+export function isHistoricalCitationUnverifiedError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const maybe = err as { status?: unknown; errorCode?: unknown };
+  return (
+    maybe.errorCode === "historical_citation_unverified" ||
+    maybe.status === 409
+  );
+}
+
+export function buildHistoricalCitationPreviewPath(
+  messageId: string,
+  citationIndex: number
+): string | null {
+  if (typeof messageId !== "string") return null;
+  const cleanId = messageId.trim();
+  if (!cleanId || typeof citationIndex !== "number" || !Number.isInteger(citationIndex) || citationIndex < 0) {
+    return null;
+  }
+  return `/api/vault/historical-citations/${encodeURIComponent(cleanId)}/${citationIndex}/preview`;
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -608,6 +673,21 @@ export const myragApi = {
     apiFetch<TabularPreviewResponse>(
       `/api/vault/tabular/${encodeURIComponent(fileId)}/${encodeURIComponent(sheetName)}?row_index=${rowIndex}&radius=4`
     ),
+  getHistoricalCitationPreview: async (
+    messageId: string,
+    citationIndex: number,
+    options?: { signal?: AbortSignal }
+  ): Promise<HistoricalCitationPreviewResponse> => {
+    const path = buildHistoricalCitationPreviewPath(messageId, citationIndex);
+    if (!path) {
+      throw new ApiError(
+        "Thiếu mã tin nhắn hoặc vị trí trích dẫn hợp lệ.",
+        400,
+        "historical_citation_unverified"
+      );
+    }
+    return apiFetch<HistoricalCitationPreviewResponse>(path, { signal: options?.signal });
+  },
   getGDriveStatus: () => apiFetch<GDriveStatusResponse>("/api/vault/gdrive/status"),
   syncGDrive: () => apiFetch<GDriveSyncResponse>("/api/vault/gdrive/sync", { method: "POST" }),
   listMemories: () => apiFetch<MemoryItem[]>("/api/memories"),
@@ -649,11 +729,53 @@ export const myragApi = {
       body: JSON.stringify({ title }),
     }),
   listMessages: (sessionId: string) =>
-    apiFetch<ChatMessage[]>(`/api/chat/sessions/${sessionId}/messages`),
-  resolveCitation: (label: string, citations: CitationItem[]) =>
+    apiFetch<ChatMessage[]>(`/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`),
+  listUnresolvedAttempts: (sessionId: string) =>
+    apiFetch<UnresolvedChatAttempt[]>(
+      `/api/chat/sessions/${encodeURIComponent(sessionId)}/unresolved-attempts`
+    ),
+  listUnresolvedAttemptsPage: (
+    sessionId: string,
+    options?: {
+      limit?: number;
+      beforeCreatedAt?: string;
+      beforeId?: string;
+      signal?: AbortSignal;
+    }
+  ) => {
+    const params = new URLSearchParams();
+    if (options?.limit !== undefined) {
+      params.set("limit", String(options.limit));
+    }
+    const hasCreatedAt =
+      typeof options?.beforeCreatedAt === "string" && options.beforeCreatedAt.length > 0;
+    const hasId = typeof options?.beforeId === "string" && options.beforeId.length > 0;
+    if (hasCreatedAt !== hasId) {
+      throw new Error("Both beforeCreatedAt and beforeId are required for keyset pagination.");
+    }
+    if (hasCreatedAt && hasId) {
+      params.set("before_created_at", options!.beforeCreatedAt!);
+      params.set("before_id", options!.beforeId!);
+    }
+    const qs = params.toString();
+    return apiFetch<UnresolvedChatAttemptPage>(
+      `/api/chat/sessions/${encodeURIComponent(sessionId)}/unresolved-attempts/page${qs ? `?${qs}` : ""}`,
+      { signal: options?.signal }
+    );
+  },
+  listAllUnresolvedAttempts: (
+    sessionId: string,
+    options?: LoadAllUnresolvedAttemptsOptions
+  ) => fetchAllUnresolvedAttempts(sessionId, options),
+  resolveCitation: (
+    label: string,
+    citations: CitationItem[],
+    options?: { signal?: AbortSignal }
+  ) =>
     apiFetch<ResolveCitationResponse>("/api/chat/resolve-citation", {
       method: "POST",
       body: JSON.stringify({ label, citations }),
+      signal: options?.signal,
     }),
   getSettings: () => apiFetch<SettingsResponse>("/api/settings"),
   updateSettings: (payload: SettingsUpdatePayload) =>
@@ -673,7 +795,24 @@ export const myragApi = {
     apiFetch<DocumentTreeResponse>(`/api/vault/trees/${encodeURIComponent(fileId)}`),
 };
 
+export type ChatStreamInterruptionKind =
+  | "aborted"
+  | "stream_error"
+  | "premature_end"
+  | "network_error";
+
+export class ChatStreamInterruptedError extends Error {
+  readonly kind: ChatStreamInterruptionKind;
+
+  constructor(kind: ChatStreamInterruptionKind, message: string) {
+    super(message);
+    this.name = "ChatStreamInterruptedError";
+    this.kind = kind;
+  }
+}
+
 export interface StreamHandlers {
+  onAttempt?: (payload: { attempt_id: string }) => void;
   onStatus?: (message: string, phase?: string) => void;
   onToken?: (text: string) => void;
   onCitations?: (citations: CitationItem[]) => void;
@@ -713,12 +852,14 @@ export async function streamChat(
     } catch {
       // ignore
     }
-    throw new Error(msg);
+    throw new ChatStreamInterruptedError("stream_error", msg);
   }
 
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let sawDone = false;
+  let streamErrorDetail: string | null = null;
 
   const processBlock = (block: string) => {
     const lines = block.split(/\r?\n/);
@@ -734,7 +875,9 @@ export async function streamChat(
     if (dataLines.length === 0) return;
     const raw = dataLines.join("\n");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (eventName === "status") {
+    if (eventName === "attempt") {
+      handlers.onAttempt?.({ attempt_id: String(parsed.attempt_id ?? "") });
+    } else if (eventName === "status") {
       handlers.onStatus?.(
         String(parsed.message ?? ""),
         parsed.phase ? String(parsed.phase) : undefined
@@ -750,12 +893,14 @@ export async function streamChat(
     } else if (eventName === "conflict_event") {
       handlers.onConflictEvent?.(parsed as unknown as ConflictEventPayload);
     } else if (eventName === "done") {
+      sawDone = true;
       handlers.onDone?.({
         message_id: String(parsed.message_id ?? ""),
         abstained: Boolean(parsed.abstained),
       });
     } else if (eventName === "error") {
-      handlers.onError?.(String(parsed.detail ?? "Lỗi xử lý"));
+      streamErrorDetail = String(parsed.detail ?? "Lỗi xử lý");
+      handlers.onError?.(streamErrorDetail);
     }
   };
 
@@ -773,5 +918,170 @@ export async function streamChat(
   }
   if (buffer.trim()) {
     processBlock(buffer);
+  }
+
+  if (streamErrorDetail !== null) {
+    throw new ChatStreamInterruptedError("stream_error", streamErrorDetail);
+  }
+  if (!sawDone) {
+    throw new ChatStreamInterruptedError(
+      "premature_end",
+      "Kết nối phản hồi bị ngắt trước khi máy chủ xác nhận hoàn tất."
+    );
+  }
+}
+
+function createRequestAbortError(): Error {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function isRequestAbortError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === "object" && (err as { name?: unknown }).name === "AbortError"
+  );
+}
+
+/**
+ * Loads every page of unresolved attempts for a session using keyset pagination.
+ * Never treats partial, aborted, or errored pagination as complete.
+ */
+export async function fetchAllUnresolvedAttempts(
+  sessionId: string,
+  options?: LoadAllUnresolvedAttemptsOptions
+): Promise<UnresolvedAttemptsLoadResult> {
+  const cleanSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!cleanSessionId) {
+    return { attempts: [], isComplete: true, pagesFetched: 0, error: null };
+  }
+
+  const limit = options?.limit ?? 100;
+  const maxPages = options?.maxPages ?? 200;
+  const seenCursors = new Set<string>();
+  const attemptsById = new Map<string, UnresolvedChatAttempt>();
+  let cursor: ChatAttemptCursor | null = null;
+  let pagesFetched = 0;
+
+  const assertActive = () => {
+    if (options?.signal?.aborted || (options?.isCurrent && !options.isCurrent())) {
+      throw createRequestAbortError();
+    }
+  };
+
+  while (true) {
+    assertActive();
+    if (pagesFetched >= maxPages) {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: "Vượt quá giới hạn số trang khi tải danh sách lượt chưa hoàn tất.",
+      };
+    }
+
+    let page: UnresolvedChatAttemptPage;
+    try {
+      page = await myragApi.listUnresolvedAttemptsPage(cleanSessionId, {
+        limit,
+        beforeCreatedAt: cursor?.created_at,
+        beforeId: cursor?.id,
+        signal: options?.signal,
+      });
+    } catch (err) {
+      if (
+        isRequestAbortError(err) ||
+        options?.signal?.aborted ||
+        (options?.isCurrent && !options.isCurrent())
+      ) {
+        throw isRequestAbortError(err) ? err : createRequestAbortError();
+      }
+      const detail =
+        err instanceof Error && err.message.trim()
+          ? err.message.trim()
+          : "Không thể tải danh sách lượt chưa hoàn tất.";
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: detail,
+      };
+    }
+
+    assertActive();
+
+    if (!page || !Array.isArray(page.items)) {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: "Phản hồi phân trang lượt chưa hoàn tất không hợp lệ.",
+      };
+    }
+
+    pagesFetched += 1;
+    for (const item of page.items) {
+      if (
+        item &&
+        typeof item.id === "string" &&
+        item.id.trim() !== "" &&
+        item.session_id === cleanSessionId &&
+        !attemptsById.has(item.id)
+      ) {
+        attemptsById.set(item.id, item);
+      }
+    }
+
+    if (page.next_cursor === null) {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: true,
+        pagesFetched,
+        error: null,
+      };
+    }
+
+    if (!page.next_cursor || typeof page.next_cursor !== "object") {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: "Thiếu cursor phân trang hợp lệ từ máy chủ.",
+      };
+    }
+
+    const nextCreatedAt =
+      typeof page.next_cursor.created_at === "string" ? page.next_cursor.created_at.trim() : "";
+    const nextId = typeof page.next_cursor.id === "string" ? page.next_cursor.id.trim() : "";
+    if (!nextCreatedAt || !nextId) {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: "Cursor phân trang từ máy chủ không hợp lệ.",
+      };
+    }
+
+    if (page.items.length === 0) {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: "Trang rỗng nhưng máy chủ vẫn trả về next_cursor.",
+      };
+    }
+
+    const cursorKey = `${nextCreatedAt}\u0000${nextId}`;
+    if (seenCursors.has(cursorKey)) {
+      return {
+        attempts: Array.from(attemptsById.values()),
+        isComplete: false,
+        pagesFetched,
+        error: "Phát hiện vòng lặp cursor khi tải danh sách lượt chưa hoàn tất.",
+      };
+    }
+
+    seenCursors.add(cursorKey);
+    cursor = { created_at: nextCreatedAt, id: nextId };
   }
 }

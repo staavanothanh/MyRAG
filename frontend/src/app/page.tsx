@@ -30,17 +30,27 @@ import {
   isSyncRunningStale,
   shouldCheckDiffOnFocus,
 } from "@/lib/knowledgeMaintenance";
+import {
+  classifyStreamFailure,
+  type InterruptedChatTurn,
+  resolveInterruptedWorkspaceState,
+} from "@/lib/chatInterrupted";
+import {
+  type CitationInspectorState,
+  decideCitationPreviewPolicy,
+  evaluateCitationPreview,
+  extractApiErrorInfo,
+  mapResolvedIndicesForInspector,
+  resolveInspectorSourceIndex,
+} from "@/lib/citationSafety";
 
 export default function HomePage() {
   const queryClient = useQueryClient();
   const [manualSessionId, setManualSessionId] = useState<string | null>(null);
   const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
-  const [inspectorState, setInspectorState] = useState<{
-    citations: CitationItem[];
-    index: number;
-    ambiguityNotice?: string | null;
-  } | null>(null);
+  const [inspectorState, setInspectorState] = useState<CitationInspectorState | null>(null);
   const resolveSeqRef = useRef(0);
+  const resolveAbortRef = useRef<AbortController | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("basic");
   const [memoriesOpen, setMemoriesOpen] = useState(false);
@@ -69,7 +79,12 @@ export default function HomePage() {
     useState<VerificationResult | null>(null);
   const [pendingMemoryCard, setPendingMemoryCard] = useState<MemoryEventPayload | null>(null);
   const [pendingConflictCard, setPendingConflictCard] = useState<ConflictEventPayload | null>(null);
+  const [recordedInterruptedTurn, setRecordedInterruptedTurn] =
+    useState<InterruptedChatTurn | null>(null);
+  const [dismissedInterruptKeys, setDismissedInterruptKeys] = useState<Record<string, boolean>>({});
   const abortControllerRef = useRef<AbortController | null>(null);
+  const streamingTextRef = useRef("");
+  const interruptSeqRef = useRef(0);
 
   const { data: tree } = useQuery({
     queryKey: ["vault-tree"],
@@ -82,6 +97,16 @@ export default function HomePage() {
   });
 
   const activeSessionId = manualSessionId ?? sessions[0]?.id ?? null;
+  const activeSessionIdRef = useRef<string | null>(activeSessionId);
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+    return () => {
+      if (activeSessionId) {
+        void queryClient.cancelQueries({ queryKey: ["unresolved-attempts", activeSessionId] });
+      }
+    };
+  }, [activeSessionId, queryClient]);
 
   const { data: settings } = useQuery({
     queryKey: ["app-settings"],
@@ -160,46 +185,43 @@ export default function HomePage() {
     [isInspectPending, runInspectVault]
   );
 
-  const { data: messages = [] } = useQuery({
+  const { data: messages = [], isLoading: isLoadingMessages } = useQuery({
     queryKey: ["chat-messages", activeSessionId],
     queryFn: () => myragApi.listMessages(activeSessionId!),
     enabled: Boolean(activeSessionId),
   });
 
+  const {
+    data: unresolvedAttemptsResult,
+    isLoading: isLoadingUnresolvedAttempts,
+    isFetching: isFetchingUnresolvedAttempts,
+    isError: unresolvedAttemptsError,
+    error: unresolvedAttemptsQueryErrObj,
+    refetch: refetchUnresolvedAttempts,
+  } = useQuery({
+    queryKey: ["unresolved-attempts", activeSessionId],
+    queryFn: ({ signal }) => {
+      const targetSessionId = activeSessionId!;
+      return myragApi.listAllUnresolvedAttempts(targetSessionId, {
+        signal,
+        isCurrent: () => activeSessionIdRef.current === targetSessionId,
+      });
+    },
+    enabled: Boolean(activeSessionId),
+    staleTime: 0,
+    retry: false,
+  });
+
   const selectedCitation =
     inspectorState !== null ? (inspectorState.citations[inspectorState.index] ?? null) : null;
-
-  const isChunkCitation =
-    Boolean(selectedCitation) &&
-    selectedCitation?.source_type !== "tabular" &&
-    (selectedCitation?.chunk_id ?? 0) > 0;
-
-  const { data: chunkDetail } = useQuery({
-    queryKey: ["chunk-detail", selectedCitation?.chunk_id],
-    queryFn: () => myragApi.getChunkDetail(selectedCitation!.chunk_id),
-    enabled: isChunkCitation,
-  });
-
-  const isTabularCitation =
-    selectedCitation?.source_type === "tabular" &&
-    Boolean(selectedCitation.file_id) &&
-    Boolean(selectedCitation.sheet_name);
-
-  const { data: tabularPreview } = useQuery({
-    queryKey: [
-      "tabular-preview",
-      selectedCitation?.file_id,
-      selectedCitation?.sheet_name,
-      selectedCitation?.row_index,
-    ],
-    queryFn: () =>
-      myragApi.getTabularPreview(
-        selectedCitation!.file_id,
-        selectedCitation!.sheet_name!,
-        selectedCitation!.row_index ?? 1
-      ),
-    enabled: isTabularCitation,
-  });
+  const selectedSourceIndex =
+    inspectorState !== null
+      ? resolveInspectorSourceIndex({
+          sourceIndices: inspectorState.sourceIndices,
+          index: inspectorState.index,
+          citationsLength: inspectorState.citations.length,
+        })
+      : null;
 
   const sawRunningJobRef = useRef<string | null>(null);
   const notifiedJobRef = useRef<string | null>(null);
@@ -229,6 +251,56 @@ export default function HomePage() {
       return stale ? 10000 : 1500;
     },
   });
+
+  const cancelPendingCitationRequests = useCallback(() => {
+    resolveSeqRef.current += 1;
+    resolveAbortRef.current?.abort();
+    resolveAbortRef.current = null;
+    void queryClient.cancelQueries({ queryKey: ["historical-citation-preview"] });
+  }, [queryClient]);
+
+  const previewPolicy = decideCitationPreviewPolicy({
+    origin: inspectorState?.origin,
+    messageId: inspectorState?.messageId,
+    citationIndex: selectedSourceIndex,
+  });
+
+  const {
+    data: historicalPreviewResult,
+    isLoading: isHistoricalPreviewLoading,
+    error: historicalPreviewError,
+  } = useQuery({
+    queryKey: [
+      "historical-citation-preview",
+      previewPolicy.historicalMessageId,
+      previewPolicy.historicalCitationIndex,
+    ],
+    queryFn: async ({ signal }) => ({
+      targetKey: previewPolicy.targetKey,
+      payload: await myragApi.getHistoricalCitationPreview(
+        previewPolicy.historicalMessageId!,
+        previewPolicy.historicalCitationIndex!,
+        { signal }
+      ),
+    }),
+    enabled:
+      Boolean(selectedCitation) &&
+      previewPolicy.mode === "verify_via_historical_endpoint" &&
+      previewPolicy.historicalMessageId !== null &&
+      previewPolicy.historicalCitationIndex !== null,
+    retry: false,
+  });
+
+  const citationPreviewEvaluation = selectedCitation
+    ? evaluateCitationPreview({
+        citation: selectedCitation,
+        policy: previewPolicy,
+        isLoading: isHistoricalPreviewLoading,
+        responseTargetKey: historicalPreviewResult?.targetKey ?? null,
+        data: historicalPreviewResult?.payload,
+        error: historicalPreviewError,
+      })
+    : null;
 
   useEffect(() => {
     if (!syncStatus?.job_id) return;
@@ -386,6 +458,7 @@ export default function HomePage() {
   const createSessionMutation = useMutation({
     mutationFn: () => myragApi.createSession([]),
     onSuccess: (session) => {
+      cancelPendingCitationRequests();
       queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       setManualSessionId(session.id);
       setInspectorState(null);
@@ -407,6 +480,7 @@ export default function HomePage() {
     onSuccess: (_, deletedId) => {
       queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       if (activeSessionId === deletedId) {
+        cancelPendingCitationRequests();
         setManualSessionId(null);
         setInspectorState(null);
       }
@@ -447,7 +521,10 @@ export default function HomePage() {
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
+      let sawStreamErrorToast = false;
+      let currentAttemptId: string | null = null;
 
+      streamingTextRef.current = "";
       setIsStreaming(true);
       setPendingUserQuery(query);
       setStreamingText("");
@@ -455,6 +532,7 @@ export default function HomePage() {
       setStreamingVerification(null);
       setPendingMemoryCard(null);
       setPendingConflictCard(null);
+      setRecordedInterruptedTurn((prev) => (prev?.sessionId === sid ? null : prev));
 
       try {
         await streamChat(
@@ -465,13 +543,19 @@ export default function HomePage() {
             file_ids: selectedFileIds.length > 0 ? selectedFileIds : null,
           },
           {
+            onAttempt: ({ attempt_id }) => {
+              if (attempt_id) currentAttemptId = attempt_id;
+            },
             onStatus: (msg, phase) => {
               setStreamingStatus(msg);
               if (phase === "verifying") {
                 setStreamingVerification({ status: "verifying" });
               }
             },
-            onToken: (piece) => setStreamingText((prev) => prev + piece),
+            onToken: (piece) => {
+              streamingTextRef.current += piece;
+              setStreamingText((prev) => prev + piece);
+            },
             onVerification: (ver) => setStreamingVerification(ver),
             onMemoryEvent: (evt) => {
               setPendingMemoryCard(evt);
@@ -483,29 +567,46 @@ export default function HomePage() {
               queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
               queryClient.invalidateQueries({ queryKey: ["vault-inspection"] });
             },
+            onDone: () => {
+              setRecordedInterruptedTurn((prev) => (prev?.sessionId === sid ? null : prev));
+            },
             onError: (detail) => {
+              sawStreamErrorToast = true;
               toast.error(formatFriendlyError(detail), { duration: 8000 });
             },
           },
           controller.signal
         );
       } catch (err) {
-        const isAborted =
-          (err instanceof DOMException && err.name === "AbortError") ||
-          (err instanceof Error && err.name === "AbortError");
-        if (isAborted) {
+        interruptSeqRef.current += 1;
+        const interrupted = classifyStreamFailure({
+          err,
+          query,
+          sessionId: sid,
+          partialText: streamingTextRef.current,
+          sequence: interruptSeqRef.current,
+          attemptId: currentAttemptId,
+        });
+        setRecordedInterruptedTurn(interrupted);
+
+        if (interrupted.reasonKind === "aborted") {
           toast.info("Đã dừng tạo câu trả lời.");
-        } else {
-          toast.error(err instanceof Error ? err.message : "Lỗi kết nối phản hồi");
+        } else if (!sawStreamErrorToast) {
+          toast.error(formatFriendlyError(interrupted.detail), { duration: 8000 });
         }
       } finally {
         abortControllerRef.current = null;
+        streamingTextRef.current = "";
         setIsStreaming(false);
         setPendingUserQuery(null);
         setStreamingStatus("");
         setStreamingText("");
         setStreamingVerification(null);
         await queryClient.invalidateQueries({ queryKey: ["chat-messages", sid] });
+        await queryClient.invalidateQueries(
+          { queryKey: ["unresolved-attempts", sid] },
+          { cancelRefetch: true }
+        );
         await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       }
     },
@@ -517,10 +618,15 @@ export default function HomePage() {
   }, []);
 
   const handleResolveCitation = useCallback(
-    async (citations: CitationItem[], label: string) => {
-      const seq = ++resolveSeqRef.current;
+    async (citations: CitationItem[], label: string, messageId: string) => {
+      cancelPendingCitationRequests();
+      const seq = resolveSeqRef.current;
+      const controller = new AbortController();
+      resolveAbortRef.current = controller;
       try {
-        const res = await myragApi.resolveCitation(label, citations);
+        const res = await myragApi.resolveCitation(label, citations, {
+          signal: controller.signal,
+        });
         if (seq !== resolveSeqRef.current) return;
         if (
           res.state === "resolved" &&
@@ -529,16 +635,23 @@ export default function HomePage() {
           res.primary_index < citations.length
         ) {
           setInspectorState({
+            messageId,
+            origin: "historical",
             citations,
+            sourceIndices: citations.map((_, i) => i),
             index: res.primary_index,
             ambiguityNotice: null,
           });
           return;
         }
         if (res.state === "ambiguous" && res.evidence_refs.length > 0) {
+          const mapped = mapResolvedIndicesForInspector(citations, res.indices, res.evidence_refs);
           toast.warning(res.reason || "Trích dẫn có thể khớp nhiều tài liệu trong lượt này.");
           setInspectorState({
-            citations: res.evidence_refs,
+            messageId,
+            origin: "historical",
+            citations: mapped.citations,
+            sourceIndices: mapped.sourceIndices,
             index: 0,
             ambiguityNotice:
               res.reason ||
@@ -548,11 +661,15 @@ export default function HomePage() {
         }
         toast.warning(res.reason || "Trích dẫn không khớp bằng chứng trong lượt hiện tại.");
       } catch (err) {
-        if (seq !== resolveSeqRef.current) return;
+        if (seq !== resolveSeqRef.current || extractApiErrorInfo(err).isAborted) return;
         toast.error(err instanceof Error ? err.message : "Không thể kiểm tra trích dẫn.");
+      } finally {
+        if (resolveAbortRef.current === controller) {
+          resolveAbortRef.current = null;
+        }
       }
     },
-    []
+    [cancelPendingCitationRequests]
   );
 
   const handleSaveSettings = async (payload: SettingsUpdatePayload) => {
@@ -563,6 +680,25 @@ export default function HomePage() {
 
   const pendingConflictsCount = conflicts.filter((c) => c.resolution_status === "pending").length;
   const activeSession = sessions.find((s) => s.id === activeSessionId);
+  const unresolvedAttemptsQueryError = unresolvedAttemptsError
+    ? unresolvedAttemptsQueryErrObj instanceof Error
+      ? unresolvedAttemptsQueryErrObj.message
+      : "Không thể tải danh sách lượt chưa hoàn tất."
+    : null;
+  const {
+    interruptedTurn: activeInterruptedTurn,
+    incompleteError: unresolvedAttemptsIncompleteError,
+  } = resolveInterruptedWorkspaceState({
+    sessionId: activeSessionId,
+    isStreaming,
+    recordedTurn: recordedInterruptedTurn,
+    unresolvedAttemptsResult: unresolvedAttemptsError ? null : unresolvedAttemptsResult,
+    unresolvedAttemptsQueryError,
+    isUnresolvedAttemptsLoading: isLoadingUnresolvedAttempts,
+    isMessagesLoading: isLoadingMessages,
+    messages,
+    dismissedKeys: dismissedInterruptKeys,
+  });
   const vaultFiles = (tree?.collections ?? []).flatMap((col) =>
     col.files.filter((f) => !f.lifecycle_status || f.lifecycle_status === "active")
   );
@@ -710,7 +846,14 @@ export default function HomePage() {
           sessions={sessions}
           activeSessionId={activeSessionId}
           onSelectSession={(id) => {
+            cancelPendingCitationRequests();
+            if (activeSessionId && activeSessionId !== id) {
+              void queryClient.cancelQueries({
+                queryKey: ["unresolved-attempts", activeSessionId],
+              });
+            }
             setManualSessionId(id);
+            setInspectorState(null);
             setMobileSidebarOpen(false);
           }}
           onNewSession={() => {
@@ -764,11 +907,41 @@ export default function HomePage() {
         isStreaming={isStreaming}
         onSendMessage={handleSendMessage}
         onStopStreaming={handleStopStreaming}
-        onSelectCitation={(cits, idx) =>
-          setInspectorState({ citations: cits, index: idx, ambiguityNotice: null })
-        }
+        interruptedTurn={activeInterruptedTurn}
+        onRetryInterrupted={(retryQuery) => void handleSendMessage(retryQuery)}
+        onDismissInterrupted={(key) => {
+          const matchingAttemptId =
+            activeInterruptedTurn?.dismissKey === key ? activeInterruptedTurn.attemptId : null;
+          setDismissedInterruptKeys((prev) => ({
+            ...prev,
+            [key]: true,
+            ...(matchingAttemptId ? { [`attempt:${matchingAttemptId}`]: true } : {}),
+          }));
+          setRecordedInterruptedTurn((prev) => (prev?.dismissKey === key ? null : prev));
+        }}
+        unresolvedAttemptsIncompleteError={unresolvedAttemptsIncompleteError}
+        isReloadingUnresolvedAttempts={isFetchingUnresolvedAttempts}
+        onReloadUnresolvedAttempts={() => {
+          void refetchUnresolvedAttempts();
+        }}
+        onSelectCitation={(cits, idx, messageId) => {
+          cancelPendingCitationRequests();
+          setInspectorState({
+            messageId,
+            origin: "historical",
+            citations: cits,
+            sourceIndices: cits.map((_, i) => i),
+            index: idx,
+            ambiguityNotice: null,
+          });
+        }}
         onResolveCitation={handleResolveCitation}
         selectedChunkId={selectedCitation?.chunk_id ?? null}
+        selectedCitationRef={
+          inspectorState
+            ? { messageId: inspectorState.messageId, sourceIndex: selectedSourceIndex }
+            : null
+        }
         onToggleSidebar={() => setMobileSidebarOpen((v) => !v)}
         desktopSidebarOpen={desktopSidebarOpen}
         onToggleDesktopSidebar={() => setDesktopSidebarOpen((v) => !v)}
@@ -778,14 +951,19 @@ export default function HomePage() {
       <CitationInspector
         citations={inspectorState?.citations ?? []}
         activeIndex={inspectorState?.index ?? 0}
-        onNavigate={(idx) =>
-          setInspectorState((prev) => (prev ? { ...prev, index: idx } : null))
-        }
-        fullContent={chunkDetail?.content}
-        pageImageUrl={chunkDetail?.page_image_url}
-        tabularPreview={tabularPreview}
+        onNavigate={(idx) => {
+          cancelPendingCitationRequests();
+          setInspectorState((prev) => (prev ? { ...prev, index: idx } : null));
+        }}
+        fullContent={citationPreviewEvaluation?.resolvedContent ?? undefined}
+        pageImageUrl={citationPreviewEvaluation?.resolvedPageImageUrl}
+        tabularPreview={citationPreviewEvaluation?.resolvedTabularPreview}
+        previewEvaluation={citationPreviewEvaluation}
         ambiguityNotice={inspectorState?.ambiguityNotice}
-        onClose={() => setInspectorState(null)}
+        onClose={() => {
+          cancelPendingCitationRequests();
+          setInspectorState(null);
+        }}
       />
 
       <MemoryDialog

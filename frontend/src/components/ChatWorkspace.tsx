@@ -41,6 +41,7 @@ import type {
   VaultFileItem,
   VerificationResult,
 } from "@/lib/api";
+import { getInterruptedTurnCopy, type InterruptedChatTurn } from "@/lib/chatInterrupted";
 import { getVerificationDisplay } from "@/lib/verification";
 import { cn } from "@/lib/utils";
 
@@ -63,9 +64,16 @@ interface ChatWorkspaceProps {
   isStreaming: boolean;
   onSendMessage: (query: string) => void;
   onStopStreaming: () => void;
-  onSelectCitation: (citations: CitationItem[], index: number) => void;
-  onResolveCitation: (citations: CitationItem[], label: string) => void;
+  interruptedTurn?: InterruptedChatTurn | null;
+  onRetryInterrupted?: (query: string) => void;
+  onDismissInterrupted?: (dismissKey: string) => void;
+  unresolvedAttemptsIncompleteError?: string | null;
+  isReloadingUnresolvedAttempts?: boolean;
+  onReloadUnresolvedAttempts?: () => void;
+  onSelectCitation: (citations: CitationItem[], index: number, messageId: string) => void;
+  onResolveCitation: (citations: CitationItem[], label: string, messageId: string) => void;
   selectedChunkId: number | null;
+  selectedCitationRef?: { messageId: string | null; sourceIndex: number | null } | null;
   onToggleSidebar: () => void;
   desktopSidebarOpen: boolean;
   onToggleDesktopSidebar: () => void;
@@ -408,9 +416,16 @@ export function ChatWorkspace({
   isStreaming,
   onSendMessage,
   onStopStreaming,
+  interruptedTurn,
+  onRetryInterrupted,
+  onDismissInterrupted,
+  unresolvedAttemptsIncompleteError,
+  isReloadingUnresolvedAttempts = false,
+  onReloadUnresolvedAttempts,
   onSelectCitation,
   onResolveCitation,
   selectedChunkId,
+  selectedCitationRef,
   onToggleSidebar,
   desktopSidebarOpen,
   onToggleDesktopSidebar,
@@ -703,7 +718,7 @@ export function ChatWorkspace({
                     <MarkdownContent
                       content={m.content}
                       citations={allCits}
-                      onResolveCitation={(label) => onResolveCitation(allCits, label)}
+                      onResolveCitation={(label) => onResolveCitation(allCits, label, m.id)}
                     />
                   </div>
 
@@ -714,12 +729,16 @@ export function ChatWorkspace({
 
                     {visibleCits.map((c, idx) => {
                       const loc = formatCitationLocation(c);
-                      const isActiveCit = selectedChunkId === c.chunk_id;
+                      const isActiveCit =
+                        selectedCitationRef && selectedCitationRef.messageId
+                          ? selectedCitationRef.messageId === m.id &&
+                            selectedCitationRef.sourceIndex === idx
+                          : selectedChunkId === c.chunk_id;
                       return (
                         <button
                           key={`${m.id}-${c.chunk_id}-${idx}`}
                           type="button"
-                          onClick={() => onSelectCitation(allCits, idx)}
+                          onClick={() => onSelectCitation(allCits, idx, m.id)}
                           title={c.label}
                           className={cn(
                             "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors",
@@ -786,7 +805,7 @@ export function ChatWorkspace({
                           size="sm"
                           className="h-7 px-2 text-xs gap-1 text-muted-foreground hover:text-foreground"
                           onClick={() => onSendMessage(prevUserMsg.content)}
-                          title="Hỏi lại câu hỏi này"
+                          title="Gửi lại câu hỏi này (tạo request mới và có thể phát sinh phí)"
                         >
                           <RotateCw className="h-3.5 w-3.5" /> Hỏi lại
                         </Button>
@@ -826,6 +845,143 @@ export function ChatWorkspace({
                   </ReactMarkdown>
                 </div>
               </div>
+            )}
+          </div>
+        )}
+
+        {!isStreaming && interruptedTurn && (() => {
+          const copy = getInterruptedTurnCopy(interruptedTurn);
+          return (
+            <div
+              role="alert"
+              data-testid="interrupted-turn-card"
+              data-interrupted-reason={interruptedTurn.reasonKind}
+              className="mx-auto max-w-3xl rounded-lg border border-warn/45 bg-warn-tint p-3.5 text-xs space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+                  <div className="space-y-1 min-w-0">
+                    <div className="font-semibold text-sm text-foreground">{copy.title}</div>
+                    <p className="text-muted-foreground leading-snug">{interruptedTurn.detail}</p>
+                    {interruptedTurn.reasonKind === "unresolved_attempt" && (
+                      <p
+                        data-testid="interrupted-attempt-query"
+                        className="text-xs text-foreground/90 font-medium break-words line-clamp-2 pt-0.5"
+                      >
+                        Câu hỏi: &ldquo;{interruptedTurn.query}&rdquo;
+                      </p>
+                    )}
+                  </div>
+                </div>
+                {onDismissInterrupted && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-7 w-7 shrink-0 text-muted-foreground hover:text-foreground"
+                    onClick={() => onDismissInterrupted(interruptedTurn.dismissKey)}
+                    aria-label="Đóng thông báo gián đoạn"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </Button>
+                )}
+              </div>
+
+              {interruptedTurn.partialText.trim() && (
+                <div
+                  data-testid="interrupted-partial-text"
+                  className="rounded-md border border-border bg-background/90 p-2.5 space-y-1"
+                >
+                  <div className="text-[11px] font-medium text-muted-foreground">
+                    Nội dung nhận được trước khi gián đoạn (chưa hoàn tất):
+                  </div>
+                  <p className="text-xs text-foreground whitespace-pre-wrap break-words line-clamp-6">
+                    {interruptedTurn.partialText}
+                  </p>
+                </div>
+              )}
+
+              <p
+                data-testid="interrupted-cost-notice"
+                className="text-xs text-warn-deep leading-snug font-medium"
+              >
+                {copy.costNotice}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-8 gap-1.5 text-xs"
+                  disabled={isStreaming}
+                  onClick={() =>
+                    (onRetryInterrupted ?? onSendMessage)(interruptedTurn.query)
+                  }
+                >
+                  <RotateCw className="h-3.5 w-3.5" />
+                  Thử lại thủ công
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-8 text-xs bg-card"
+                  disabled={isStreaming}
+                  onClick={() => {
+                    setDraft(interruptedTurn.query);
+                    textareaRef.current?.focus();
+                  }}
+                >
+                  Đưa vào ô nhập
+                </Button>
+                {onDismissInterrupted && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-8 text-xs"
+                    onClick={() => onDismissInterrupted(interruptedTurn.dismissKey)}
+                  >
+                    Bỏ qua
+                  </Button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
+        {!isStreaming && unresolvedAttemptsIncompleteError && (
+          <div
+            role="status"
+            data-testid="unresolved-attempts-incomplete-banner"
+            className="mx-auto max-w-3xl rounded-lg border border-warn/45 bg-warn-tint/70 p-3 text-xs flex flex-wrap items-center justify-between gap-2"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 text-warn shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-medium text-foreground">
+                  Chưa thể tải đầy đủ danh sách lượt xử lý chưa hoàn tất
+                </div>
+                <p className="text-muted-foreground leading-snug">
+                  Danh sách hiện tại có thể chưa đầy đủ và vẫn có thể còn lượt cũ hơn chưa được kiểm tra ({unresolvedAttemptsIncompleteError}).
+                </p>
+              </div>
+            </div>
+            {onReloadUnresolvedAttempts && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-7 text-xs bg-card shrink-0"
+                disabled={isReloadingUnresolvedAttempts}
+                onClick={onReloadUnresolvedAttempts}
+              >
+                <RotateCw
+                  className={cn("h-3 w-3 mr-1", isReloadingUnresolvedAttempts && "animate-spin")}
+                />
+                {isReloadingUnresolvedAttempts ? "Đang kiểm tra…" : "Kiểm tra lại"}
+              </Button>
             )}
           </div>
         )}
