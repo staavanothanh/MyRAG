@@ -33,6 +33,13 @@ import {
 } from "@/lib/citationSafety";
 import { cn } from "@/lib/utils";
 
+function formatTabularCitation(content: string): string {
+  return content
+    .replace(/^\s*\[[^\]]+\]\s*/, "")
+    .replace(/\s+\|\s+/g, "\n")
+    .replace(/,\s+(?=[^,\n|]{1,80}=)/g, "\n");
+}
+
 function AuthenticatedPageImg({
   src,
   alt,
@@ -460,10 +467,19 @@ export function CitationInspector({
 
           {activeContent !== null ? (
             <div className="space-y-1.5">
-              <div className="text-xs font-medium text-muted-foreground">Nội dung đoạn trích</div>
-              <div className="prose prose-sm dark:prose-invert max-w-none rounded-md border border-border bg-background p-3 text-sm leading-relaxed break-words">
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeContent}</ReactMarkdown>
+              <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                {citation.source_type === "tabular" && <Table2 className="h-3.5 w-3.5" />}
+                <span>{citation.source_type === "tabular" ? "Dữ liệu dòng trích dẫn" : "Nội dung đoạn trích"}</span>
               </div>
+              {citation.source_type === "tabular" ? (
+                <div className="max-h-80 overflow-auto rounded-lg border border-border bg-muted/20 p-3 font-mono text-[11px] leading-5 text-foreground whitespace-pre-wrap break-words">
+                  {formatTabularCitation(activeContent)}
+                </div>
+              ) : (
+                <div className="prose prose-sm dark:prose-invert max-w-none rounded-md border border-border bg-background p-3 text-sm leading-relaxed break-words">
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{activeContent}</ReactMarkdown>
+                </div>
+              )}
             </div>
           ) : (
             <div
