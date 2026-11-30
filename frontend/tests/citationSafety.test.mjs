@@ -7,10 +7,10 @@ import {
   myragApi,
 } from "../src/lib/api.ts";
 import {
+  VERIFIED_PREVIEW_CONTRACT_PROVEN,
+  buildCitationTargetKey,
   decideCitationPreviewPolicy,
-  evaluateHistoricalPreview,
-  evaluateLivePreview,
-  isLiveTurnMessageEligible,
+  evaluateCitationPreview,
   mapResolvedIndicesForInspector,
   resolveInspectorSourceIndex,
 } from "../src/lib/citationSafety.ts";
@@ -32,8 +32,8 @@ function makeChunkCitation(overrides = {}) {
     page_image_url: "/api/vault/pages/file-alpha/3",
     sheet_name: null,
     row_index: null,
-    excerpt: "Doan trich snapshot cu...",
-    content: "Noi dung snapshot da luu trong chat_messages.",
+    excerpt: "Doan trich snapshot...",
+    content: "Noi dung snapshot da luu.",
     s1_rel: 0.91,
     s1_evid: 0.88,
     s1_contra: 0.02,
@@ -69,6 +69,21 @@ function makeTabularCitation(overrides = {}) {
   };
 }
 
+function assertAllConsumersBlocked(ev) {
+  assert.equal(ev.allowChunkPreview, false);
+  assert.equal(ev.allowTabularPreview, false);
+  assert.equal(ev.allowPageImagePreview, false);
+  assert.equal(ev.allowStoredContentPreview, false);
+  assert.equal(ev.resolvedContent, null);
+  assert.equal(ev.resolvedPageImageUrl, null);
+  assert.equal(ev.resolvedTabularPreview, null);
+  assert.equal(ev.verifiedGeneration, null);
+}
+
+test("contract proof flag starts disabled so 200 cannot self-unlock preview prematurely", () => {
+  assert.equal(VERIFIED_PREVIEW_CONTRACT_PROVEN, false);
+});
+
 test("buildHistoricalCitationPreviewPath validates messageId and non-negative integer index", () => {
   assert.equal(
     buildHistoricalCitationPreviewPath("msg-123", 0),
@@ -84,348 +99,299 @@ test("buildHistoricalCitationPreviewPath validates messageId and non-negative in
   assert.equal(buildHistoricalCitationPreviewPath("msg-123", 1.5), null);
 });
 
-test("myragApi.getHistoricalCitationPreview fails closed on invalid input and propagates 409/401", async () => {
-  const originalFetch = globalThis.fetch;
-  let fetchCount = 0;
+test("both live and historical origins fail closed regardless of reused IDs or out-of-session mutations", () => {
+  // Even with origin='live' (same browser session before reload or after out-of-session Vault mutation)
+  // and identical reused chunk_id/file_id, policy MUST NOT allow live /chunks, /tabular, or /pages.
+  const liveChunk = makeChunkCitation({ chunk_id: 42, file_id: "file-reused-id" });
+  const liveTabular = makeTabularCitation({ file_id: "file-xlsx-reused", sheet_name: "Sheet1" });
 
-  try {
-    globalThis.fetch = async (url) => {
-      fetchCount += 1;
-      if (String(url).includes("auth-msg")) {
-        return new Response(JSON.stringify({ detail: "Unauthorized" }), {
-          status: 401,
-          headers: { "Content-Type": "application/json" },
-        });
-      }
-      return new Response(
-        JSON.stringify({
-          detail: "Không thể xác minh phiên bản nguồn của trích dẫn này; bản xem trước không khả dụng.",
-          error_code: "historical_citation_unverified",
-        }),
-        { status: 409, headers: { "Content-Type": "application/json" } }
-      );
-    };
-
-    await assert.rejects(
-      () => myragApi.getHistoricalCitationPreview("", 0),
-      (err) => err instanceof ApiError && err.errorCode === "historical_citation_unverified"
-    );
-    await assert.rejects(
-      () => myragApi.getHistoricalCitationPreview("msg-1", -1),
-      (err) => err instanceof ApiError && err.status === 400
-    );
-    assert.equal(fetchCount, 0);
-
-    await assert.rejects(
-      () => myragApi.getHistoricalCitationPreview("legacy", 0),
-      (err) =>
-        err instanceof ApiError &&
-        err.status === 409 &&
-        err.errorCode === "historical_citation_unverified" &&
-        isHistoricalCitationUnverifiedError(err)
-    );
-    assert.equal(fetchCount, 1);
-
-    await assert.rejects(
-      () => myragApi.getHistoricalCitationPreview("auth-msg", 1),
-      (err) => err instanceof ApiError && err.status === 401 && !isHistoricalCitationUnverifiedError(err)
-    );
-    assert.equal(fetchCount, 2);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test("historical messages never take live preview path and missing ID/index blocks fail-closed", () => {
-  const token = "gen-1|2026-11-30T11:00:00Z|job-1:1|0";
-  const liveTokens = { "live-msg": token };
-
-  assert.equal(
-    isLiveTurnMessageEligible({
-      messageId: "live-msg",
-      liveTurnTokens: liveTokens,
-      currentGenerationToken: token,
-      hasPendingVaultChanges: false,
-    }),
-    true
-  );
-  // Vault sync/generation change invalidates live eligibility -> falls back to historical fail-closed
-  assert.equal(
-    isLiveTurnMessageEligible({
-      messageId: "live-msg",
-      liveTurnTokens: liveTokens,
-      currentGenerationToken: "gen-2|2026-11-30T11:05:00Z|job-2:1|0",
-      hasPendingVaultChanges: false,
-    }),
-    false
-  );
-  // Pending unindexed vault edits also invalidate live eligibility
-  assert.equal(
-    isLiveTurnMessageEligible({
-      messageId: "live-msg",
-      liveTurnTokens: liveTokens,
-      currentGenerationToken: token,
-      hasPendingVaultChanges: true,
-    }),
-    false
-  );
-  // Reloaded persisted historical message not in liveTurnTokens
-  assert.equal(
-    isLiveTurnMessageEligible({
-      messageId: "old-db-msg",
-      liveTurnTokens: liveTokens,
-      currentGenerationToken: token,
-      hasPendingVaultChanges: false,
-    }),
-    false
-  );
+  const livePolicy = decideCitationPreviewPolicy({
+    origin: "live",
+    messageId: "live-msg-1",
+    citationIndex: 0,
+  });
+  assert.equal(livePolicy.mode, "verify_via_historical_endpoint");
+  assert.equal(livePolicy.targetKey, "live-msg-1::0");
 
   const histPolicy = decideCitationPreviewPolicy({
     origin: "historical",
-    messageId: "old-db-msg",
-    citationIndex: 2,
-    isLiveEligible: false,
+    messageId: "hist-msg-1",
+    citationIndex: 1,
   });
-  assert.equal(histPolicy.mode, "historical");
-  assert.equal(histPolicy.historicalMessageId, "old-db-msg");
-  assert.equal(histPolicy.historicalCitationIndex, 2);
+  assert.equal(histPolicy.mode, "verify_via_historical_endpoint");
+  assert.equal(histPolicy.targetKey, "hist-msg-1::1");
 
-  const missingMsgPolicy = decideCitationPreviewPolicy({
-    origin: "historical",
-    messageId: "",
-    citationIndex: 0,
-    isLiveEligible: false,
-  });
-  assert.equal(missingMsgPolicy.mode, "blocked");
+  // Reused IDs after out-of-session re-ingest with 409/404 MUST remain blocked across chunk, table, image, excerpt
+  for (const cit of [liveChunk, liveTabular]) {
+    const ev = evaluateCitationPreview({
+      citation: cit,
+      policy: livePolicy,
+      isLoading: false,
+      responseTargetKey: livePolicy.targetKey,
+      error: new ApiError(
+        "Không thể xác minh phiên bản nguồn của trích dẫn này; bản xem trước không khả dụng.",
+        409,
+        "historical_citation_unverified"
+      ),
+    });
+    assert.equal(ev.status, "unverified");
+    assert.match(ev.bannerTitle, /tạm không khả dụng/i);
+    assertAllConsumersBlocked(ev);
+  }
 
-  const invalidIdxPolicy = decideCitationPreviewPolicy({
-    origin: "historical",
-    messageId: "old-db-msg",
-    citationIndex: -1,
-    isLiveEligible: false,
-  });
-  assert.equal(invalidIdxPolicy.mode, "blocked");
+  // Missing messageId or invalid index blocks immediately without calling any endpoint
+  for (const bad of [
+    { messageId: "", citationIndex: 0 },
+    { messageId: "msg-1", citationIndex: -1 },
+    { messageId: null, citationIndex: 0 },
+  ]) {
+    const blocked = decideCitationPreviewPolicy({ origin: "live", ...bad });
+    assert.equal(blocked.mode, "blocked");
+    const ev = evaluateCitationPreview({
+      citation: liveChunk,
+      policy: blocked,
+      isLoading: false,
+    });
+    assert.equal(ev.status, "unverified");
+    assertAllConsumersBlocked(ev);
+  }
 });
 
-test("ambiguous citation resolution preserves original citations array indices", () => {
+test("HTTP 200 with only verified/generation/file_id or unproven content stays fail-closed", () => {
+  const chunkCit = makeChunkCitation();
+  const tabCit = makeTabularCitation();
+  const policy = decideCitationPreviewPolicy({
+    origin: "historical",
+    messageId: "hist-msg-200",
+    citationIndex: 0,
+  });
+
+  // 200 carrying only verified + generation + file_id
+  const metadataOnly200 = evaluateCitationPreview({
+    citation: chunkCit,
+    policy,
+    isLoading: false,
+    responseTargetKey: policy.targetKey,
+    data: {
+      verified: true,
+      generation: "gen-99",
+      file_id: chunkCit.file_id,
+    },
+  });
+  assert.equal(metadataOnly200.status, "unverified");
+  assert.match(metadataOnly200.bannerTitle, /tạm không khả dụng/i);
+  assertAllConsumersBlocked(metadataOnly200);
+
+  // Even 200 carrying content/page_image_url/tabular_preview stays disabled while contract is unproven
+  const payloadWithMedia200 = evaluateCitationPreview({
+    citation: tabCit,
+    policy,
+    isLoading: false,
+    responseTargetKey: policy.targetKey,
+    data: {
+      verified: true,
+      generation: "gen-99",
+      file_id: tabCit.file_id,
+      content: "UNPROVEN_CONTENT",
+      page_image_url: "/api/vault/pages/file-alpha/3",
+      tabular_preview: {
+        file_id: tabCit.file_id,
+        sheet_name: "Sheet1",
+        table_name: "t1",
+        highlight_row: 2,
+        columns: ["row_index"],
+        rows: [{ row_index: 2 }],
+      },
+    },
+  });
+  assert.equal(payloadWithMedia200.status, "unverified");
+  assertAllConsumersBlocked(payloadWithMedia200);
+});
+
+test("401, 404, 409, loading, and network error all keep chunk/table/image/excerpt blocked", () => {
+  const cit = makeChunkCitation();
+  const policy = decideCitationPreviewPolicy({
+    origin: "historical",
+    messageId: "hist-msg-err",
+    citationIndex: 0,
+  });
+
+  const loadingEval = evaluateCitationPreview({
+    citation: cit,
+    policy,
+    isLoading: true,
+  });
+  assert.equal(loadingEval.status, "verifying");
+  assertAllConsumersBlocked(loadingEval);
+
+  const authEval = evaluateCitationPreview({
+    citation: cit,
+    policy,
+    isLoading: false,
+    responseTargetKey: policy.targetKey,
+    error: new ApiError("Unauthorized", 401),
+  });
+  assert.equal(authEval.status, "auth_required");
+  assert.equal(authEval.bannerKind, "error");
+  assertAllConsumersBlocked(authEval);
+
+  const notFoundEval = evaluateCitationPreview({
+    citation: cit,
+    policy,
+    isLoading: false,
+    responseTargetKey: policy.targetKey,
+    error: new ApiError("Not Found", 404),
+  });
+  assert.equal(notFoundEval.status, "unverified");
+  assert.equal(notFoundEval.bannerKind, "warning");
+  assertAllConsumersBlocked(notFoundEval);
+
+  const conflictEval = evaluateCitationPreview({
+    citation: cit,
+    policy,
+    isLoading: false,
+    responseTargetKey: policy.targetKey,
+    error: new ApiError(
+      "Không thể xác minh phiên bản nguồn của trích dẫn này; bản xem trước không khả dụng.",
+      409,
+      "historical_citation_unverified"
+    ),
+  });
+  assert.equal(conflictEval.status, "unverified");
+  assert.match(conflictEval.bannerDetail, /Không thể xác minh/);
+  assertAllConsumersBlocked(conflictEval);
+
+  const networkEval = evaluateCitationPreview({
+    citation: cit,
+    policy,
+    isLoading: false,
+    responseTargetKey: policy.targetKey,
+    error: new TypeError("Failed to fetch"),
+  });
+  assert.equal(networkEval.status, "unverified");
+  assertAllConsumersBlocked(networkEval);
+});
+
+test("resolve paths preserve original indices and reject missing or out-of-range indices", () => {
   const c0 = makeChunkCitation({ chunk_id: 10, label: "A | Trang 1" });
-  const c1 = makeChunkCitation({ chunk_id: 11, label: "B | Trang 2" });
+  const c1 = makeTabularCitation({ chunk_id: -1, label: "B | Sheet1, Row 2" });
   const c2 = makeChunkCitation({ chunk_id: 12, label: "A | Trang 5" });
   const original = [c0, c1, c2];
 
   const mapped = mapResolvedIndicesForInspector(original, [0, 2], [c0, c2]);
-  assert.equal(mapped.citations.length, 2);
   assert.deepEqual(mapped.sourceIndices, [0, 2]);
   assert.equal(
     resolveInspectorSourceIndex({ sourceIndices: mapped.sourceIndices, index: 1, citationsLength: 2 }),
     2
   );
 
-  // Malformed indices never guess position 0/1
+  // If BE returns mismatched or invalid indices, FE never guesses 0/1 -> target becomes blocked
   const badMapped = mapResolvedIndicesForInspector(original, [99], [c0, c2]);
   assert.deepEqual(badMapped.sourceIndices, [-1, -1]);
+  const idx = resolveInspectorSourceIndex({
+    sourceIndices: badMapped.sourceIndices,
+    index: 0,
+    citationsLength: 2,
+  });
+  assert.equal(idx, null);
   assert.equal(
-    resolveInspectorSourceIndex({
-      sourceIndices: badMapped.sourceIndices,
-      index: 0,
-      citationsLength: 2,
-    }),
-    null
+    decideCitationPreviewPolicy({ origin: "historical", messageId: "m1", citationIndex: idx }).mode,
+    "blocked"
   );
 });
 
-test("evaluateHistoricalPreview blocks chunk, tabular, page image, and stored excerpt on 409, 404, 401, loading, and unverified 200", () => {
-  const cit = makeChunkCitation();
+test("switching citations quickly aborts stale in-flight requests and ignores stale target responses", async () => {
+  const cit0 = makeChunkCitation({ chunk_id: 1, label: "A | Trang 1" });
+  const cit1 = makeTabularCitation({ chunk_id: -1, label: "B | Sheet1, Row 2" });
+  const policy0 = decideCitationPreviewPolicy({ messageId: "m1", citationIndex: 0 });
+  const policy1 = decideCitationPreviewPolicy({ messageId: "m1", citationIndex: 1 });
 
-  const loadingEval = evaluateHistoricalPreview({
-    citation: cit,
-    hasValidTarget: true,
-    isLoading: true,
-  });
-  assert.equal(loadingEval.status, "historical_loading");
-  assert.equal(loadingEval.allowChunkPreview, false);
-  assert.equal(loadingEval.allowTabularPreview, false);
-  assert.equal(loadingEval.allowPageImagePreview, false);
-  assert.equal(loadingEval.allowStoredContentPreview, false);
-  assert.equal(loadingEval.resolvedPageImageUrl, null);
-  assert.equal(loadingEval.resolvedContent, null);
-
-  const err409 = new ApiError(
-    "Không thể xác minh phiên bản nguồn của trích dẫn này; bản xem trước không khả dụng.",
-    409,
-    "historical_citation_unverified"
-  );
-  const eval409 = evaluateHistoricalPreview({
-    citation: cit,
-    hasValidTarget: true,
+  // Target key mismatch guard ignores stale response from citation 0 when viewing citation 1
+  const staleDuringSwitch = evaluateCitationPreview({
+    citation: cit1,
+    policy: policy1,
     isLoading: false,
-    error: err409,
+    responseTargetKey: buildCitationTargetKey("m1", 0),
+    data: { verified: true, generation: "gen-old", file_id: cit0.file_id, content: "STALE" },
   });
-  assert.equal(eval409.status, "historical_unverified");
-  assert.equal(eval409.allowChunkPreview, false);
-  assert.equal(eval409.allowTabularPreview, false);
-  assert.equal(eval409.allowPageImagePreview, false);
-  assert.equal(eval409.allowStoredContentPreview, false);
-  assert.equal(eval409.resolvedContent, null);
-  assert.equal(eval409.resolvedPageImageUrl, null);
-  assert.equal(eval409.resolvedTabularPreview, null);
+  assert.equal(staleDuringSwitch.status, "verifying");
+  assertAllConsumersBlocked(staleDuringSwitch);
 
-  // 404 when server lacks historical route MUST NOT fall back to live or stored content
-  const eval404 = evaluateHistoricalPreview({
-    citation: cit,
-    hasValidTarget: true,
-    isLoading: false,
-    error: new ApiError("Not Found", 404),
-  });
-  assert.equal(eval404.status, "historical_unverified");
-  assert.equal(eval404.allowChunkPreview, false);
-  assert.equal(eval404.allowPageImagePreview, false);
-  assert.equal(eval404.allowStoredContentPreview, false);
+  // Real async fetch AbortSignal race between slow citation 0 and fast citation 1
+  const originalFetch = globalThis.fetch;
+  const abortedUrls = [];
+  try {
+    globalThis.fetch = (url, init) =>
+      new Promise((resolve, reject) => {
+        const signal = init?.signal;
+        if (String(url).endsWith("/0/preview")) {
+          if (signal?.aborted) {
+            abortedUrls.push(String(url));
+            reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+            return;
+          }
+          signal?.addEventListener("abort", () => {
+            abortedUrls.push(String(url));
+            reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+          });
+          // Never resolves unless aborted to simulate slow in-flight request
+          return;
+        }
+        resolve(
+          new Response(
+            JSON.stringify({
+              detail:
+                "Không thể xác minh phiên bản nguồn của trích dẫn này; bản xem trước không khả dụng.",
+              error_code: "historical_citation_unverified",
+            }),
+            { status: 409, headers: { "Content-Type": "application/json" } }
+          )
+        );
+      });
 
-  const eval401 = evaluateHistoricalPreview({
-    citation: cit,
-    hasValidTarget: true,
-    isLoading: false,
-    error: new ApiError("Unauthorized", 401),
-  });
-  assert.equal(eval401.status, "historical_auth_required");
-  assert.equal(eval401.allowChunkPreview, false);
-  assert.equal(eval401.allowPageImagePreview, false);
-  assert.equal(eval401.allowStoredContentPreview, false);
+    const ac0 = new AbortController();
+    const ac1 = new AbortController();
 
-  // Even a 200 payload missing explicit verified+generation or mismatched file_id stays fail-closed
-  const evalFake200 = evaluateHistoricalPreview({
-    citation: cit,
-    hasValidTarget: true,
-    isLoading: false,
-    data: { verified: false, generation: "gen-1", content: "leaked" },
-  });
-  assert.equal(evalFake200.status, "historical_unverified");
-  assert.equal(evalFake200.resolvedContent, null);
+    const p0 = myragApi.getHistoricalCitationPreview("m1", 0, { signal: ac0.signal });
+    // User switches rapidly to citation 1 before citation 0 settles
+    ac0.abort();
+    const p1 = myragApi.getHistoricalCitationPreview("m1", 1, { signal: ac1.signal });
 
-  const evalMismatch200 = evaluateHistoricalPreview({
-    citation: cit,
-    hasValidTarget: true,
-    isLoading: false,
-    data: { verified: true, generation: "gen-2", file_id: "other-file", content: "wrong file" },
-  });
-  assert.equal(evalMismatch200.status, "historical_unverified");
-  assert.equal(evalMismatch200.resolvedContent, null);
-
-  // Valid verified 200 contract unlocks only server-supplied verified fields
-  const evalVerified200 = evaluateHistoricalPreview({
-    citation: cit,
-    hasValidTarget: true,
-    isLoading: false,
-    data: {
-      verified: true,
-      generation: "gen-42",
-      file_id: "file-alpha",
-      content: "Verified snapshot content",
-      page_image_url: "/api/vault/pages/file-alpha/3?gen=gen-42",
-    },
-  });
-  assert.equal(evalVerified200.status, "historical_verified");
-  assert.equal(evalVerified200.verifiedGeneration, "gen-42");
-  assert.equal(evalVerified200.allowChunkPreview, true);
-  assert.equal(evalVerified200.allowPageImagePreview, true);
-  assert.equal(evalVerified200.resolvedContent, "Verified snapshot content");
-  assert.equal(evalVerified200.resolvedPageImageUrl, "/api/vault/pages/file-alpha/3?gen=gen-42");
+    await assert.rejects(p0, (err) => err?.name === "AbortError");
+    await assert.rejects(
+      p1,
+      (err) =>
+        err instanceof ApiError &&
+        err.status === 409 &&
+        isHistoricalCitationUnverifiedError(err)
+    );
+    assert.equal(abortedUrls.length, 1);
+    assert.match(abortedUrls[0], /\/historical-citations\/m1\/0\/preview$/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
-test("evaluateLivePreview keeps compatible live behavior while blocking reused-ID mismatches and errors", () => {
-  const chunkCit = makeChunkCitation();
-  const okLive = evaluateLivePreview({
-    citation: chunkCit,
-    isChunkCitation: true,
-    chunkDetail: {
-      id: 42,
-      file_id: "file-alpha",
-      rel_path: "docs/TaiLieuA.pdf",
-      title: "TaiLieuA.pdf",
-      collection: "docs",
-      chunk_index: 0,
-      content: "Live chunk content",
-      token_count: 10,
-      page_start: 3,
-      page_end: 3,
-      section_path: "Muc 1",
-      line_start: null,
-      line_end: null,
-      page_image_url: "/api/vault/pages/file-alpha/3",
-    },
-    chunkLoading: false,
-    isTabularCitation: false,
-    tabularLoading: false,
-  });
-  assert.equal(okLive.status, "live_unverified_identity");
-  assert.equal(okLive.allowChunkPreview, true);
-  assert.equal(okLive.allowPageImagePreview, true);
-  assert.equal(okLive.resolvedContent, "Live chunk content");
+test("resolveCitation forwards AbortSignal and rejects cleanly when aborted on navigation", async () => {
+  const originalFetch = globalThis.fetch;
+  let sawAbort = false;
+  try {
+    globalThis.fetch = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          sawAbort = true;
+          reject(Object.assign(new Error("Aborted"), { name: "AbortError" }));
+        });
+      });
 
-  // Reused chunk_id pointing to a different file_id MUST fail closed
-  const reusedChunk = evaluateLivePreview({
-    citation: chunkCit,
-    isChunkCitation: true,
-    chunkDetail: {
-      id: 42,
-      file_id: "file-OTHER",
-      rel_path: "docs/Other.pdf",
-      title: "Other.pdf",
-      collection: "docs",
-      chunk_index: 0,
-      content: "Wrong file content",
-      token_count: 10,
-      page_start: 1,
-      page_end: 1,
-      section_path: "",
-      line_start: null,
-      line_end: null,
-      page_image_url: "/api/vault/pages/file-OTHER/1",
-    },
-    chunkLoading: false,
-    isTabularCitation: false,
-    tabularLoading: false,
-  });
-  assert.equal(reusedChunk.status, "live_mismatch_blocked");
-  assert.equal(reusedChunk.allowChunkPreview, false);
-  assert.equal(reusedChunk.allowPageImagePreview, false);
-  assert.equal(reusedChunk.allowStoredContentPreview, false);
-  assert.equal(reusedChunk.resolvedPageImageUrl, null);
-  assert.equal(reusedChunk.resolvedContent, null);
-
-  // Deleted or broken chunk lookup MUST NOT silently fall back to citation.page_image_url
-  const brokenChunk = evaluateLivePreview({
-    citation: chunkCit,
-    isChunkCitation: true,
-    chunkLoading: false,
-    chunkError: new ApiError("Chunk 42 not found", 404),
-    isTabularCitation: false,
-    tabularLoading: false,
-  });
-  assert.equal(brokenChunk.status, "live_error");
-  assert.equal(brokenChunk.allowPageImagePreview, false);
-  assert.equal(brokenChunk.resolvedPageImageUrl, null);
-  assert.equal(brokenChunk.resolvedContent, null);
-
-  // Tabular mismatch on reused file_id/sheet_name blocks table rendering
-  const tabCit = makeTabularCitation();
-  const mismatchTab = evaluateLivePreview({
-    citation: tabCit,
-    isChunkCitation: false,
-    chunkLoading: false,
-    isTabularCitation: true,
-    tabularPreview: {
-      file_id: "file-xlsx",
-      sheet_name: "WrongSheet",
-      table_name: "t_wrong",
-      highlight_row: 2,
-      columns: ["row_index", "a"],
-      rows: [{ row_index: 2, a: "tampered" }],
-    },
-    tabularLoading: false,
-  });
-  assert.equal(mismatchTab.status, "live_mismatch_blocked");
-  assert.equal(mismatchTab.allowTabularPreview, false);
-  assert.equal(mismatchTab.resolvedTabularPreview, null);
+    const ac = new AbortController();
+    const req = myragApi.resolveCitation("TaiLieuA.pdf | Trang 3", [makeChunkCitation()], {
+      signal: ac.signal,
+    });
+    ac.abort();
+    await assert.rejects(req, (err) => err?.name === "AbortError");
+    assert.equal(sawAbort, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

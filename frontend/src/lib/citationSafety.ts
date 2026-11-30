@@ -1,35 +1,37 @@
 import type {
-  ChunkDetailResponse,
   CitationItem,
   HistoricalCitationPreviewResponse,
   TabularPreviewResponse,
 } from "@/lib/api";
 
+/**
+ * Contract flag: keeps 200 historical/live preview unlocking disabled until BE+FE
+ * prove an end-to-end generation + content digest verification contract.
+ */
+export const VERIFIED_PREVIEW_CONTRACT_PROVEN = false;
+
 export type CitationOrigin = "live" | "historical";
 
 export type CitationPreviewStatus =
-  | "live_unverified_identity"
-  | "live_mismatch_blocked"
-  | "live_error"
-  | "historical_loading"
-  | "historical_verified"
-  | "historical_unverified"
-  | "historical_auth_required";
+  | "verifying"
+  | "unverified"
+  | "auth_required";
 
 export interface CitationInspectorState {
   messageId: string | null;
   origin: CitationOrigin;
   citations: CitationItem[];
-  /** Parallel 0-based indices into the persisted message's original `citations` array; `-1` when unknown. */
+  /** Parallel 0-based indices into the message's original `citations` array; `-1` when unknown. */
   sourceIndices: number[];
   index: number;
   ambiguityNotice?: string | null;
 }
 
 export interface CitationPreviewPolicy {
-  mode: "live" | "historical" | "blocked";
+  mode: "verify_via_historical_endpoint" | "blocked";
   historicalMessageId: string | null;
   historicalCitationIndex: number | null;
+  targetKey: string | null;
   blockReason: string;
 }
 
@@ -39,7 +41,7 @@ export interface CitationPreviewEvaluation {
   allowTabularPreview: boolean;
   allowPageImagePreview: boolean;
   allowStoredContentPreview: boolean;
-  bannerKind: "none" | "info" | "warning" | "error";
+  bannerKind: "info" | "warning" | "error";
   bannerTitle: string;
   bannerDetail: string;
   resolvedContent: string | null;
@@ -48,25 +50,28 @@ export interface CitationPreviewEvaluation {
   verifiedGeneration: string | null;
 }
 
-export const DEFAULT_UNVERIFIED_HISTORICAL_DETAIL =
-  "Không thể xác minh phiên bản nguồn của trích dẫn này; bản xem trước không khả dụng.";
+export const PREVIEW_TEMPORARILY_UNAVAILABLE_TITLE =
+  "Bản xem trước tạm không khả dụng";
+
+export const DEFAULT_UNVERIFIED_PREVIEW_DETAIL =
+  "Không thể chứng minh trích dẫn gắn đúng phiên bản (generation) và nội dung gốc; bản xem trước đoạn trích, bảng và ảnh trang tạm không khả dụng.";
 
 export const FAIL_CLOSED_UNVERIFIED_EVALUATION: CitationPreviewEvaluation = {
-  status: "historical_unverified",
+  status: "unverified",
   allowChunkPreview: false,
   allowTabularPreview: false,
   allowPageImagePreview: false,
   allowStoredContentPreview: false,
   bannerKind: "warning",
-  bannerTitle: "Không xác minh được nguồn trích dẫn lịch sử",
-  bannerDetail: DEFAULT_UNVERIFIED_HISTORICAL_DETAIL,
+  bannerTitle: PREVIEW_TEMPORARILY_UNAVAILABLE_TITLE,
+  bannerDetail: DEFAULT_UNVERIFIED_PREVIEW_DETAIL,
   resolvedContent: null,
   resolvedPageImageUrl: null,
   resolvedTabularPreview: null,
   verifiedGeneration: null,
 };
 
-export function hasValidHistoricalCitationTarget(
+export function hasValidCitationTarget(
   messageId: string | null | undefined,
   citationIndex: number | null | undefined
 ): boolean {
@@ -77,6 +82,14 @@ export function hasValidHistoricalCitationTarget(
     Number.isInteger(citationIndex) &&
     citationIndex >= 0
   );
+}
+
+export function buildCitationTargetKey(
+  messageId: string | null | undefined,
+  citationIndex: number | null | undefined
+): string | null {
+  if (!hasValidCitationTarget(messageId, citationIndex)) return null;
+  return `${messageId!.trim()}::${citationIndex}`;
 }
 
 export function resolveInspectorSourceIndex(state: {
@@ -115,38 +128,22 @@ export function mapResolvedIndicesForInspector(
   };
 }
 
-export function isLiveTurnMessageEligible(params: {
-  messageId: string | null | undefined;
-  liveTurnTokens: Record<string, string>;
-  currentGenerationToken: string;
-  hasPendingVaultChanges: boolean;
-}): boolean {
-  if (params.hasPendingVaultChanges) return false;
-  if (typeof params.messageId !== "string" || !params.messageId.trim()) return false;
-  const recordedToken = params.liveTurnTokens[params.messageId];
-  return typeof recordedToken === "string" && recordedToken === params.currentGenerationToken;
-}
-
+/**
+ * Both live and historical citations fail closed until generation + content proof exists.
+ * Neither client-side session tokens nor matching chunk/file IDs may unlock preview endpoints.
+ */
 export function decideCitationPreviewPolicy(params: {
-  origin: CitationOrigin | null | undefined;
+  origin?: CitationOrigin | null;
   messageId: string | null | undefined;
   citationIndex: number | null | undefined;
-  isLiveEligible: boolean;
 }): CitationPreviewPolicy {
-  if (params.origin === "live" && params.isLiveEligible) {
+  const targetKey = buildCitationTargetKey(params.messageId, params.citationIndex);
+  if (targetKey) {
     return {
-      mode: "live",
-      historicalMessageId: null,
-      historicalCitationIndex: null,
-      blockReason: "",
-    };
-  }
-
-  if (hasValidHistoricalCitationTarget(params.messageId, params.citationIndex)) {
-    return {
-      mode: "historical",
+      mode: "verify_via_historical_endpoint",
       historicalMessageId: params.messageId!.trim(),
       historicalCitationIndex: params.citationIndex!,
+      targetKey,
       blockReason: "",
     };
   }
@@ -155,8 +152,9 @@ export function decideCitationPreviewPolicy(params: {
     mode: "blocked",
     historicalMessageId: null,
     historicalCitationIndex: null,
+    targetKey: null,
     blockReason:
-      "Thiếu mã tin nhắn hoặc vị trí trích dẫn gốc đáng tin cậy; bản xem trước bị khóa mặc định.",
+      "Thiếu mã tin nhắn hoặc vị trí trích dẫn gốc đáng tin cậy; bản xem trước tạm không khả dụng.",
   };
 }
 
@@ -164,21 +162,25 @@ export function extractApiErrorInfo(err: unknown): {
   status: number | null;
   errorCode: string | null;
   message: string;
+  isAborted: boolean;
 } {
   if (!err || typeof err !== "object") {
     return {
       status: null,
       errorCode: null,
       message: typeof err === "string" ? err : "",
+      isAborted: false,
     };
   }
   const record = err as {
+    name?: unknown;
     status?: unknown;
     errorCode?: unknown;
     error_code?: unknown;
     message?: unknown;
     detail?: unknown;
   };
+  const isAborted = record.name === "AbortError";
   const status = typeof record.status === "number" ? record.status : null;
   const rawCode =
     typeof record.errorCode === "string"
@@ -197,37 +199,41 @@ export function extractApiErrorInfo(err: unknown): {
     status,
     errorCode,
     message: rawMessage.trim(),
+    isAborted,
   };
 }
 
-export function evaluateHistoricalPreview(params: {
+export function evaluateCitationPreview(params: {
   citation: CitationItem;
-  hasValidTarget: boolean;
-  blockReason?: string;
+  policy: CitationPreviewPolicy;
   isLoading: boolean;
+  responseTargetKey?: string | null;
   data?: HistoricalCitationPreviewResponse | null;
   error?: unknown;
 }): CitationPreviewEvaluation {
-  if (!params.hasValidTarget) {
+  if (params.policy.mode === "blocked" || !params.policy.targetKey) {
     return {
       ...FAIL_CLOSED_UNVERIFIED_EVALUATION,
-      bannerDetail:
-        params.blockReason?.trim() ||
-        "Thiếu mã tin nhắn hoặc vị trí trích dẫn gốc đáng tin cậy; bản xem trước bị khóa mặc định.",
+      bannerDetail: params.policy.blockReason || DEFAULT_UNVERIFIED_PREVIEW_DETAIL,
     };
   }
 
-  if (params.isLoading) {
+  const hasStaleResponse =
+    params.responseTargetKey !== undefined &&
+    params.responseTargetKey !== null &&
+    params.responseTargetKey !== params.policy.targetKey;
+
+  if (params.isLoading || hasStaleResponse) {
     return {
-      status: "historical_loading",
+      status: "verifying",
       allowChunkPreview: false,
       allowTabularPreview: false,
       allowPageImagePreview: false,
       allowStoredContentPreview: false,
       bannerKind: "info",
-      bannerTitle: "Đang kiểm tra xác minh nguồn trích dẫn lịch sử…",
+      bannerTitle: "Đang kiểm tra xác minh nguồn trích dẫn…",
       bannerDetail:
-        "Hệ thống đang đối chiếu phiên bản và nội dung gốc trước khi hiển thị bản xem trước.",
+        "Bản xem trước được giữ khóa trong lúc đối chiếu bằng chứng phiên bản và nội dung với máy chủ.",
       resolvedContent: null,
       resolvedPageImageUrl: null,
       resolvedTabularPreview: null,
@@ -237,9 +243,15 @@ export function evaluateHistoricalPreview(params: {
 
   if (params.error) {
     const info = extractApiErrorInfo(params.error);
+    if (info.isAborted) {
+      return {
+        ...FAIL_CLOSED_UNVERIFIED_EVALUATION,
+        bannerDetail: "Yêu cầu kiểm tra trích dẫn đã bị hủy khi chuyển nguồn; bản xem trước tạm không khả dụng.",
+      };
+    }
     if (info.status === 401) {
       return {
-        status: "historical_auth_required",
+        status: "auth_required",
         allowChunkPreview: false,
         allowTabularPreview: false,
         allowPageImagePreview: false,
@@ -247,7 +259,7 @@ export function evaluateHistoricalPreview(params: {
         bannerKind: "error",
         bannerTitle: "Cần xác thực để kiểm tra nguồn trích dẫn",
         bannerDetail:
-          "Vui lòng nhập mật khẩu truy cập trong Cài đặt rồi mở lại trích dẫn này; bản xem trước đang bị khóa.",
+          "Vui lòng nhập mật khẩu truy cập trong Cài đặt rồi mở lại trích dẫn này; bản xem trước tạm không khả dụng.",
         resolvedContent: null,
         resolvedPageImageUrl: null,
         resolvedTabularPreview: null,
@@ -259,8 +271,8 @@ export function evaluateHistoricalPreview(params: {
       info.status === 409 && info.message
         ? info.message
         : info.status === 404
-          ? "Máy chủ chưa hỗ trợ xác minh thế hệ cho trích dẫn lịch sử; bản xem trước bị khóa để tránh hiển thị nhầm phiên bản."
-          : DEFAULT_UNVERIFIED_HISTORICAL_DETAIL;
+          ? "Máy chủ chưa hỗ trợ xác minh generation và nội dung cho trích dẫn này; bản xem trước tạm không khả dụng."
+          : DEFAULT_UNVERIFIED_PREVIEW_DETAIL;
 
     return {
       ...FAIL_CLOSED_UNVERIFIED_EVALUATION,
@@ -268,159 +280,15 @@ export function evaluateHistoricalPreview(params: {
     };
   }
 
-  const data = params.data;
-  const verifiedGen =
-    typeof data?.generation === "string" && data.generation.trim() ? data.generation.trim() : null;
-  const fileMatches =
-    !data?.file_id || !params.citation.file_id || data.file_id === params.citation.file_id;
-  const hasExplicitVerification = Boolean(data && data.verified === true && verifiedGen && fileMatches);
-
-  if (!hasExplicitVerification || !data) {
+  if (!VERIFIED_PREVIEW_CONTRACT_PROVEN) {
+    // Response 200 with only verified/generation/file_id (or unproven content) MUST NOT unlock preview.
     return {
       ...FAIL_CLOSED_UNVERIFIED_EVALUATION,
-      bannerDetail:
-        data?.reason?.trim() ||
-        "Phản hồi máy chủ không đủ bằng chứng gắn generation và nội dung; bản xem trước bị khóa.",
+      bannerDetail: params.data
+        ? "Phản hồi 200 từ máy chủ chưa kèm bằng chứng hợp lệ gắn generation và nội dung đã được kiểm chứng; bản xem trước tạm không khả dụng."
+        : DEFAULT_UNVERIFIED_PREVIEW_DETAIL,
     };
   }
 
-  const resolvedContent =
-    typeof data.content === "string" && data.content.trim().length > 0 ? data.content : null;
-  const resolvedPageImageUrl =
-    typeof data.page_image_url === "string" && data.page_image_url.trim().length > 0
-      ? data.page_image_url
-      : null;
-  const resolvedTabularPreview = data.tabular_preview ?? null;
-
-  return {
-    status: "historical_verified",
-    allowChunkPreview: resolvedContent !== null,
-    allowTabularPreview: resolvedTabularPreview !== null,
-    allowPageImagePreview: resolvedPageImageUrl !== null,
-    allowStoredContentPreview: false,
-    bannerKind: "none",
-    bannerTitle: "",
-    bannerDetail: "",
-    resolvedContent,
-    resolvedPageImageUrl,
-    resolvedTabularPreview,
-    verifiedGeneration: verifiedGen,
-  };
-}
-
-export function evaluateLivePreview(params: {
-  citation: CitationItem;
-  isChunkCitation: boolean;
-  chunkDetail?: ChunkDetailResponse | null;
-  chunkLoading: boolean;
-  chunkError?: unknown;
-  isTabularCitation: boolean;
-  tabularPreview?: TabularPreviewResponse | null;
-  tabularLoading: boolean;
-  tabularError?: unknown;
-}): CitationPreviewEvaluation {
-  const {
-    citation,
-    isChunkCitation,
-    chunkDetail,
-    chunkLoading,
-    chunkError,
-    isTabularCitation,
-    tabularPreview,
-    tabularLoading,
-    tabularError,
-  } = params;
-
-  if (
-    isChunkCitation &&
-    chunkDetail &&
-    (chunkDetail.id !== citation.chunk_id || chunkDetail.file_id !== citation.file_id)
-  ) {
-    return {
-      status: "live_mismatch_blocked",
-      allowChunkPreview: false,
-      allowTabularPreview: false,
-      allowPageImagePreview: false,
-      allowStoredContentPreview: false,
-      bannerKind: "warning",
-      bannerTitle: "Phát hiện lệch định danh nguồn trong chỉ mục",
-      bannerDetail:
-        "Đoạn trích trả về từ chỉ mục không khớp tệp hoặc chunk của câu trả lời này; bản xem trước đã bị khóa.",
-      resolvedContent: null,
-      resolvedPageImageUrl: null,
-      resolvedTabularPreview: null,
-      verifiedGeneration: null,
-    };
-  }
-
-  if (
-    isTabularCitation &&
-    tabularPreview &&
-    (tabularPreview.file_id !== citation.file_id ||
-      (citation.sheet_name && tabularPreview.sheet_name !== citation.sheet_name))
-  ) {
-    return {
-      status: "live_mismatch_blocked",
-      allowChunkPreview: false,
-      allowTabularPreview: false,
-      allowPageImagePreview: false,
-      allowStoredContentPreview: false,
-      bannerKind: "warning",
-      bannerTitle: "Phát hiện lệch bảng dữ liệu trong chỉ mục",
-      bannerDetail:
-        "Bảng xem trước không khớp tệp hoặc trang tính của câu trả lời này; bản xem trước đã bị khóa.",
-      resolvedContent: null,
-      resolvedPageImageUrl: null,
-      resolvedTabularPreview: null,
-      verifiedGeneration: null,
-    };
-  }
-
-  if ((isChunkCitation && chunkError) || (isTabularCitation && tabularError)) {
-    const info = extractApiErrorInfo(chunkError ?? tabularError);
-    return {
-      status: "live_error",
-      allowChunkPreview: false,
-      allowTabularPreview: false,
-      allowPageImagePreview: false,
-      allowStoredContentPreview: false,
-      bannerKind: info.status === 401 ? "error" : "warning",
-      bannerTitle:
-        info.status === 401
-          ? "Cần xác thực để tải bản xem trước"
-          : "Không thể tải bản xem trước từ chỉ mục hiện tại",
-      bannerDetail:
-        info.status === 401
-          ? "Vui lòng kiểm tra mật khẩu truy cập trong Cài đặt."
-          : info.message ||
-            "Nguồn trong chỉ mục có thể đã thay đổi hoặc bị xóa sau lượt trả lời; không tự hiển thị bản thay thế.",
-      resolvedContent: null,
-      resolvedPageImageUrl: null,
-      resolvedTabularPreview: null,
-      verifiedGeneration: null,
-    };
-  }
-
-  const resolvedContent = chunkDetail?.content || citation.content || citation.excerpt || null;
-  const resolvedPageImageUrl = isChunkCitation
-    ? chunkLoading
-      ? null
-      : (chunkDetail?.page_image_url ?? citation.page_image_url ?? null)
-    : (citation.page_image_url ?? null);
-
-  return {
-    status: "live_unverified_identity",
-    allowChunkPreview: isChunkCitation && !chunkLoading,
-    allowTabularPreview: isTabularCitation && !tabularLoading && Boolean(tabularPreview),
-    allowPageImagePreview: resolvedPageImageUrl !== null,
-    allowStoredContentPreview: resolvedContent !== null,
-    bannerKind: "info",
-    bannerTitle: "Xem trước từ chỉ mục hiện tại",
-    bannerDetail:
-      "Nội dung đọc theo chỉ mục đang mở trong phiên này (chưa khóa cứng generation lịch sử).",
-    resolvedContent,
-    resolvedPageImageUrl,
-    resolvedTabularPreview: tabularPreview ?? null,
-    verifiedGeneration: null,
-  };
+  return FAIL_CLOSED_UNVERIFIED_EVALUATION;
 }

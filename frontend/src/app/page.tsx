@@ -33,9 +33,8 @@ import {
 import {
   type CitationInspectorState,
   decideCitationPreviewPolicy,
-  evaluateHistoricalPreview,
-  evaluateLivePreview,
-  isLiveTurnMessageEligible,
+  evaluateCitationPreview,
+  extractApiErrorInfo,
   mapResolvedIndicesForInspector,
   resolveInspectorSourceIndex,
 } from "@/lib/citationSafety";
@@ -45,10 +44,8 @@ export default function HomePage() {
   const [manualSessionId, setManualSessionId] = useState<string | null>(null);
   const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
   const [inspectorState, setInspectorState] = useState<CitationInspectorState | null>(null);
-  const [liveTurnTokens, setLiveTurnTokens] = useState<Record<string, string>>({});
-  const [manualMutationVersion, setManualMutationVersion] = useState(0);
-  const latestGenerationTokenRef = useRef("");
   const resolveSeqRef = useRef(0);
+  const resolveAbortRef = useRef<AbortController | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("basic");
   const [memoriesOpen, setMemoriesOpen] = useState(false);
@@ -214,77 +211,21 @@ export default function HomePage() {
     },
   });
 
-  const lastCompletedSyncKey =
-    syncStatus && syncStatus.status !== "running"
-      ? `${syncStatus.job_id}:${syncStatus.updated_at}`
-      : "";
-  const currentGenerationToken = `${inspection?.generation ?? ""}|${inspection?.last_sync_at ?? ""}|${lastCompletedSyncKey}|${manualMutationVersion}`;
-  const hasPendingVaultChanges = (inspection?.pending_changes ?? 0) > 0;
-
-  useEffect(() => {
-    latestGenerationTokenRef.current = currentGenerationToken;
-  }, [currentGenerationToken]);
-
-  const isSelectedLiveEligible = isLiveTurnMessageEligible({
-    messageId: inspectorState?.messageId,
-    liveTurnTokens,
-    currentGenerationToken,
-    hasPendingVaultChanges,
-  });
+  const cancelPendingCitationRequests = useCallback(() => {
+    resolveSeqRef.current += 1;
+    resolveAbortRef.current?.abort();
+    resolveAbortRef.current = null;
+    void queryClient.cancelQueries({ queryKey: ["historical-citation-preview"] });
+  }, [queryClient]);
 
   const previewPolicy = decideCitationPreviewPolicy({
     origin: inspectorState?.origin,
     messageId: inspectorState?.messageId,
     citationIndex: selectedSourceIndex,
-    isLiveEligible: isSelectedLiveEligible,
-  });
-
-  const isChunkCitation =
-    previewPolicy.mode === "live" &&
-    Boolean(selectedCitation) &&
-    selectedCitation?.source_type !== "tabular" &&
-    (selectedCitation?.chunk_id ?? 0) > 0;
-
-  const {
-    data: chunkDetail,
-    isLoading: isChunkDetailLoading,
-    error: chunkDetailError,
-  } = useQuery({
-    queryKey: ["chunk-detail", selectedCitation?.chunk_id],
-    queryFn: () => myragApi.getChunkDetail(selectedCitation!.chunk_id),
-    enabled: isChunkCitation,
-    retry: false,
-  });
-
-  const isTabularCitation =
-    previewPolicy.mode === "live" &&
-    selectedCitation?.source_type === "tabular" &&
-    Boolean(selectedCitation.file_id) &&
-    Boolean(selectedCitation.sheet_name);
-
-  const {
-    data: tabularPreview,
-    isLoading: isTabularPreviewLoading,
-    error: tabularPreviewError,
-  } = useQuery({
-    queryKey: [
-      "tabular-preview",
-      selectedCitation?.file_id,
-      selectedCitation?.sheet_name,
-      selectedCitation?.row_index,
-    ],
-    queryFn: () =>
-      myragApi.getTabularPreview(
-        selectedCitation!.file_id,
-        selectedCitation!.sheet_name!,
-        selectedCitation!.row_index ?? 1
-      ),
-    enabled: isTabularCitation,
-    retry: false,
   });
 
   const {
-    data: historicalPreviewData,
+    data: historicalPreviewResult,
     isLoading: isHistoricalPreviewLoading,
     error: historicalPreviewError,
   } = useQuery({
@@ -293,40 +234,31 @@ export default function HomePage() {
       previewPolicy.historicalMessageId,
       previewPolicy.historicalCitationIndex,
     ],
-    queryFn: () =>
-      myragApi.getHistoricalCitationPreview(
+    queryFn: async ({ signal }) => ({
+      targetKey: previewPolicy.targetKey,
+      payload: await myragApi.getHistoricalCitationPreview(
         previewPolicy.historicalMessageId!,
-        previewPolicy.historicalCitationIndex!
+        previewPolicy.historicalCitationIndex!,
+        { signal }
       ),
+    }),
     enabled:
       Boolean(selectedCitation) &&
-      previewPolicy.mode === "historical" &&
+      previewPolicy.mode === "verify_via_historical_endpoint" &&
       previewPolicy.historicalMessageId !== null &&
       previewPolicy.historicalCitationIndex !== null,
     retry: false,
   });
 
   const citationPreviewEvaluation = selectedCitation
-    ? previewPolicy.mode === "live"
-      ? evaluateLivePreview({
-          citation: selectedCitation,
-          isChunkCitation,
-          chunkDetail,
-          chunkLoading: isChunkDetailLoading,
-          chunkError: chunkDetailError,
-          isTabularCitation,
-          tabularPreview,
-          tabularLoading: isTabularPreviewLoading,
-          tabularError: tabularPreviewError,
-        })
-      : evaluateHistoricalPreview({
-          citation: selectedCitation,
-          hasValidTarget: previewPolicy.mode === "historical",
-          blockReason: previewPolicy.blockReason,
-          isLoading: isHistoricalPreviewLoading,
-          data: historicalPreviewData,
-          error: historicalPreviewError,
-        })
+    ? evaluateCitationPreview({
+        citation: selectedCitation,
+        policy: previewPolicy,
+        isLoading: isHistoricalPreviewLoading,
+        responseTargetKey: historicalPreviewResult?.targetKey ?? null,
+        data: historicalPreviewResult?.payload,
+        error: historicalPreviewError,
+      })
     : null;
 
   useEffect(() => {
@@ -445,7 +377,6 @@ export default function HomePage() {
     mutationFn: myragApi.syncGDrive,
     retry: false,
     onSuccess: (rep) => {
-      setManualMutationVersion((v) => v + 1);
       setSyncOutcomeUnknownState(null);
       queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
       triggerInspect(false);
@@ -466,7 +397,6 @@ export default function HomePage() {
     mutationFn: myragApi.scanDocsUpdate,
     retry: false,
     onSuccess: (rep) => {
-      setManualMutationVersion((v) => v + 1);
       setSyncOutcomeUnknownState(null);
       queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
       queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
@@ -487,6 +417,7 @@ export default function HomePage() {
   const createSessionMutation = useMutation({
     mutationFn: () => myragApi.createSession([]),
     onSuccess: (session) => {
+      cancelPendingCitationRequests();
       queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       setManualSessionId(session.id);
       setInspectorState(null);
@@ -508,6 +439,7 @@ export default function HomePage() {
     onSuccess: (_, deletedId) => {
       queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       if (activeSessionId === deletedId) {
+        cancelPendingCitationRequests();
         setManualSessionId(null);
         setInspectorState(null);
       }
@@ -584,12 +516,6 @@ export default function HomePage() {
               queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
               queryClient.invalidateQueries({ queryKey: ["vault-inspection"] });
             },
-            onDone: ({ message_id }) => {
-              if (message_id) {
-                const tokenSnapshot = latestGenerationTokenRef.current;
-                setLiveTurnTokens((prev) => ({ ...prev, [message_id]: tokenSnapshot }));
-              }
-            },
             onError: (detail) => {
               toast.error(formatFriendlyError(detail), { duration: 8000 });
             },
@@ -625,17 +551,14 @@ export default function HomePage() {
 
   const handleResolveCitation = useCallback(
     async (citations: CitationItem[], label: string, messageId: string) => {
-      const seq = ++resolveSeqRef.current;
-      const origin = isLiveTurnMessageEligible({
-        messageId,
-        liveTurnTokens,
-        currentGenerationToken,
-        hasPendingVaultChanges,
-      })
-        ? "live"
-        : "historical";
+      cancelPendingCitationRequests();
+      const seq = resolveSeqRef.current;
+      const controller = new AbortController();
+      resolveAbortRef.current = controller;
       try {
-        const res = await myragApi.resolveCitation(label, citations);
+        const res = await myragApi.resolveCitation(label, citations, {
+          signal: controller.signal,
+        });
         if (seq !== resolveSeqRef.current) return;
         if (
           res.state === "resolved" &&
@@ -645,7 +568,7 @@ export default function HomePage() {
         ) {
           setInspectorState({
             messageId,
-            origin,
+            origin: "historical",
             citations,
             sourceIndices: citations.map((_, i) => i),
             index: res.primary_index,
@@ -658,7 +581,7 @@ export default function HomePage() {
           toast.warning(res.reason || "Trích dẫn có thể khớp nhiều tài liệu trong lượt này.");
           setInspectorState({
             messageId,
-            origin,
+            origin: "historical",
             citations: mapped.citations,
             sourceIndices: mapped.sourceIndices,
             index: 0,
@@ -670,11 +593,15 @@ export default function HomePage() {
         }
         toast.warning(res.reason || "Trích dẫn không khớp bằng chứng trong lượt hiện tại.");
       } catch (err) {
-        if (seq !== resolveSeqRef.current) return;
+        if (seq !== resolveSeqRef.current || extractApiErrorInfo(err).isAborted) return;
         toast.error(err instanceof Error ? err.message : "Không thể kiểm tra trích dẫn.");
+      } finally {
+        if (resolveAbortRef.current === controller) {
+          resolveAbortRef.current = null;
+        }
       }
     },
-    [currentGenerationToken, hasPendingVaultChanges, liveTurnTokens]
+    [cancelPendingCitationRequests]
   );
 
   const handleSaveSettings = async (payload: SettingsUpdatePayload) => {
@@ -832,7 +759,9 @@ export default function HomePage() {
           sessions={sessions}
           activeSessionId={activeSessionId}
           onSelectSession={(id) => {
+            cancelPendingCitationRequests();
             setManualSessionId(id);
+            setInspectorState(null);
             setMobileSidebarOpen(false);
           }}
           onNewSession={() => {
@@ -886,23 +815,17 @@ export default function HomePage() {
         isStreaming={isStreaming}
         onSendMessage={handleSendMessage}
         onStopStreaming={handleStopStreaming}
-        onSelectCitation={(cits, idx, messageId) =>
+        onSelectCitation={(cits, idx, messageId) => {
+          cancelPendingCitationRequests();
           setInspectorState({
             messageId,
-            origin: isLiveTurnMessageEligible({
-              messageId,
-              liveTurnTokens,
-              currentGenerationToken,
-              hasPendingVaultChanges,
-            })
-              ? "live"
-              : "historical",
+            origin: "historical",
             citations: cits,
             sourceIndices: cits.map((_, i) => i),
             index: idx,
             ambiguityNotice: null,
-          })
-        }
+          });
+        }}
         onResolveCitation={handleResolveCitation}
         selectedChunkId={selectedCitation?.chunk_id ?? null}
         selectedCitationRef={
@@ -919,15 +842,19 @@ export default function HomePage() {
       <CitationInspector
         citations={inspectorState?.citations ?? []}
         activeIndex={inspectorState?.index ?? 0}
-        onNavigate={(idx) =>
-          setInspectorState((prev) => (prev ? { ...prev, index: idx } : null))
-        }
+        onNavigate={(idx) => {
+          cancelPendingCitationRequests();
+          setInspectorState((prev) => (prev ? { ...prev, index: idx } : null));
+        }}
         fullContent={citationPreviewEvaluation?.resolvedContent ?? undefined}
         pageImageUrl={citationPreviewEvaluation?.resolvedPageImageUrl}
         tabularPreview={citationPreviewEvaluation?.resolvedTabularPreview}
         previewEvaluation={citationPreviewEvaluation}
         ambiguityNotice={inspectorState?.ambiguityNotice}
-        onClose={() => setInspectorState(null)}
+        onClose={() => {
+          cancelPendingCitationRequests();
+          setInspectorState(null);
+        }}
       />
 
       <MemoryDialog
@@ -962,7 +889,6 @@ export default function HomePage() {
         }}
         onResolve={async (cid, action, note) => {
           await myragApi.resolveConflict(cid, action, note);
-          setManualMutationVersion((v) => v + 1);
           await queryClient.invalidateQueries({ queryKey: ["doc-conflicts"] });
           await queryClient.invalidateQueries({ queryKey: ["vault-tree"] });
           toast.success("Đã lưu lựa chọn xử lý tài liệu");

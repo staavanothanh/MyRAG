@@ -642,7 +642,8 @@ export const myragApi = {
     ),
   getHistoricalCitationPreview: async (
     messageId: string,
-    citationIndex: number
+    citationIndex: number,
+    options?: { signal?: AbortSignal }
   ): Promise<HistoricalCitationPreviewResponse> => {
     const path = buildHistoricalCitationPreviewPath(messageId, citationIndex);
     if (!path) {
@@ -652,7 +653,7 @@ export const myragApi = {
         "historical_citation_unverified"
       );
     }
-    return apiFetch<HistoricalCitationPreviewResponse>(path);
+    return apiFetch<HistoricalCitationPreviewResponse>(path, { signal: options?.signal });
   },
   getGDriveStatus: () => apiFetch<GDriveStatusResponse>("/api/vault/gdrive/status"),
   syncGDrive: () => apiFetch<GDriveSyncResponse>("/api/vault/gdrive/sync", { method: "POST" }),
@@ -696,10 +697,15 @@ export const myragApi = {
     }),
   listMessages: (sessionId: string) =>
     apiFetch<ChatMessage[]>(`/api/chat/sessions/${sessionId}/messages`),
-  resolveCitation: (label: string, citations: CitationItem[]) =>
+  resolveCitation: (
+    label: string,
+    citations: CitationItem[],
+    options?: { signal?: AbortSignal }
+  ) =>
     apiFetch<ResolveCitationResponse>("/api/chat/resolve-citation", {
       method: "POST",
       body: JSON.stringify({ label, citations }),
+      signal: options?.signal,
     }),
   getSettings: () => apiFetch<SettingsResponse>("/api/settings"),
   updateSettings: (payload: SettingsUpdatePayload) =>
