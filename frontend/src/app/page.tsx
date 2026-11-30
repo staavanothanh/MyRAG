@@ -31,7 +31,6 @@ import {
   shouldCheckDiffOnFocus,
 } from "@/lib/knowledgeMaintenance";
 import {
-import {
   classifyStreamFailure,
   type InterruptedChatTurn,
   resolveInterruptedTurnForSession,
@@ -176,10 +175,21 @@ export default function HomePage() {
     [isInspectPending, runInspectVault]
   );
 
-  const { data: messages = [] } = useQuery({
+  const { data: messages = [], isLoading: isLoadingMessages } = useQuery({
     queryKey: ["chat-messages", activeSessionId],
     queryFn: () => myragApi.listMessages(activeSessionId!),
     enabled: Boolean(activeSessionId),
+  });
+
+  const {
+    data: unresolvedAttempts,
+    isLoading: isLoadingUnresolvedAttempts,
+    isError: unresolvedAttemptsError,
+  } = useQuery({
+    queryKey: ["unresolved-attempts", activeSessionId],
+    queryFn: () => myragApi.listUnresolvedAttempts(activeSessionId!),
+    enabled: Boolean(activeSessionId),
+    staleTime: 0,
   });
 
   const selectedCitation =
@@ -492,6 +502,7 @@ export default function HomePage() {
       const controller = new AbortController();
       abortControllerRef.current = controller;
       let sawStreamErrorToast = false;
+      let currentAttemptId: string | null = null;
 
       streamingTextRef.current = "";
       setIsStreaming(true);
@@ -512,6 +523,9 @@ export default function HomePage() {
             file_ids: selectedFileIds.length > 0 ? selectedFileIds : null,
           },
           {
+            onAttempt: ({ attempt_id }) => {
+              if (attempt_id) currentAttemptId = attempt_id;
+            },
             onStatus: (msg, phase) => {
               setStreamingStatus(msg);
               if (phase === "verifying") {
@@ -551,6 +565,7 @@ export default function HomePage() {
           sessionId: sid,
           partialText: streamingTextRef.current,
           sequence: interruptSeqRef.current,
+          attemptId: currentAttemptId,
         });
         setRecordedInterruptedTurn(interrupted);
 
@@ -568,6 +583,7 @@ export default function HomePage() {
         setStreamingText("");
         setStreamingVerification(null);
         await queryClient.invalidateQueries({ queryKey: ["chat-messages", sid] });
+        await queryClient.invalidateQueries({ queryKey: ["unresolved-attempts", sid] });
         await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       }
     },
@@ -645,6 +661,9 @@ export default function HomePage() {
     sessionId: activeSessionId,
     isStreaming,
     recordedTurn: recordedInterruptedTurn,
+    unresolvedAttempts: unresolvedAttemptsError ? undefined : unresolvedAttempts,
+    isUnresolvedAttemptsLoading: isLoadingUnresolvedAttempts,
+    isMessagesLoading: isLoadingMessages,
     messages,
     dismissedKeys: dismissedInterruptKeys,
   });
@@ -854,7 +873,13 @@ export default function HomePage() {
         interruptedTurn={activeInterruptedTurn}
         onRetryInterrupted={(retryQuery) => void handleSendMessage(retryQuery)}
         onDismissInterrupted={(key) => {
-          setDismissedInterruptKeys((prev) => ({ ...prev, [key]: true }));
+          const matchingAttemptId =
+            activeInterruptedTurn?.dismissKey === key ? activeInterruptedTurn.attemptId : null;
+          setDismissedInterruptKeys((prev) => ({
+            ...prev,
+            [key]: true,
+            ...(matchingAttemptId ? { [`attempt:${matchingAttemptId}`]: true } : {}),
+          }));
           setRecordedInterruptedTurn((prev) => (prev?.dismissKey === key ? null : prev));
         }}
         onSelectCitation={(cits, idx, messageId) => {

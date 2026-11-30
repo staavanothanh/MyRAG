@@ -1,10 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { ChatStreamInterruptedError, streamChat } from "../src/lib/api.ts";
+import { ChatStreamInterruptedError, myragApi, streamChat } from "../src/lib/api.ts";
 import {
   MANUAL_RETRY_COST_NOTICE,
   classifyStreamFailure,
+  compareParsedIsoMicros,
   getInterruptedTurnCopy,
+  hasSavedAssistantReplyForAttempt,
+  parseIsoTimestampMicros,
   resolveInterruptedTurnForSession,
 } from "../src/lib/chatInterrupted.ts";
 
@@ -224,7 +227,14 @@ test("resolveInterruptedTurnForSession scopes to active session, detects unanswe
 });
 
 test("getInterruptedTurnCopy always explains manual retry may create new request and cost", () => {
-  for (const kind of ["aborted", "stream_error", "premature_end", "network_error", "unanswered_reload"]) {
+  for (const kind of [
+    "aborted",
+    "stream_error",
+    "premature_end",
+    "network_error",
+    "unresolved_attempt",
+    "unanswered_reload",
+  ]) {
     const copy = getInterruptedTurnCopy({
       sessionId: "s1",
       query: "Q",
@@ -239,4 +249,187 @@ test("getInterruptedTurnCopy always explains manual retry may create new request
     assert.match(copy.costNotice, /request mới/i);
     assert.match(copy.costNotice, /phí/i);
   }
+});
+
+test("streamChat forwards SSE attempt event and listUnresolvedAttempts calls BE endpoint", async () => {
+  const originalFetch = globalThis.fetch;
+  const calls = [];
+  let attemptIdSeen = "";
+
+  try {
+    globalThis.fetch = async (url) => {
+      calls.push(String(url));
+      if (String(url).includes("/unresolved-attempts")) {
+        return new Response(
+          JSON.stringify([
+            {
+              id: "att-1",
+              session_id: "s1",
+              query: "Question",
+              status: "unresolved",
+              created_at: "2026-11-30T06:00:00.100000+00:00",
+              assistant_message_id: null,
+            },
+          ]),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return sseResponse([
+        'event: attempt\ndata: {"attempt_id": "att-stream-1"}\n\n',
+        'event: done\ndata: {"message_id": "m1", "abstained": false}\n\n',
+      ]);
+    };
+
+    await streamChat(
+      { session_id: "s1", query: "Q", collections: null },
+      {
+        onAttempt: ({ attempt_id }) => {
+          attemptIdSeen = attempt_id;
+        },
+      }
+    );
+    assert.equal(attemptIdSeen, "att-stream-1");
+
+    const rows = await myragApi.listUnresolvedAttempts("s1");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, "att-1");
+    assert.deepEqual(calls, ["/api/chat/stream", "/api/chat/sessions/s1/unresolved-attempts"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("unresolved-attempts drives reload state conservatively without claiming crash or provider receipt", () => {
+  const attempt = {
+    id: "att-1",
+    session_id: "s1",
+    query: "Hỏi khi mất kết nối",
+    status: "unresolved",
+    created_at: "2026-11-30T06:00:00.100000+00:00",
+    assistant_message_id: null,
+  };
+
+  // Hidden while streaming or loading
+  assert.equal(
+    resolveInterruptedTurnForSession({
+      sessionId: "s1",
+      isStreaming: true,
+      recordedTurn: null,
+      unresolvedAttempts: [attempt],
+      messages: [],
+    }),
+    null
+  );
+  assert.equal(
+    resolveInterruptedTurnForSession({
+      sessionId: "s1",
+      isStreaming: false,
+      recordedTurn: null,
+      unresolvedAttempts: [attempt],
+      isMessagesLoading: true,
+      messages: [],
+    }),
+    null
+  );
+
+  // Uses unresolved-attempts even if user message was not persisted yet
+  const fromAttempt = resolveInterruptedTurnForSession({
+    sessionId: "s1",
+    isStreaming: false,
+    recordedTurn: null,
+    unresolvedAttempts: [attempt],
+    messages: [],
+  });
+  assert.equal(fromAttempt?.reasonKind, "unresolved_attempt");
+  assert.equal(fromAttempt?.query, "Hỏi khi mất kết nối");
+  assert.equal(fromAttempt?.attemptId, "att-1");
+  assert.doesNotMatch(fromAttempt?.detail ?? "", /đã sập|crash/i);
+  assert.match(fromAttempt?.detail ?? "", /Không thể chắc chắn/i);
+
+  // Empty unresolved-attempts suppresses fallback warning after reload
+  assert.equal(
+    resolveInterruptedTurnForSession({
+      sessionId: "s1",
+      isStreaming: false,
+      recordedTurn: null,
+      unresolvedAttempts: [],
+      messages: [{ id: "u1", role: "user", content: "Hỏi" }],
+    }),
+    null
+  );
+
+  // Dismissing attempt keeps it hidden
+  assert.equal(
+    resolveInterruptedTurnForSession({
+      sessionId: "s1",
+      isStreaming: false,
+      recordedTurn: null,
+      unresolvedAttempts: [attempt],
+      messages: [],
+      dismissedKeys: { "attempt:att-1": true },
+    }),
+    null
+  );
+});
+
+test("saved assistant reply suppresses false alert even on crash-after or sub-millisecond ordering", () => {
+  const t1 = parseIsoTimestampMicros("2026-11-30T06:00:00.100100+00:00");
+  const t2 = parseIsoTimestampMicros("2026-11-30T06:00:00.100500+00:00");
+  assert.ok(t1 && t2 && compareParsedIsoMicros(t2, t1) > 0);
+
+  const attempt = {
+    id: "att-after",
+    session_id: "s1",
+    query: "Question",
+    status: "unresolved",
+    created_at: "2026-11-30T06:00:00.100100+00:00",
+    assistant_message_id: null,
+  };
+
+  // Crash after saving assistant message (same millisecond, later microsecond) -> proven saved, no warning
+  const savedAfterCrash = [
+    {
+      id: "u1",
+      role: "user",
+      content: "Question",
+      created_at: "2026-11-30T06:00:00.100200+00:00",
+    },
+    {
+      id: "a1",
+      role: "assistant",
+      content: "fake answer",
+      created_at: "2026-11-30T06:00:00.100500+00:00",
+    },
+  ];
+  assert.equal(hasSavedAssistantReplyForAttempt(attempt, savedAfterCrash), true);
+  assert.equal(
+    resolveInterruptedTurnForSession({
+      sessionId: "s1",
+      isStreaming: false,
+      recordedTurn: null,
+      unresolvedAttempts: [attempt],
+      messages: savedAfterCrash,
+    }),
+    null
+  );
+
+  // Newer attempt created AFTER earlier turn's assistant (same millisecond, later microsecond) -> still unresolved!
+  const newerAttempt = {
+    id: "att-new",
+    session_id: "s1",
+    query: "Follow-up",
+    status: "unresolved",
+    created_at: "2026-11-30T06:00:00.100900+00:00",
+    assistant_message_id: null,
+  };
+  assert.equal(hasSavedAssistantReplyForAttempt(newerAttempt, savedAfterCrash), false);
+  const shown = resolveInterruptedTurnForSession({
+    sessionId: "s1",
+    isStreaming: false,
+    recordedTurn: null,
+    unresolvedAttempts: [attempt, newerAttempt],
+    messages: savedAfterCrash,
+  });
+  assert.equal(shown?.attemptId, "att-new");
+  assert.equal(shown?.query, "Follow-up");
 });

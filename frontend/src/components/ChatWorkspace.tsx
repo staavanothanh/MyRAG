@@ -858,6 +858,14 @@ export function ChatWorkspace({
                   <div className="space-y-1 min-w-0">
                     <div className="font-semibold text-sm text-foreground">{copy.title}</div>
                     <p className="text-muted-foreground leading-snug">{interruptedTurn.detail}</p>
+                    {interruptedTurn.reasonKind === "unresolved_attempt" && (
+                      <p
+                        data-testid="interrupted-attempt-query"
+                        className="text-xs text-foreground/90 font-medium break-words line-clamp-2 pt-0.5"
+                      >
+                        Câu hỏi: &ldquo;{interruptedTurn.query}&rdquo;
+                      </p>
+                    )}
                   </div>
                 </div>
                 {onDismissInterrupted && (

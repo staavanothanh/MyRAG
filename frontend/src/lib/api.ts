@@ -275,6 +275,15 @@ export interface ChatMessage {
   created_at: string;
 }
 
+export interface UnresolvedChatAttempt {
+  id: string;
+  session_id: string;
+  query: string;
+  status: "unresolved";
+  created_at: string;
+  assistant_message_id: string | null;
+}
+
 export interface S1Thresholds {
   injection: number;
   relevance: number;
@@ -696,7 +705,11 @@ export const myragApi = {
       body: JSON.stringify({ title }),
     }),
   listMessages: (sessionId: string) =>
-    apiFetch<ChatMessage[]>(`/api/chat/sessions/${sessionId}/messages`),
+    apiFetch<ChatMessage[]>(`/api/chat/sessions/${encodeURIComponent(sessionId)}/messages`),
+  listUnresolvedAttempts: (sessionId: string) =>
+    apiFetch<UnresolvedChatAttempt[]>(
+      `/api/chat/sessions/${encodeURIComponent(sessionId)}/unresolved-attempts`
+    ),
   resolveCitation: (
     label: string,
     citations: CitationItem[],
@@ -742,6 +755,7 @@ export class ChatStreamInterruptedError extends Error {
 }
 
 export interface StreamHandlers {
+  onAttempt?: (payload: { attempt_id: string }) => void;
   onStatus?: (message: string, phase?: string) => void;
   onToken?: (text: string) => void;
   onCitations?: (citations: CitationItem[]) => void;
@@ -804,7 +818,9 @@ export async function streamChat(
     if (dataLines.length === 0) return;
     const raw = dataLines.join("\n");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (eventName === "status") {
+    if (eventName === "attempt") {
+      handlers.onAttempt?.({ attempt_id: String(parsed.attempt_id ?? "") });
+    } else if (eventName === "status") {
       handlers.onStatus?.(
         String(parsed.message ?? ""),
         parsed.phase ? String(parsed.phase) : undefined
