@@ -4,10 +4,8 @@ import { ChatStreamInterruptedError, myragApi, streamChat } from "../src/lib/api
 import {
   MANUAL_RETRY_COST_NOTICE,
   classifyStreamFailure,
-  compareParsedIsoMicros,
   getInterruptedTurnCopy,
-  hasSavedAssistantReplyForAttempt,
-  parseIsoTimestampMicros,
+  hasReliableAttemptAnswerLink,
   resolveInterruptedTurnForSession,
 } from "../src/lib/chatInterrupted.ts";
 
@@ -372,64 +370,91 @@ test("unresolved-attempts drives reload state conservatively without claiming cr
   );
 });
 
-test("saved assistant reply suppresses false alert even on crash-after or sub-millisecond ordering", () => {
-  const t1 = parseIsoTimestampMicros("2026-11-30T06:00:00.100100+00:00");
-  const t2 = parseIsoTimestampMicros("2026-11-30T06:00:00.100500+00:00");
-  assert.ok(t1 && t2 && compareParsedIsoMicros(t2, t1) > 0);
-
-  const attempt = {
-    id: "att-after",
+test("never hides unresolved attempt A when later turn B has an assistant answer or on timestamp alone", () => {
+  const attemptA = {
+    id: "att-A",
     session_id: "s1",
-    query: "Question",
+    query: "Câu hỏi A chưa hoàn tất",
     status: "unresolved",
     created_at: "2026-11-30T06:00:00.100100+00:00",
     assistant_message_id: null,
   };
 
-  // Crash after saving assistant message (same millisecond, later microsecond) -> proven saved, no warning
+  // Turn B completed AFTER attempt A started, with an assistant message whose timestamp > attemptA.created_at
+  const messagesWithTurnB = [
+    {
+      id: "uA",
+      role: "user",
+      content: "Câu hỏi A chưa hoàn tất",
+      created_at: "2026-11-30T06:00:00.100200+00:00",
+    },
+    {
+      id: "uB",
+      role: "user",
+      content: "Câu hỏi B",
+      created_at: "2026-11-30T06:01:00.000000+00:00",
+    },
+    {
+      id: "aB",
+      role: "assistant",
+      content: "Câu trả lời cho B",
+      created_at: "2026-11-30T06:01:05.000000+00:00",
+    },
+  ];
+
+  assert.equal(hasReliableAttemptAnswerLink(attemptA, messagesWithTurnB), false);
+  const resolvedWithB = resolveInterruptedTurnForSession({
+    sessionId: "s1",
+    isStreaming: false,
+    recordedTurn: null,
+    unresolvedAttempts: [attemptA],
+    messages: messagesWithTurnB,
+  });
+  assert.equal(resolvedWithB?.reasonKind, "unresolved_attempt");
+  assert.equal(resolvedWithB?.attemptId, "att-A");
+  assert.equal(resolvedWithB?.query, "Câu hỏi A chưa hoàn tất");
+
+  // Crash after saving assistant message (assistant_message_id still null) -> conservative warning kept
   const savedAfterCrash = [
     {
       id: "u1",
       role: "user",
-      content: "Question",
+      content: "Câu hỏi A chưa hoàn tất",
       created_at: "2026-11-30T06:00:00.100200+00:00",
     },
     {
       id: "a1",
       role: "assistant",
-      content: "fake answer",
+      content: "Đáp án đã lưu trước khi crash",
       created_at: "2026-11-30T06:00:00.100500+00:00",
     },
   ];
-  assert.equal(hasSavedAssistantReplyForAttempt(attempt, savedAfterCrash), true);
+  assert.equal(hasReliableAttemptAnswerLink(attemptA, savedAfterCrash), false);
+  const resolvedCrashAfter = resolveInterruptedTurnForSession({
+    sessionId: "s1",
+    isStreaming: false,
+    recordedTurn: null,
+    unresolvedAttempts: [attemptA],
+    messages: savedAfterCrash,
+  });
+  assert.equal(resolvedCrashAfter?.reasonKind, "unresolved_attempt");
+  assert.equal(resolvedCrashAfter?.attemptId, "att-A");
+
+  // Only a direct assistant_message_id pointing to a persisted assistant message hides the alert
+  const linkedAttempt = { ...attemptA, id: "att-linked", assistant_message_id: "a1" };
+  assert.equal(hasReliableAttemptAnswerLink(linkedAttempt, savedAfterCrash), true);
   assert.equal(
     resolveInterruptedTurnForSession({
       sessionId: "s1",
       isStreaming: false,
       recordedTurn: null,
-      unresolvedAttempts: [attempt],
+      unresolvedAttempts: [linkedAttempt],
       messages: savedAfterCrash,
     }),
     null
   );
 
-  // Newer attempt created AFTER earlier turn's assistant (same millisecond, later microsecond) -> still unresolved!
-  const newerAttempt = {
-    id: "att-new",
-    session_id: "s1",
-    query: "Follow-up",
-    status: "unresolved",
-    created_at: "2026-11-30T06:00:00.100900+00:00",
-    assistant_message_id: null,
-  };
-  assert.equal(hasSavedAssistantReplyForAttempt(newerAttempt, savedAfterCrash), false);
-  const shown = resolveInterruptedTurnForSession({
-    sessionId: "s1",
-    isStreaming: false,
-    recordedTurn: null,
-    unresolvedAttempts: [attempt, newerAttempt],
-    messages: savedAfterCrash,
-  });
-  assert.equal(shown?.attemptId, "att-new");
-  assert.equal(shown?.query, "Follow-up");
+  // Dangling or non-assistant assistant_message_id does not suppress warning
+  const danglingAttempt = { ...attemptA, id: "att-dangling", assistant_message_id: "u1" };
+  assert.equal(hasReliableAttemptAnswerLink(danglingAttempt, savedAfterCrash), false);
 });

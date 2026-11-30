@@ -29,61 +29,30 @@ export interface InterruptedTurnCopy {
 export const MANUAL_RETRY_COST_NOTICE =
   "Hệ thống không tự gửi lại câu hỏi. Thử lại thủ công sẽ tạo một request mới đến mô hình AI và có thể phát sinh thêm phí hoặc lượt sử dụng mới.";
 
-export interface ParsedIsoMicros {
-  sec: number;
-  micros: number;
-}
-
 /**
- * Parse an ISO-8601 timestamp into UTC integer seconds + microseconds so fast
- * consecutive operations within the same millisecond remain strictly ordered.
+ * Only treat an attempt as proven answered when the backend provides a direct
+ * `assistant_message_id` link to a persisted assistant message.
+ * Never infer completion from timestamps or another turn's assistant message.
  */
-export function parseIsoTimestampMicros(
-  iso: string | null | undefined
-): ParsedIsoMicros | null {
-  if (!iso || typeof iso !== "string") return null;
-  const trimmed = iso.trim();
-  if (!trimmed) return null;
-  const ms = Date.parse(trimmed);
-  if (!Number.isFinite(ms)) return null;
-
-  const fracMatch = /\.(\d+)(?:Z|[+-]\d{2}:?\d{2})?$/i.exec(trimmed);
-  const fracMicros = fracMatch ? Number(fracMatch[1].padEnd(6, "0").slice(0, 6)) : 0;
-  return {
-    sec: Math.floor(ms / 1000),
-    micros: fracMicros,
-  };
-}
-
-export function compareParsedIsoMicros(a: ParsedIsoMicros, b: ParsedIsoMicros): number {
-  if (a.sec !== b.sec) return a.sec < b.sec ? -1 : 1;
-  if (a.micros !== b.micros) return a.micros < b.micros ? -1 : 1;
-  return 0;
-}
-
-/**
- * Return true only when we can prove from persisted session messages that an
- * assistant reply was saved at or after the unresolved attempt started.
- */
-export function hasSavedAssistantReplyForAttempt(
-  attempt: Pick<UnresolvedChatAttempt, "created_at" | "assistant_message_id">,
-  messages: (Pick<ChatMessage, "id" | "role" | "content"> & { created_at?: string })[]
+export function hasReliableAttemptAnswerLink(
+  attempt: Pick<UnresolvedChatAttempt, "assistant_message_id">,
+  messages: Pick<ChatMessage, "id" | "role">[]
 ): boolean {
-  if (
-    attempt.assistant_message_id &&
-    messages.some((m) => m.role === "assistant" && m.id === attempt.assistant_message_id)
-  ) {
-    return true;
+  const linkedId =
+    typeof attempt.assistant_message_id === "string"
+      ? attempt.assistant_message_id.trim()
+      : "";
+  if (!linkedId) return false;
+  return messages.some((m) => m.role === "assistant" && m.id === linkedId);
+}
+
+function compareIsoDesc(a: string, b: string): number {
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) {
+    return tb - ta;
   }
-  if (messages.length === 0) return false;
-  const last = messages[messages.length - 1];
-  if (!last || last.role !== "assistant") return false;
-
-  const attemptTs = parseIsoTimestampMicros(attempt.created_at);
-  const replyTs = parseIsoTimestampMicros(last.created_at);
-  if (attemptTs === null || replyTs === null) return false;
-
-  return compareParsedIsoMicros(replyTs, attemptTs) >= 0;
+  return String(b).localeCompare(String(a));
 }
 
 export function classifyStreamFailure(params: {
@@ -150,7 +119,7 @@ export function resolveInterruptedTurnForSession(params: {
   unresolvedAttempts?: UnresolvedChatAttempt[] | null;
   isUnresolvedAttemptsLoading?: boolean;
   isMessagesLoading?: boolean;
-  messages: (Pick<ChatMessage, "id" | "role" | "content"> & { created_at?: string })[];
+  messages: Pick<ChatMessage, "id" | "role" | "content">[];
   dismissedKeys?: Record<string, boolean>;
 }): InterruptedChatTurn | null {
   const {
@@ -176,7 +145,7 @@ export function resolveInterruptedTurnForSession(params: {
       recordedTurn.attemptId && Array.isArray(unresolvedAttempts)
         ? unresolvedAttempts.find((a) => a.id === recordedTurn.attemptId)
         : undefined;
-    if (matchingAttempt && hasSavedAssistantReplyForAttempt(matchingAttempt, messages)) {
+    if (matchingAttempt && hasReliableAttemptAnswerLink(matchingAttempt, messages)) {
       return null;
     }
     return recordedTurn;
@@ -193,17 +162,11 @@ export function resolveInterruptedTurnForSession(params: {
           a.session_id === sessionId &&
           a.status === "unresolved" &&
           typeof a.query === "string" &&
-          a.query.trim().length > 0
+          a.query.trim().length > 0 &&
+          !hasReliableAttemptAnswerLink(a, messages)
       )
       .slice()
-      .sort((a, b) => {
-        const ta = parseIsoTimestampMicros(a.created_at);
-        const tb = parseIsoTimestampMicros(b.created_at);
-        if (ta !== null && tb !== null) {
-          return compareParsedIsoMicros(tb, ta);
-        }
-        return String(b.created_at).localeCompare(String(a.created_at));
-      });
+      .sort((a, b) => compareIsoDesc(a.created_at, b.created_at));
 
     const latestAttempt = candidates[0];
     if (!latestAttempt) return null;
@@ -213,16 +176,12 @@ export function resolveInterruptedTurnForSession(params: {
       return null;
     }
 
-    if (hasSavedAssistantReplyForAttempt(latestAttempt, messages)) {
-      return null;
-    }
-
     return {
       sessionId,
       query: latestAttempt.query.trim(),
       reasonKind: "unresolved_attempt",
       detail:
-        "Yêu cầu này hiện ở trạng thái chưa xác nhận hoàn tất trên máy chủ (có thể vẫn đang xử lý, đã bị ngắt kết nối hoặc dừng giữa chừng). Không thể chắc chắn mô hình AI đã nhận hay xử lý yêu cầu này chưa.",
+        "Yêu cầu này hiện ở trạng thái chưa xác nhận hoàn tất trên máy chủ (có thể vẫn đang xử lý, đã bị ngắt kết nối, dừng giữa chừng, hoặc câu trả lời đã lưu nhưng chưa gắn xác nhận hoàn tất). Không thể chắc chắn mô hình AI đã nhận hay xử lý yêu cầu này chưa. Nếu phía trên đã có câu trả lời bạn cần, hãy bấm Bỏ qua.",
       partialText: "",
       dismissKey,
       attemptId: latestAttempt.id,
