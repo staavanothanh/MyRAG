@@ -19,6 +19,7 @@ htmlcov/
 
 # Local Agent workspace docs & test fixtures
 .agents/
+AGENTS.md
 
 # MyRAG local index & user vault data
 .myrag_index/
