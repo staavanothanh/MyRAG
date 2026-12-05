@@ -147,6 +147,23 @@ def _write_clean_env(dest_env: Path, *, copy_existing: bool) -> None:
     txt, n2 = re.subn(r"(?m)^MYRAG_INDEX_DIR=.*$", "MYRAG_INDEX_DIR=./.myrag_index", txt)
     if n2 == 0:
         txt += "\nMYRAG_INDEX_DIR=./.myrag_index\n"
+    example_manifest = ""
+    m_ex = re.search(
+        r"(?m)^MYRAG_UPDATE_MANIFEST_URL=(.+)$",
+        (REPO_ROOT / ".env.example").read_text(encoding="utf-8"),
+    )
+    if m_ex:
+        example_manifest = m_ex.group(1).strip()
+    if example_manifest:
+        m_cur = re.search(r"(?m)^MYRAG_UPDATE_MANIFEST_URL=(.*)$", txt)
+        if m_cur is None:
+            txt += f"\nMYRAG_UPDATE_MANIFEST_URL={example_manifest}\n"
+        elif not m_cur.group(1).strip():
+            txt = re.sub(
+                r"(?m)^MYRAG_UPDATE_MANIFEST_URL=.*$",
+                f"MYRAG_UPDATE_MANIFEST_URL={example_manifest}",
+                txt,
+            )
     dest_env.write_text(txt, encoding="utf-8")
 
 

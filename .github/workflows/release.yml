@@ -1,0 +1,62 @@
+name: Release MyRAG Patch
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0)"
+        required: true
+      notes:
+        description: "Release notes (Vietnamese/English)"
+        required: false
+        default: "Cập nhật tính năng và sửa lỗi"
+
+permissions:
+  contents: write
+
+jobs:
+  build-patch:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Resolve tag and build patch archive
+        shell: pwsh
+        run: |
+          $tag = "${{ github.event.inputs.tag }}"
+          if (-not $tag) { $tag = "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart("v", "V")
+          $notes = "${{ github.event.inputs.notes }}"
+          if (-not $notes) { $notes = "Phiên bản $tag" }
+          $dlUrl = "https://github.com/${{ github.repository }}/releases/download/$tag/MyRAG-Patch-$ver.zip"
+          python scripts/build_portable.py --patch-only --out-dir dist --notes "$notes" --download-url "$dlUrl"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          name: MyRAG ${{ github.event.inputs.tag || github.ref_name }}
+          body: ${{ github.event.inputs.notes || 'Bản cập nhật tự động cho MyRAG Portable.' }}
+          files: |
+            dist/MyRAG-Patch-*.zip
+            dist/version.json
