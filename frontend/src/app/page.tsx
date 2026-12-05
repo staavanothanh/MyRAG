@@ -113,6 +113,19 @@ export default function HomePage() {
     queryFn: myragApi.getSettings,
   });
 
+  const { data: systemVersion } = useQuery({
+    queryKey: ["system-version"],
+    queryFn: myragApi.getSystemVersion,
+  });
+
+  const { data: backgroundUpdateCheck } = useQuery({
+    queryKey: ["system-update-check"],
+    queryFn: myragApi.checkSystemUpdate,
+    enabled: Boolean(systemVersion?.manifest_configured),
+    staleTime: 1000 * 60 * 30,
+    retry: false,
+  });
+
   const { data: securityPosture } = useQuery({
     queryKey: ["security-posture"],
     queryFn: myragApi.getSecurityPosture,
@@ -868,6 +881,9 @@ export default function HomePage() {
             setSettingsInitialTab("basic");
             setSettingsOpen(true);
           }}
+          hasAppUpdate={Boolean(
+            backgroundUpdateCheck?.update_available || systemVersion?.pending_update
+          )}
           onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
           onToggleDesktopSidebar={() => setDesktopSidebarOpen((prev) => !prev)}
         />
@@ -1025,6 +1041,12 @@ export default function HomePage() {
         onTokenSaved={() => {
           toast.success("Đã lưu mật khẩu phiên truy cập");
           queryClient.invalidateQueries();
+        }}
+        systemVersion={systemVersion}
+        initialUpdateCheck={backgroundUpdateCheck}
+        onUpdateStateChanged={() => {
+          void queryClient.invalidateQueries({ queryKey: ["system-version"] });
+          void queryClient.invalidateQueries({ queryKey: ["system-update-check"] });
         }}
       />
 

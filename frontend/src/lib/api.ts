@@ -421,6 +421,39 @@ export interface CalibrationApplyResponse {
   message: string;
 }
 
+export interface PendingUpdateInfo {
+  version: string;
+  notes: string;
+  sha256: string;
+  staged_at: string;
+  source: string;
+  files_count: number;
+}
+
+export interface SystemVersionResponse {
+  current_version: string;
+  manifest_configured: boolean;
+  is_portable: boolean;
+  pending_update: PendingUpdateInfo | null;
+}
+
+export interface SystemUpdateCheckResponse {
+  current_version: string;
+  manifest_configured: boolean;
+  latest_version: string;
+  update_available: boolean;
+  notes: string;
+  download_url: string;
+  sha256: string;
+  published_at: string;
+}
+
+export interface SystemUpdateRestartResponse {
+  restarting: boolean;
+  portable: boolean;
+  message: string;
+}
+
 export interface DocumentTreeNodeItem {
   node_id: string;
   title: string;
@@ -548,6 +581,34 @@ export function buildHistoricalCitationPreviewPath(
   return `/api/vault/historical-citations/${encodeURIComponent(cleanId)}/${citationIndex}/preview`;
 }
 
+async function parseErrorResponse(res: Response): Promise<ApiError> {
+  let msg = `HTTP ${res.status}`;
+  let errorCode: string | null = null;
+  try {
+    const errBody = (await res.json()) as { detail?: unknown; error_code?: string };
+    if (typeof errBody.detail === "string" && errBody.detail.trim()) {
+      msg = errBody.detail;
+    } else if (Array.isArray(errBody.detail) && errBody.detail.length > 0) {
+      const parts = errBody.detail
+        .map((item) => {
+          if (typeof item === "string") return item;
+          if (item && typeof item === "object" && "msg" in item) {
+            return String((item as { msg?: unknown }).msg ?? "");
+          }
+          return JSON.stringify(item);
+        })
+        .filter(Boolean);
+      if (parts.length > 0) msg = parts.join("; ");
+    }
+    if (typeof errBody.error_code === "string" && errBody.error_code.trim()) {
+      errorCode = errBody.error_code.trim();
+    }
+  } catch {
+    // ignore non-json error body
+  }
+  return new ApiError(msg, res.status, errorCode);
+}
+
 async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -557,31 +618,7 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     },
   });
   if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    let errorCode: string | null = null;
-    try {
-      const errBody = (await res.json()) as { detail?: unknown; error_code?: string };
-      if (typeof errBody.detail === "string" && errBody.detail.trim()) {
-        msg = errBody.detail;
-      } else if (Array.isArray(errBody.detail) && errBody.detail.length > 0) {
-        const parts = errBody.detail
-          .map((item) => {
-            if (typeof item === "string") return item;
-            if (item && typeof item === "object" && "msg" in item) {
-              return String((item as { msg?: unknown }).msg ?? "");
-            }
-            return JSON.stringify(item);
-          })
-          .filter(Boolean);
-        if (parts.length > 0) msg = parts.join("; ");
-      }
-      if (typeof errBody.error_code === "string" && errBody.error_code.trim()) {
-        errorCode = errBody.error_code.trim();
-      }
-    } catch {
-      // ignore non-json error body
-    }
-    throw new ApiError(msg, res.status, errorCode);
+    throw await parseErrorResponse(res);
   }
   if (res.status === 204) {
     return undefined as T;
@@ -881,6 +918,31 @@ export const myragApi = {
     }),
   getDocumentTree: (fileId: string) =>
     apiFetch<DocumentTreeResponse>(`/api/vault/trees/${encodeURIComponent(fileId)}`),
+  getHealth: () => apiFetch<{ status: string }>("/api/health"),
+  getSystemVersion: () => apiFetch<SystemVersionResponse>("/api/system/version"),
+  checkSystemUpdate: () =>
+    apiFetch<SystemUpdateCheckResponse>("/api/system/update/check", { method: "POST" }),
+  stageSystemUpdate: (expectedVersion?: string) =>
+    apiFetch<PendingUpdateInfo>("/api/system/update/stage", {
+      method: "POST",
+      body: JSON.stringify({ expected_version: expectedVersion ?? null }),
+    }),
+  uploadSystemUpdate: async (file: File): Promise<PendingUpdateInfo> => {
+    const res = await fetch("/api/system/update/upload", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/zip",
+        ...buildAuthHeaders(),
+      },
+      body: file,
+    });
+    if (!res.ok) {
+      throw await parseErrorResponse(res);
+    }
+    return (await res.json()) as PendingUpdateInfo;
+  },
+  restartForUpdate: () =>
+    apiFetch<SystemUpdateRestartResponse>("/api/system/update/restart", { method: "POST" }),
 };
 
 export type ChatStreamInterruptionKind =

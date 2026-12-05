@@ -47,6 +47,8 @@ class MyRAGSettings(BaseSettings):
     # Local Vault & Index paths
     myrag_vault_dir: Path = Field(default=Path("./data/vault"), alias="MYRAG_VAULT_DIR")
     myrag_index_dir: Path = Field(default=Path("./.myrag_index"), alias="MYRAG_INDEX_DIR")
+    myrag_app_root: Path | None = Field(default=None, alias="MYRAG_APP_ROOT")
+    myrag_update_manifest_url: str = Field(default="", alias="MYRAG_UPDATE_MANIFEST_URL")
 
     # Chunking & Phase 0 calibrated System One thresholds
     myrag_chunk_size: int = Field(default=900, alias="MYRAG_CHUNK_SIZE")

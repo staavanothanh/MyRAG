@@ -377,3 +377,40 @@ class TelemetrySummaryResponse(BaseModel):
 class CalibrationApplyResponse(BaseModel):
     applied_thresholds: S1ThresholdsSchema
     message: str
+
+
+class PendingUpdateSchema(BaseModel):
+    version: str
+    notes: str = ""
+    sha256: str = ""
+    staged_at: str = ""
+    source: str = "manifest"
+    files_count: int = 0
+
+
+class SystemVersionResponse(BaseModel):
+    current_version: str
+    manifest_configured: bool
+    is_portable: bool
+    pending_update: PendingUpdateSchema | None = None
+
+
+class SystemUpdateCheckResponse(BaseModel):
+    current_version: str
+    manifest_configured: bool
+    latest_version: str = ""
+    update_available: bool = False
+    notes: str = ""
+    download_url: str = ""
+    sha256: str = ""
+    published_at: str = ""
+
+
+class SystemUpdateStageRequest(BaseModel):
+    expected_version: str | None = None
+
+
+class SystemUpdateRestartResponse(BaseModel):
+    restarting: bool
+    portable: bool
+    message: str

@@ -73,6 +73,7 @@ interface VaultSidebarProps {
   onRenameSession: (id: string, title: string) => Promise<void>;
   onDeleteSession: (id: string) => void;
   onOpenSettings: () => void;
+  hasAppUpdate?: boolean;
   onOpenQuickSwitcher?: () => void;
   onToggleDesktopSidebar?: () => void;
 }
@@ -119,6 +120,7 @@ export function VaultSidebar({
   onRenameSession,
   onDeleteSession,
   onOpenSettings,
+  hasAppUpdate = false,
   onOpenQuickSwitcher,
   onToggleDesktopSidebar,
 }: VaultSidebarProps) {
@@ -915,12 +917,15 @@ export function VaultSidebar({
           <Button
             variant="ghost"
             size="icon"
-            className="h-11 w-11 md:h-8 md:w-8 text-muted-foreground hover:text-foreground"
+            className="relative h-11 w-11 md:h-8 md:w-8 text-muted-foreground hover:text-foreground"
             onClick={onOpenSettings}
-            title="Cài đặt"
-            aria-label="Mở cài đặt"
+            title={hasAppUpdate ? "Cài đặt (Có bản cập nhật mới)" : "Cài đặt"}
+            aria-label={hasAppUpdate ? "Mở cài đặt, có bản cập nhật mới" : "Mở cài đặt"}
           >
             <Settings className="h-4 w-4" />
+            {hasAppUpdate && (
+              <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-primary ring-2 ring-sidebar" />
+            )}
           </Button>
         </div>
       </div>

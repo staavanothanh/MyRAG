@@ -1,11 +1,14 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   Copy,
+  Download,
+  RefreshCw,
   Settings as SettingsIcon,
   ShieldCheck,
   SlidersHorizontal,
+  Upload,
   Wrench,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -25,11 +28,14 @@ import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import {
   getStoredAuthToken,
+  myragApi,
   setStoredAuthToken,
   type S1Thresholds,
   type SecurityPostureResponse,
   type SettingsResponse,
   type SettingsUpdatePayload,
+  type SystemUpdateCheckResponse,
+  type SystemVersionResponse,
   type TelemetrySummaryResponse,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -48,6 +54,9 @@ interface SettingsDialogProps {
   onSave: (payload: SettingsUpdatePayload) => Promise<void>;
   onApplyCalibration: (thresholds: S1Thresholds) => Promise<void>;
   onTokenSaved?: () => void;
+  systemVersion?: SystemVersionResponse;
+  initialUpdateCheck?: SystemUpdateCheckResponse;
+  onUpdateStateChanged?: () => void;
 }
 
 const THRESHOLD_LABELS: { key: keyof S1Thresholds; label: string }[] = [
@@ -85,6 +94,9 @@ function SettingsDialogInner({
   onSave,
   onApplyCalibration,
   onTokenSaved,
+  systemVersion,
+  initialUpdateCheck,
+  onUpdateStateChanged,
 }: Omit<SettingsDialogProps, "open">) {
   const [activeTab, setActiveTab] = useState<SettingsTab>(initialTab);
   const [memoryMode, setMemoryMode] = useState<"command_only" | "suggest" | "auto">(
@@ -101,6 +113,13 @@ function SettingsDialogInner({
   const [bearerToken, setBearerToken] = useState<string>(() => getStoredAuthToken());
   const [saving, setSaving] = useState(false);
   const [calibrating, setCalibrating] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
+  const [restartingApp, setRestartingApp] = useState(false);
+  const [updateCheck, setUpdateCheck] = useState<SystemUpdateCheckResponse | undefined>(
+    initialUpdateCheck
+  );
+  const patchFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleSave = async () => {
     setSaving(true);
@@ -146,6 +165,86 @@ function SettingsDialogInner({
       toast.success("Đã sao chép đường dẫn thư mục kho");
     } catch {
       toast.error("Không thể sao chép tự động, vui lòng bôi đen để chép");
+    }
+  };
+
+  const triggerRestartAndReload = async () => {
+    setRestartingApp(true);
+    try {
+      const res = await myragApi.restartForUpdate();
+      toast.success(res.message);
+      if (!res.restarting) {
+        setRestartingApp(false);
+        onUpdateStateChanged?.();
+        return;
+      }
+      for (let attempt = 0; attempt < 45; attempt += 1) {
+        await new Promise((r) => setTimeout(r, 1000));
+        try {
+          const health = await myragApi.getHealth();
+          if (health.status === "ok") {
+            window.location.reload();
+            return;
+          }
+        } catch {
+          // Server is restarting; keep polling
+        }
+      }
+      setRestartingApp(false);
+      toast.info("Ứng dụng đang khởi động lại, bạn có thể tải lại trang sau vài giây.");
+    } catch (err) {
+      setRestartingApp(false);
+      toast.error(err instanceof Error ? err.message : "Không thể khởi động lại ứng dụng");
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await myragApi.checkSystemUpdate();
+      setUpdateCheck(res);
+      onUpdateStateChanged?.();
+      if (!res.manifest_configured) {
+        toast.info("Chưa cấu hình máy chủ cập nhật trực tuyến; bạn vẫn có thể chọn tệp .zip.");
+      } else if (res.update_available) {
+        toast.success(`Đã có phiên bản mới v${res.latest_version}`);
+      } else {
+        toast.success(`Bạn đang dùng phiên bản mới nhất (v${res.current_version})`);
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Không thể kiểm tra cập nhật");
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleDownloadAndApplyUpdate = async () => {
+    setApplyingUpdate(true);
+    try {
+      await myragApi.stageSystemUpdate(updateCheck?.latest_version);
+      onUpdateStateChanged?.();
+      await triggerRestartAndReload();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Không thể tải gói cập nhật");
+    } finally {
+      setApplyingUpdate(false);
+    }
+  };
+
+  const handleUploadPatchFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setApplyingUpdate(true);
+    try {
+      const pending = await myragApi.uploadSystemUpdate(file);
+      toast.success(`Đã chuẩn bị gói cập nhật ${pending.version} (${pending.files_count} tệp)`);
+      onUpdateStateChanged?.();
+      await triggerRestartAndReload();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Tệp cập nhật .zip không hợp lệ");
+    } finally {
+      setApplyingUpdate(false);
     }
   };
 
@@ -278,6 +377,111 @@ function SettingsDialogInner({
                   : "Chưa kết nối"}
               </Badge>
             </div>
+          </div>
+
+          <div className="space-y-2.5 rounded-md border border-border p-3 bg-muted/30">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="font-medium">Cập nhật phần mềm:</span>
+                <Badge variant="outline" className="font-mono">
+                  v{systemVersion?.current_version ?? "0.1.0"}
+                </Badge>
+                {updateCheck?.update_available && (
+                  <Badge variant="default">Có bản mới v{updateCheck.latest_version}</Badge>
+                )}
+                {systemVersion?.pending_update && (
+                  <Badge variant="secondary">
+                    Chờ áp dụng {systemVersion.pending_update.version}
+                  </Badge>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {systemVersion?.manifest_configured && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-2.5 text-xs gap-1"
+                    disabled={checkingUpdate || applyingUpdate || restartingApp}
+                    onClick={handleCheckUpdate}
+                  >
+                    <RefreshCw className={cn("h-3 w-3", checkingUpdate && "animate-spin")} />
+                    {checkingUpdate ? "Đang kiểm tra..." : "Kiểm tra bản mới"}
+                  </Button>
+                )}
+                <input
+                  ref={patchFileInputRef}
+                  type="file"
+                  accept=".zip"
+                  className="hidden"
+                  onChange={handleUploadPatchFile}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs gap-1"
+                  disabled={applyingUpdate || restartingApp}
+                  onClick={() => patchFileInputRef.current?.click()}
+                >
+                  <Upload className="h-3 w-3" />
+                  Cập nhật từ tệp .zip
+                </Button>
+              </div>
+            </div>
+
+            {updateCheck?.update_available && (
+              <div className="rounded border border-primary/30 bg-background p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-medium text-foreground">
+                    Phiên bản mới v{updateCheck.latest_version} đã sẵn sàng
+                  </span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-7 px-2.5 text-xs gap-1"
+                    disabled={applyingUpdate || restartingApp}
+                    onClick={handleDownloadAndApplyUpdate}
+                  >
+                    <Download className="h-3 w-3" />
+                    {restartingApp
+                      ? "Đang khởi động lại..."
+                      : applyingUpdate
+                        ? "Đang tải..."
+                        : "Tải & Cập nhật ngay"}
+                  </Button>
+                </div>
+                {updateCheck.notes && (
+                  <p className="text-[11px] text-muted-foreground whitespace-pre-line">
+                    {updateCheck.notes}
+                  </p>
+                )}
+              </div>
+            )}
+
+            {systemVersion?.pending_update && !updateCheck?.update_available && (
+              <div className="flex items-center justify-between gap-2 rounded border border-border bg-background p-2">
+                <span className="text-[11px] text-muted-foreground">
+                  Bản {systemVersion.pending_update.version} đã sẵn sàng (
+                  {systemVersion.pending_update.files_count} tệp).
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={restartingApp}
+                  onClick={triggerRestartAndReload}
+                >
+                  {restartingApp ? "Đang khởi động lại..." : "Áp dụng & Khởi động lại"}
+                </Button>
+              </div>
+            )}
+
+            <p className="text-[11px] text-muted-foreground">
+              {restartingApp
+                ? "Đang áp dụng bản cập nhật và khởi động lại MyRAG… trang sẽ tự tải lại sau vài giây."
+                : "Toàn bộ tài liệu (data\\vault), chỉ mục và lịch sử hội thoại luôn được giữ nguyên khi cập nhật."}
+            </p>
           </div>
         </div>
       )}

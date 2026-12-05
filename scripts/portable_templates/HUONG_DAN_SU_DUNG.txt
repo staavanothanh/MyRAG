@@ -1,0 +1,50 @@
+====================================================================
+MYRAG - HƯỚNG DẪN SỬ DỤNG NHANH (BẢN PORTABLE KHÔNG CẦN CÀI ĐẶT)
+====================================================================
+
+Phiên bản này đã đóng gói sẵn môi trường Python, Node.js và toàn bộ
+thư viện cần thiết. Máy tính Windows (64-bit) chỉ cần giải nén và
+chạy trực tiếp, không cần cài đặt thêm bất kỳ phần mềm lập trình nào.
+
+BƯỚC 1: Giải nén
+- Nhấp chuột phải vào file "MyRAG-Portable.zip" -> chọn "Extract All..."
+  (hoặc "Giải nén...") ra một thư mục bất kỳ (ví dụ: D:\MyRAG-Portable).
+- Lưu ý: KHÔNG mở chạy trực tiếp khi file vẫn đang nằm bên trong cửa sổ
+  xem trước của file .zip.
+
+BƯỚC 2: Điền API Key (chỉ cần làm 1 lần đầu tiên)
+- Mở file ".env" trong thư mục vừa giải nén bằng Notepad
+  (nhấp chuột phải vào ".env" -> Open with -> Notepad).
+- Thay 3 dòng sau bằng API Key được cung cấp:
+    LLM_API_KEY=...
+    DECISION_MODEL_API_KEY=...
+    EMBEDDING_MODEL_API_KEY=...
+- Nhấn Ctrl + S để lưu file lại.
+  (Nếu người gửi đã điền sẵn giúp bạn thì có thể bỏ qua bước này.)
+
+BƯỚC 3: Đưa tài liệu vào kho
+- Chép (copy) các file tài liệu của bạn (PDF, Word .docx, Excel
+  .xlsx/.csv, Markdown...) vào thư mục:
+    data\vault\
+
+BƯỚC 4: Khởi chạy MyRAG
+- Nhấp đúp chuột vào file: Start-MyRAG.bat
+- Chờ khoảng 5–10 giây, trình duyệt sẽ tự động mở giao diện MyRAG tại:
+    http://localhost:3000
+- Ở lần chạy đầu tiên hoặc mỗi khi vừa thêm/sửa file trong data\vault\,
+  hãy bấm nút "Đồng bộ" (Sync) trên giao diện (hoặc gõ lệnh
+  /docs-update trong khung chat) để hệ thống lập chỉ mục tài liệu.
+
+BƯỚC 5: Cập nhật phần mềm (khi có phiên bản mới)
+- Cách tự động: Mở Cài đặt (biểu tượng bánh răng ở góc dưới bên trái) ->
+  mục "Cập nhật phần mềm" -> bấm "Kiểm tra bản mới" -> "Tải & Cập nhật ngay"
+  (hoặc app sẽ tự kiểm tra khi bạn mở Start-MyRAG.bat nếu có cấu hình link).
+- Cách từ tệp .zip: Nếu người gửi cung cấp một file cập nhật nhỏ (.zip),
+  chỉ cần vào Cài đặt -> bấm "Cập nhật từ tệp .zip" -> chọn file đó.
+- Toàn bộ tài liệu trong data\vault\, chỉ mục, hội thoại và API key
+  trong .env luôn được giữ nguyên.
+
+BƯỚC 6: Tắt ứng dụng
+- Khi không sử dụng nữa, bạn chỉ cần bấm nút [X] để đóng cửa sổ màu đen
+  (Terminal) đang chạy là toàn bộ ứng dụng sẽ tự động tắt sạch sẽ.
+====================================================================

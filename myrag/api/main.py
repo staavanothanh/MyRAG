@@ -13,7 +13,7 @@ from starlette.responses import Response
 
 from myrag import __version__
 from myrag.api.dependencies import AppContainer, build_default_container
-from myrag.api.routers import chat, conflicts, health, memory, settings, telemetry, vault
+from myrag.api.routers import chat, conflicts, health, memory, settings, system, telemetry, vault
 from myrag.api.security import (
     MIN_STRONG_PASSWORD_LEN,
     CloudflareAccessVerifier,
@@ -209,6 +209,7 @@ def create_app(
     app_instance.include_router(memory.router)
     app_instance.include_router(conflicts.router)
     app_instance.include_router(settings.router)
+    app_instance.include_router(system.router)
     app_instance.include_router(telemetry.router)
     return app_instance
 
