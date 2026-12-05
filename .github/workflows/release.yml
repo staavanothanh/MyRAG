@@ -42,7 +42,11 @@ jobs:
 
       - name: Resolve tag and build patch archive
         shell: pwsh
+        env:
+          PYTHONUTF8: "1"
+          PYTHONIOENCODING: "utf-8"
         run: |
+          [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new()
           $tag = "${{ github.event.inputs.tag }}"
           if (-not $tag) { $tag = "${{ github.ref_name }}" }
           $ver = $tag.TrimStart("v", "V")
