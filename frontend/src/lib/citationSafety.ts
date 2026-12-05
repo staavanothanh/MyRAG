@@ -42,6 +42,8 @@ export interface CitationPreviewEvaluation {
   resolvedContent: string | null;
   resolvedPageImageUrl: string | null;
   resolvedTabularPreview: TabularPreviewResponse | null;
+  resolvedTotalPages?: number | null;
+  isVaultVerified?: boolean;
   verifiedGeneration: string | null;
 }
 
@@ -262,15 +264,22 @@ export function evaluateCitationPreview(params: {
   }
 
   const data = params.data;
+  const isVerified = Boolean(data?.verified);
   return fallbackEvaluation({
     resolvedContent: data?.content || citationContent,
     resolvedPageImageUrl: data?.page_image_url || params.citation.page_image_url || null,
     resolvedTabularPreview: data?.tabular_preview ?? null,
+    resolvedTotalPages: data?.total_pages ?? null,
+    isVaultVerified: isVerified,
     allowPageImagePreview: Boolean(data?.page_image_url || params.citation.page_image_url),
     allowTabularPreview: Boolean(data?.tabular_preview),
     verifiedGeneration: data?.generation ?? null,
-    bannerDetail: data
-      ? "Đang hiển thị dữ liệu hiện có để anh tự kiểm tra; trạng thái kiểm chứng vẫn được giữ nguyên."
-      : DEFAULT_UNVERIFIED_PREVIEW_DETAIL,
+    bannerKind: isVerified ? "info" : "warning",
+    bannerDetail: isVerified
+      ? "Đã xác minh khớp với tài liệu trong kho hiện tại."
+      : data
+        ? data.reason ||
+          "Đang hiển thị dữ liệu hiện có để anh tự kiểm tra; chưa xác minh trùng hoàn toàn với lúc tạo câu trả lời."
+        : DEFAULT_UNVERIFIED_PREVIEW_DETAIL,
   });
 }

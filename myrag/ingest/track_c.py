@@ -140,15 +140,30 @@ def _extract_docx(raw: bytes) -> ExtractResult:
         if style_name.startswith("heading"):
             flush()
             current_section = txt
-        section_lines.append(txt)
+            level = 2
+            for part in style_name.split():
+                if part.isdigit():
+                    level = max(1, min(4, int(part)))
+                    break
+            section_lines.append(f"{'#' * level} {txt}")
+        else:
+            section_lines.append(txt)
 
     for table in document.tables:
         rows_txt: list[str] = []
+        col_count = 0
         for row in table.rows:
-            cells = [cell.text.strip().replace("\n", " ") for cell in row.cells]
+            cells = [
+                cell.text.strip().replace("\n", " ").replace("|", "\\|")
+                for cell in row.cells
+            ]
             if any(cells):
-                rows_txt.append(" | ".join(cells))
+                col_count = max(col_count, len(cells))
+                rows_txt.append("| " + " | ".join(cells) + " |")
         if rows_txt:
+            if len(rows_txt) >= 1 and col_count >= 1:
+                sep = "| " + " | ".join("---" for _ in range(col_count)) + " |"
+                rows_txt.insert(1, sep)
             section_lines.append("\n".join(rows_txt))
 
     flush()

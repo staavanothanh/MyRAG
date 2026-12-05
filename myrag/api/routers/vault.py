@@ -1,27 +1,33 @@
 """Vault tree, sync, chunk inspection, and page/tabular preview endpoints."""
 
 import asyncio
+import mimetypes
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header, Query
 from fastapi.responses import FileResponse
 
 from myrag.api.dependencies import AppContainer, get_container
 from myrag.api.schemas import (
+    ChunkContextResponse,
     ChunkDetailResponse,
     DocumentTreeResponse,
     GDriveStatusResponse,
     GDriveSyncResponse,
+    HistoricalCitationPreviewResponse,
     KnowledgeInspectionResponse,
+    PageMetaResponse,
     SyncJobStatusResponse,
     SyncResponse,
     TabularPreviewResponse,
     VaultTreeResponse,
 )
+from myrag.db.store import StoredChunk
 from myrag.exceptions import InvalidInputError, MyRAGError, NotFoundError
 from myrag.ingest.knowledge_maintenance import KnowledgeMaintenance
 from myrag.ingest.sync_jobs import SyncJobSnapshot, VaultSyncJobManager
+from myrag.ingest.track_b_pdf import inspect_pdf_page_meta, render_single_pdf_page_png
 
 router = APIRouter(prefix="/api/vault", tags=["vault"])
 
@@ -198,16 +204,11 @@ async def sync_gdrive_mirror(
     )
 
 
-@router.get("/chunks/{chunk_id}", response_model=ChunkDetailResponse)
-async def get_chunk_detail(
-    chunk_id: int,
-    container: AppContainer = Depends(get_container),
-) -> ChunkDetailResponse:
-    """Return full chunk content and location metadata for the Citation Inspector."""
-    chunk = await container.store.get_chunk_by_id(chunk_id)
+def _chunk_to_detail(chunk: StoredChunk) -> ChunkDetailResponse:
+    is_pdf = chunk.rel_path.lower().endswith(".pdf")
     page_img_url = (
         f"/api/vault/pages/{chunk.file_id}/{chunk.page_start}"
-        if chunk.page_image_rel_path and chunk.page_start is not None
+        if chunk.page_start is not None and (chunk.page_image_rel_path or is_pdf)
         else None
     )
     return ChunkDetailResponse(
@@ -228,6 +229,46 @@ async def get_chunk_detail(
     )
 
 
+@router.get("/chunks/{chunk_id}", response_model=ChunkDetailResponse)
+async def get_chunk_detail(
+    chunk_id: int,
+    container: AppContainer = Depends(get_container),
+) -> ChunkDetailResponse:
+    """Return full chunk content and location metadata for the Citation Inspector."""
+    chunk = await container.store.get_chunk_by_id(chunk_id)
+    return _chunk_to_detail(chunk)
+
+
+@router.get("/chunks/{chunk_id}/context", response_model=ChunkContextResponse)
+async def get_chunk_context(
+    chunk_id: int,
+    radius: int = Query(default=3, ge=0, le=10),
+    center_index: int | None = Query(default=None, ge=0),
+    container: AppContainer = Depends(get_container),
+) -> ChunkContextResponse:
+    """Return neighboring chunks around `chunk_id` (or `center_index`) for document preview."""
+    target = await container.store.get_chunk_by_id(chunk_id)
+    vf = await container.store.get_vault_file(target.file_id)
+    eff_center = center_index if center_index is not None else target.chunk_index
+    chunks, total = await container.store.get_chunks_window_by_index(
+        target.file_id, eff_center, radius=radius
+    )
+    win_start = chunks[0].chunk_index if chunks else eff_center
+    win_end = chunks[-1].chunk_index if chunks else eff_center
+    return ChunkContextResponse(
+        file_id=target.file_id,
+        title=target.title,
+        rel_path=target.rel_path,
+        file_ext=str(vf.get("file_ext") or ""),
+        total_chunks=total,
+        target_chunk_id=target.id,
+        target_chunk_index=target.chunk_index,
+        window_start=win_start,
+        window_end=win_end,
+        chunks=[_chunk_to_detail(ch) for ch in chunks],
+    )
+
+
 def _resolve_cached_page_path(index_dir: Path, rel: str) -> Path | None:
     cache_root = (index_dir / "page_cache").resolve()
     target = (index_dir / rel).resolve()
@@ -236,32 +277,134 @@ def _resolve_cached_page_path(index_dir: Path, rel: str) -> Path | None:
     return target
 
 
+def _resolve_vault_file_sync(vault_dir: Path, rel_path: str) -> Path | None:
+    vault_root = vault_dir.resolve()
+    if not vault_root.is_dir():
+        return None
+    candidate = vault_root / rel_path
+    cur = vault_root
+    for part in Path(rel_path).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(vault_root) or not resolved.is_file():
+        return None
+    return resolved
+
+
+async def _resolve_vault_file_path(
+    container: AppContainer, file_id: str
+) -> tuple[dict[str, Any], Path]:
+    vf = await container.store.get_vault_file(file_id)
+    resolved = await asyncio.to_thread(
+        _resolve_vault_file_sync, container.settings.myrag_vault_dir, str(vf["rel_path"])
+    )
+    if resolved is None:
+        raise NotFoundError(f"Source file not accessible on disk for {file_id}")
+    return vf, resolved
+
+
 @router.get("/pages/{file_id}/{page_num}")
 async def get_vault_page_image(
     file_id: str,
     page_num: int,
+    width: int = Query(default=1240, ge=600, le=2400),
     container: AppContainer = Depends(get_container),
 ) -> FileResponse:
-    """Serve cached upright PNG preview of a PDF page strictly from `index_dir/page_cache`."""
-    rel = await container.store.get_page_image_rel_path(file_id, page_num)
-    target = await asyncio.to_thread(
-        _resolve_cached_page_path, container.settings.myrag_index_dir, rel
+    """Serve cached or on-demand rendered PNG preview of a PDF page."""
+    if page_num < 1:
+        raise InvalidInputError("Page number must be >= 1")
+    dpi = 210 if width >= 1500 else 150
+    if dpi == 150:
+        try:
+            rel = await container.store.get_page_image_rel_path(file_id, page_num)
+            target = await asyncio.to_thread(
+                _resolve_cached_page_path, container.settings.myrag_index_dir, rel
+            )
+            if target is not None:
+                return FileResponse(str(target), media_type="image/png")
+        except NotFoundError:
+            pass
+
+    vf, resolved = await _resolve_vault_file_path(container, file_id)
+    if str(vf.get("file_ext") or "").lower() != ".pdf":
+        raise NotFoundError(f"Page image not available for non-PDF file {file_id}")
+    raw = await asyncio.to_thread(resolved.read_bytes)
+    try:
+        rendered_path = await asyncio.to_thread(
+            render_single_pdf_page_png,
+            raw,
+            rel_path=str(vf["rel_path"]),
+            page_num=page_num,
+            index_dir=container.settings.myrag_index_dir,
+            dpi=dpi,
+        )
+    except ValueError as exc:
+        raise NotFoundError(str(exc)) from exc
+    return FileResponse(str(rendered_path), media_type="image/png")
+
+
+@router.get("/pages/{file_id}/{page_num}/meta", response_model=PageMetaResponse)
+async def get_vault_page_meta(
+    file_id: str,
+    page_num: int,
+    chunk_id: int | None = Query(default=None),
+    container: AppContainer = Depends(get_container),
+) -> PageMetaResponse:
+    """Return PDF page dimensions, total pages, and bounding boxes matching `chunk_id`."""
+    if page_num < 1:
+        raise InvalidInputError("Page number must be >= 1")
+    vf, resolved = await _resolve_vault_file_path(container, file_id)
+    if str(vf.get("file_ext") or "").lower() != ".pdf":
+        raise NotFoundError(f"PDF metadata not available for non-PDF file {file_id}")
+    snippet_text: str | None = None
+    if chunk_id is not None and chunk_id > 0:
+        try:
+            ch = await container.store.get_chunk_by_id(chunk_id)
+            if ch.file_id == file_id:
+                snippet_text = ch.content
+        except NotFoundError:
+            snippet_text = None
+    raw = await asyncio.to_thread(resolved.read_bytes)
+    try:
+        meta = await asyncio.to_thread(
+            inspect_pdf_page_meta, raw, page_num=page_num, snippet_text=snippet_text
+        )
+    except ValueError as exc:
+        raise NotFoundError(str(exc)) from exc
+    return PageMetaResponse(file_id=file_id, **meta)
+
+
+@router.get("/files/{file_id}/raw")
+async def get_vault_raw_file(
+    file_id: str,
+    download: bool = Query(default=False),
+    container: AppContainer = Depends(get_container),
+) -> FileResponse:
+    """Stream read-only original file from `MYRAG_VAULT_DIR` with path-traversal guards."""
+    vf, resolved = await _resolve_vault_file_path(container, file_id)
+    media_type, _ = mimetypes.guess_type(resolved.name)
+    disp = "attachment" if download else "inline"
+    return FileResponse(
+        str(resolved),
+        media_type=media_type or "application/octet-stream",
+        filename=resolved.name if download else None,
+        headers={"Content-Disposition": f'{disp}; filename="{resolved.name}"'},
     )
-    if target is None:
-        raise NotFoundError(f"Page image not found on disk for {file_id} p.{page_num}")
-    return FileResponse(str(target), media_type="image/png")
 
 
-@router.get("/tabular/{file_id}/{sheet_name}", response_model=TabularPreviewResponse)
-async def get_tabular_preview(
+async def _build_tabular_preview(
+    container: AppContainer,
+    *,
     file_id: str,
     sheet_name: str,
-    row_index: int = Query(default=1, ge=1),
-    radius: int = Query(default=5, ge=0, le=12),
-    container: AppContainer = Depends(get_container),
+    row_index: int,
+    radius: int,
+    target_row: int | None = None,
 ) -> TabularPreviewResponse:
-    """Return surrounding DuckDB rows around `row_index` for spreadsheet Citation Inspector."""
     sheet = await container.store.get_tabular_sheet(file_id, sheet_name)
+    available_sheets = await container.store.list_sheets_for_file(file_id)
     win = await container.tabular_store.fetch_row_window(
         sheet["table_name"], row_center=row_index, radius=radius
     )
@@ -272,14 +415,184 @@ async def get_tabular_preview(
             header = str(col_meta.get("header") or "").strip()
             if sql_name and header:
                 column_headers[sql_name] = header
+    row_contexts: dict[str, str] = {}
+    for row in win.rows:
+        r_idx = row.get("row_index")
+        p_ctx = str(row.get("parent_context") or "").strip()
+        if r_idx is not None and p_ctx:
+            row_contexts[str(r_idx)] = p_ctx
+    win_start = (
+        int(win.rows[0]["row_index"])
+        if win.rows and win.rows[0].get("row_index") is not None
+        else None
+    )
+    win_end = (
+        int(win.rows[-1]["row_index"])
+        if win.rows and win.rows[-1].get("row_index") is not None
+        else None
+    )
+    total_rows = int(sheet.get("row_count") or 0)
+    if win_end is not None and win_end > total_rows:
+        total_rows = win_end
     return TabularPreviewResponse(
         file_id=file_id,
         sheet_name=sheet_name,
         table_name=sheet["table_name"],
         highlight_row=row_index,
+        target_row=target_row if target_row is not None else row_index,
+        total_rows=total_rows,
+        window_start=win_start,
+        window_end=win_end,
+        available_sheets=available_sheets,
         columns=win.columns,
         column_headers=column_headers,
+        row_contexts=row_contexts,
         rows=win.rows,
+    )
+
+
+@router.get("/tabular/{file_id}/{sheet_name}", response_model=TabularPreviewResponse)
+async def get_tabular_preview(
+    file_id: str,
+    sheet_name: str,
+    row_index: int = Query(default=1, ge=1),
+    radius: int = Query(default=15, ge=0, le=25),
+    target_row: int | None = Query(default=None, ge=1),
+    container: AppContainer = Depends(get_container),
+) -> TabularPreviewResponse:
+    """Return surrounding DuckDB rows around `row_index` for spreadsheet Citation Inspector."""
+    return await _build_tabular_preview(
+        container,
+        file_id=file_id,
+        sheet_name=sheet_name,
+        row_index=row_index,
+        radius=radius,
+        target_row=target_row,
+    )
+
+
+@router.get(
+    "/historical-citations/{message_id}/{citation_index}/preview",
+    response_model=HistoricalCitationPreviewResponse,
+)
+async def get_historical_citation_preview(
+    message_id: str,
+    citation_index: int,
+    container: AppContainer = Depends(get_container),
+) -> HistoricalCitationPreviewResponse:
+    """Verify a stored citation against current Vault state and return best-available preview."""
+    if citation_index < 0:
+        raise InvalidInputError("citation_index must be >= 0")
+    msg = await container.store.get_message_by_id(message_id)
+    citations = msg.get("citations") or []
+    if citation_index >= len(citations):
+        raise NotFoundError(
+            f"Citation index {citation_index} out of range for message {message_id}"
+        )
+    cit = citations[citation_index]
+    file_id = str(cit.get("file_id") or "")
+    source_type = str(cit.get("source_type") or "chunk")
+    stored_content = str(cit.get("content") or cit.get("excerpt") or "") or None
+    vf = await container.store.get_vault_file_optional(file_id) if file_id else None
+
+    if vf is None or str(vf.get("lifecycle_status") or "active") != "active":
+        return HistoricalCitationPreviewResponse(
+            verified=False,
+            generation=None,
+            file_id=file_id or None,
+            chunk_id=cit.get("chunk_id"),
+            content=stored_content,
+            page_image_url=None,
+            tabular_preview=None,
+            reason="Tài liệu đã bị xóa hoặc lưu trữ khỏi kho hiện tại.",
+        )
+
+    generation = f"{str(vf['sha256'])[:12]}:{vf['indexed_at']}"
+    if source_type == "tabular":
+        sheet_name = str(cit.get("sheet_name") or "")
+        raw_row = cit.get("row_index")
+        row_idx = int(raw_row) if isinstance(raw_row, int) and raw_row >= 1 else 1
+        try:
+            tab_preview = await _build_tabular_preview(
+                container,
+                file_id=file_id,
+                sheet_name=sheet_name,
+                row_index=row_idx,
+                radius=15,
+                target_row=row_idx,
+            )
+            return HistoricalCitationPreviewResponse(
+                verified=True,
+                generation=generation,
+                file_id=file_id,
+                chunk_id=cit.get("chunk_id"),
+                content=stored_content,
+                tabular_preview=tab_preview,
+            )
+        except NotFoundError:
+            return HistoricalCitationPreviewResponse(
+                verified=False,
+                generation=generation,
+                file_id=file_id,
+                chunk_id=cit.get("chunk_id"),
+                content=stored_content,
+                tabular_preview=None,
+                reason="Trang tính hoặc dòng trích dẫn không còn khớp với kho hiện tại.",
+            )
+
+    raw_cid = cit.get("chunk_id")
+    chunk_id = int(raw_cid) if isinstance(raw_cid, int) and raw_cid > 0 else None
+    is_pdf = str(vf.get("file_ext") or "").lower() == ".pdf"
+    page_num = cit.get("page_start")
+    resolved_content = stored_content
+    resolved_page_url: str | None = (
+        f"/api/vault/pages/{file_id}/{page_num}" if is_pdf and page_num is not None else None
+    )
+    verified = False
+    reason: str | None = None
+
+    if chunk_id is not None:
+        try:
+            chunk = await container.store.get_chunk_by_id(chunk_id)
+            if chunk.file_id == file_id:
+                resolved_content = chunk.content
+                if is_pdf and chunk.page_start is not None:
+                    resolved_page_url = f"/api/vault/pages/{file_id}/{chunk.page_start}"
+                verified = (cit.get("rel_path") or chunk.rel_path) == str(vf["rel_path"])
+            else:
+                reason = "Mã chunk hiện trỏ sang tệp khác sau khi cập nhật kho."
+        except NotFoundError:
+            reason = "Đoạn trích gốc không còn tồn tại trong chỉ mục hiện tại."
+    else:
+        reason = "Không có mã đoạn trích hợp lệ để đối chiếu với kho."
+
+    total_pages: int | None = None
+    if is_pdf:
+        resolved_path = await asyncio.to_thread(
+            _resolve_vault_file_sync, container.settings.myrag_vault_dir, str(vf["rel_path"])
+        )
+        if resolved_path is not None:
+            try:
+                raw_pdf = await asyncio.to_thread(resolved_path.read_bytes)
+                meta = await asyncio.to_thread(
+                    inspect_pdf_page_meta,
+                    raw_pdf,
+                    page_num=int(page_num) if page_num is not None else 1,
+                    snippet_text=None,
+                )
+                total_pages = int(meta["total_pages"])
+            except Exception:
+                total_pages = None
+
+    return HistoricalCitationPreviewResponse(
+        verified=verified,
+        generation=generation,
+        file_id=file_id,
+        chunk_id=chunk_id,
+        content=resolved_content,
+        page_image_url=resolved_page_url,
+        total_pages=total_pages,
+        reason=reason,
     )
 
 

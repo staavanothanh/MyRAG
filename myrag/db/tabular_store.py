@@ -193,10 +193,11 @@ class TabularStore:
         try:
             low = max(1, row_center - max(0, radius))
             high = row_center + max(0, radius)
+            limit = max(1, min(101, max(0, radius) * 2 + 1))
             cur = con.execute(
                 f"SELECT * FROM {_quote_ident(table_name)} "
-                "WHERE row_index BETWEEN ? AND ? ORDER BY row_index LIMIT 25",
-                [low, high],
+                "WHERE row_index BETWEEN ? AND ? ORDER BY row_index LIMIT ?",
+                [low, high, limit],
             )
             return self._cursor_to_result(cur)
         except duckdb.Error as exc:

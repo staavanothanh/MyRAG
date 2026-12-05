@@ -67,9 +67,10 @@ def _build_chunk_citation_payload(judged: JudgedPassage, *, is_conflict: bool) -
     excerpt = c.content.strip()
     if len(excerpt) > 320:
         excerpt = excerpt[:317].rstrip() + "..."
+    is_pdf = c.rel_path.lower().endswith(".pdf")
     page_image_url = (
         f"/api/vault/pages/{c.file_id}/{c.page_start}"
-        if c.page_image_rel_path and c.page_start is not None
+        if c.page_start is not None and (c.page_image_rel_path or is_pdf)
         else None
     )
     return {
