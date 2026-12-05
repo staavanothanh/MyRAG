@@ -110,9 +110,38 @@ export interface TabularPreviewResponse {
   sheet_name: string;
   table_name: string;
   highlight_row: number | null;
+  target_row?: number | null;
+  total_rows?: number;
+  window_start?: number | null;
+  window_end?: number | null;
+  available_sheets?: string[];
   columns: string[];
   column_headers?: Record<string, string>;
+  row_contexts?: Record<string, string>;
   rows: Record<string, unknown>[];
+}
+
+export interface PageMetaResponse {
+  file_id: string;
+  page: number;
+  total_pages: number;
+  page_width: number;
+  page_height: number;
+  is_ocr: boolean;
+  highlights: number[][];
+}
+
+export interface ChunkContextResponse {
+  file_id: string;
+  title: string;
+  rel_path: string;
+  file_ext: string;
+  total_chunks: number;
+  target_chunk_id: number;
+  target_chunk_index: number;
+  window_start: number;
+  window_end: number;
+  chunks: ChunkDetailResponse[];
 }
 
 export interface CitationItem {
@@ -174,6 +203,7 @@ export interface HistoricalCitationPreviewResponse {
   chunk_id?: number | null;
   content?: string | null;
   page_image_url?: string | null;
+  total_pages?: number | null;
   tabular_preview?: TabularPreviewResponse | null;
   reason?: string | null;
 }
@@ -530,8 +560,21 @@ async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     let msg = `HTTP ${res.status}`;
     let errorCode: string | null = null;
     try {
-      const errBody = (await res.json()) as { detail?: string; error_code?: string };
-      if (errBody.detail) msg = errBody.detail;
+      const errBody = (await res.json()) as { detail?: unknown; error_code?: string };
+      if (typeof errBody.detail === "string" && errBody.detail.trim()) {
+        msg = errBody.detail;
+      } else if (Array.isArray(errBody.detail) && errBody.detail.length > 0) {
+        const parts = errBody.detail
+          .map((item) => {
+            if (typeof item === "string") return item;
+            if (item && typeof item === "object" && "msg" in item) {
+              return String((item as { msg?: unknown }).msg ?? "");
+            }
+            return JSON.stringify(item);
+          })
+          .filter(Boolean);
+        if (parts.length > 0) msg = parts.join("; ");
+      }
       if (typeof errBody.error_code === "string" && errBody.error_code.trim()) {
         errorCode = errBody.error_code.trim();
       }
@@ -669,10 +712,55 @@ export const myragApi = {
   getVaultSyncStatus: () => apiFetch<SyncJobStatusResponse>("/api/vault/sync/status"),
   getChunkDetail: (chunkId: number) =>
     apiFetch<ChunkDetailResponse>(`/api/vault/chunks/${chunkId}`),
-  getTabularPreview: (fileId: string, sheetName: string, rowIndex: number) =>
-    apiFetch<TabularPreviewResponse>(
-      `/api/vault/tabular/${encodeURIComponent(fileId)}/${encodeURIComponent(sheetName)}?row_index=${rowIndex}&radius=4`
-    ),
+  getChunkContext: (
+    chunkId: number,
+    options?: { radius?: number; centerIndex?: number; signal?: AbortSignal }
+  ) => {
+    const params = new URLSearchParams();
+    params.set("radius", String(options?.radius ?? 3));
+    if (options?.centerIndex !== undefined) {
+      params.set("center_index", String(options.centerIndex));
+    }
+    return apiFetch<ChunkContextResponse>(
+      `/api/vault/chunks/${chunkId}/context?${params.toString()}`,
+      { signal: options?.signal }
+    );
+  },
+  getPageMeta: (
+    fileId: string,
+    pageNum: number,
+    chunkId?: number | null,
+    options?: { signal?: AbortSignal }
+  ) => {
+    const params = new URLSearchParams();
+    if (typeof chunkId === "number" && chunkId > 0) {
+      params.set("chunk_id", String(chunkId));
+    }
+    const qs = params.toString();
+    return apiFetch<PageMetaResponse>(
+      `/api/vault/pages/${encodeURIComponent(fileId)}/${pageNum}/meta${qs ? `?${qs}` : ""}`,
+      { signal: options?.signal }
+    );
+  },
+  getRawFileUrl: (fileId: string, download = false) =>
+    `/api/vault/files/${encodeURIComponent(fileId)}/raw${download ? "?download=1" : ""}`,
+  getTabularPreview: (
+    fileId: string,
+    sheetName: string,
+    rowIndex: number,
+    options?: { radius?: number; targetRow?: number | null; signal?: AbortSignal }
+  ) => {
+    const params = new URLSearchParams();
+    params.set("row_index", String(Math.max(1, rowIndex)));
+    params.set("radius", String(options?.radius ?? 15));
+    if (typeof options?.targetRow === "number" && options.targetRow >= 1) {
+      params.set("target_row", String(options.targetRow));
+    }
+    return apiFetch<TabularPreviewResponse>(
+      `/api/vault/tabular/${encodeURIComponent(fileId)}/${encodeURIComponent(sheetName)}?${params.toString()}`,
+      { signal: options?.signal }
+    );
+  },
   getHistoricalCitationPreview: async (
     messageId: string,
     citationIndex: number,

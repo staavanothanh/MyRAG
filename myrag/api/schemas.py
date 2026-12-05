@@ -122,9 +122,50 @@ class TabularPreviewResponse(BaseModel):
     sheet_name: str
     table_name: str
     highlight_row: int | None = None
+    target_row: int | None = None
+    total_rows: int = 0
+    window_start: int | None = None
+    window_end: int | None = None
+    available_sheets: list[str] = Field(default_factory=list)
     columns: list[str]
     column_headers: dict[str, str] = Field(default_factory=dict)
+    row_contexts: dict[str, str] = Field(default_factory=dict)
     rows: list[dict[str, Any]]
+
+
+class PageMetaResponse(BaseModel):
+    file_id: str
+    page: int
+    total_pages: int
+    page_width: float
+    page_height: float
+    is_ocr: bool = False
+    highlights: list[list[float]] = Field(default_factory=list)
+
+
+class ChunkContextResponse(BaseModel):
+    file_id: str
+    title: str
+    rel_path: str
+    file_ext: str
+    total_chunks: int
+    target_chunk_id: int
+    target_chunk_index: int
+    window_start: int
+    window_end: int
+    chunks: list[ChunkDetailResponse]
+
+
+class HistoricalCitationPreviewResponse(BaseModel):
+    verified: bool = False
+    generation: str | None = None
+    file_id: str | None = None
+    chunk_id: int | None = None
+    content: str | None = None
+    page_image_url: str | None = None
+    total_pages: int | None = None
+    tabular_preview: TabularPreviewResponse | None = None
+    reason: str | None = None
 
 
 class SessionCreate(BaseModel):

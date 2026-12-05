@@ -397,6 +397,31 @@ class LocalStore:
         """List all indexed vault file manifest entries."""
         return await asyncio.to_thread(self._list_vault_files_sync)
 
+    def _get_vault_file_sync(self, file_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT id, rel_path, collection, title, file_ext, sha256, size_bytes, "
+                "mtime_ns, track, status, status_message, chunk_count, indexed_at, "
+                "lifecycle_status, effective_note "
+                "FROM vault_files WHERE id = ?",
+                (file_id,),
+            ).fetchone()
+            return dict(row) if row else None
+        finally:
+            conn.close()
+
+    async def get_vault_file(self, file_id: str) -> dict[str, Any]:
+        """Fetch a single vault file manifest row by ID or raise NotFoundError."""
+        row = await asyncio.to_thread(self._get_vault_file_sync, file_id)
+        if row is None:
+            raise NotFoundError(f"Vault file {file_id} not found")
+        return row
+
+    async def get_vault_file_optional(self, file_id: str) -> dict[str, Any] | None:
+        """Fetch a single vault file manifest row by ID, or None if absent."""
+        return await asyncio.to_thread(self._get_vault_file_sync, file_id)
+
     def _put_maintenance_state_sync(self, key: str, value: dict[str, Any]) -> None:
         with self._write_lock:
             conn = self._connect()
@@ -1131,6 +1156,35 @@ class LocalStore:
     async def list_messages(self, session_id: str, limit: int = 100) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._list_messages_sync, session_id, limit)
 
+    def _get_message_by_id_sync(self, message_id: str) -> dict[str, Any] | None:
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT id, session_id, role, content, citations_json, metadata_json, created_at "
+                "FROM chat_messages WHERE id = ?",
+                (message_id,),
+            ).fetchone()
+            if not row:
+                return None
+            return {
+                "id": str(row["id"]),
+                "session_id": str(row["session_id"]),
+                "role": str(row["role"]),
+                "content": str(row["content"]),
+                "citations": json.loads(row["citations_json"] or "[]"),
+                "metadata": json.loads(row["metadata_json"] or "{}"),
+                "created_at": str(row["created_at"]),
+            }
+        finally:
+            conn.close()
+
+    async def get_message_by_id(self, message_id: str) -> dict[str, Any]:
+        """Fetch a single persisted chat message by ID or raise NotFoundError."""
+        row = await asyncio.to_thread(self._get_message_by_id_sync, message_id)
+        if row is None:
+            raise NotFoundError(f"Message {message_id} not found")
+        return row
+
     def _get_all_settings_sync(self) -> dict[str, Any]:
         conn = self._connect()
         try:
@@ -1486,6 +1540,21 @@ class LocalStore:
         if row is None:
             raise NotFoundError(f"Tabular sheet '{sheet_name}' not found for file {file_id}")
         return row
+
+    def _list_sheets_for_file_sync(self, file_id: str) -> list[str]:
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT sheet_name FROM tabular_sheets WHERE file_id = ? ORDER BY rowid ASC",
+                (file_id,),
+            ).fetchall()
+            return [str(r["sheet_name"]) for r in rows]
+        finally:
+            conn.close()
+
+    async def list_sheets_for_file(self, file_id: str) -> list[str]:
+        """Return all indexed sheet names for `file_id` in workbook order."""
+        return await asyncio.to_thread(self._list_sheets_for_file_sync, file_id)
 
     def _get_page_cache_sync(self, page_sha256: str) -> dict[str, Any] | None:
         conn = self._connect()
@@ -2351,6 +2420,61 @@ class LocalStore:
             line_start=line_start,
             line_end=line_end,
             limit=limit,
+        )
+
+    def _get_chunks_window_by_index_sync(
+        self, file_id: str, center_index: int, radius: int
+    ) -> tuple[list[StoredChunk], int]:
+        conn = self._connect()
+        try:
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM chunks WHERE file_id = ?", (file_id,)
+            ).fetchone()
+            total = int(count_row["cnt"]) if count_row else 0
+            low = max(0, center_index - max(0, radius))
+            high = center_index + max(0, radius)
+            rows = conn.execute(
+                """
+                SELECT c.id, c.file_id, vf.rel_path, vf.title, vf.collection,
+                       c.chunk_index, c.content, c.token_count,
+                       c.page_start, c.page_end, c.section_path, c.line_start, c.line_end,
+                       c.page_image_rel_path
+                FROM chunks c
+                JOIN vault_files vf ON vf.id = c.file_id
+                WHERE c.file_id = ? AND c.chunk_index BETWEEN ? AND ?
+                ORDER BY c.chunk_index ASC
+                """,
+                (file_id, low, high),
+            ).fetchall()
+            chunks = [
+                StoredChunk(
+                    id=int(row["id"]),
+                    file_id=str(row["file_id"]),
+                    rel_path=str(row["rel_path"]),
+                    title=str(row["title"]),
+                    collection=str(row["collection"]),
+                    chunk_index=int(row["chunk_index"]),
+                    content=str(row["content"]),
+                    token_count=int(row["token_count"]),
+                    page_start=row["page_start"],
+                    page_end=row["page_end"],
+                    section_path=str(row["section_path"] or ""),
+                    line_start=row["line_start"],
+                    line_end=row["line_end"],
+                    page_image_rel_path=str(row["page_image_rel_path"] or ""),
+                )
+                for row in rows
+            ]
+            return chunks, total
+        finally:
+            conn.close()
+
+    async def get_chunks_window_by_index(
+        self, file_id: str, center_index: int, radius: int = 3
+    ) -> tuple[list[StoredChunk], int]:
+        """Fetch neighboring chunks around `center_index` plus total chunk count for `file_id`."""
+        return await asyncio.to_thread(
+            self._get_chunks_window_by_index_sync, file_id, center_index, radius
         )
 
     def _list_s1_telemetry_sync(

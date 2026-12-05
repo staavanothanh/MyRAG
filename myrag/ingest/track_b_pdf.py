@@ -179,6 +179,119 @@ def _count_pdf_pages(raw: bytes) -> int:
         doc.close()
 
 
+def render_single_pdf_page_png(
+    raw: bytes,
+    *,
+    rel_path: str,
+    page_num: int,
+    index_dir: Path,
+    dpi: int = 150,
+) -> Path:
+    """Render and cache a single upright PDF page PNG under `index_dir/page_cache`."""
+    file_hash = hashlib.sha256(rel_path.encode("utf-8")).hexdigest()[:12]
+    out_dir = index_dir / "page_cache" / file_hash
+    out_dir.mkdir(parents=True, exist_ok=True)
+    suffix = "" if dpi == 150 else f"_d{dpi}"
+    out_path = out_dir / f"p{page_num:04d}{suffix}.png"
+    if out_path.is_file():
+        return out_path
+
+    doc = pymupdf.open(stream=raw, filetype="pdf")
+    try:
+        if page_num < 1 or page_num > doc.page_count:
+            raise ValueError(f"Page {page_num} out of bounds (1..{doc.page_count})")
+        page = doc.load_page(page_num - 1)
+        pix = page.get_pixmap(dpi=dpi)
+        out_path.write_bytes(pix.tobytes("png"))
+        return out_path
+    finally:
+        doc.close()
+
+
+def _extract_highlight_needles(snippet_text: str) -> list[str]:
+    """Extract clean, domain-agnostic line/cell phrases for `pymupdf` page.search_for."""
+    needles: list[str] = []
+    seen: set[str] = set()
+    for raw_line in snippet_text.splitlines():
+        clean_line = raw_line.strip()
+        if not clean_line or set(clean_line) <= {"|", "-", ":", " "}:
+            continue
+        # Strip optional markdown heading/list prefixes without business rules
+        clean_line = clean_line.lstrip("#").strip()
+        if "|" in clean_line:
+            parts = [p.strip() for p in clean_line.split("|") if p.strip()]
+        else:
+            parts = [clean_line]
+        for part in parts:
+            if len(part) < 6:
+                continue
+            for seg in (part[:72], part[-72:] if len(part) > 90 else ""):
+                cand = " ".join(seg.split()).strip()
+                if len(cand) >= 6 and cand not in seen:
+                    seen.add(cand)
+                    needles.append(cand)
+                    if len(needles) >= 14:
+                        return needles
+    return needles
+
+
+def inspect_pdf_page_meta(
+    raw: bytes,
+    *,
+    page_num: int,
+    snippet_text: str | None = None,
+) -> dict[str, Any]:
+    """Return PDF page geometry, OCR hint, and bounding boxes matching `snippet_text`."""
+    doc = pymupdf.open(stream=raw, filetype="pdf")
+    try:
+        total_pages = int(doc.page_count)
+        if page_num < 1 or page_num > total_pages:
+            raise ValueError(f"Page {page_num} out of bounds (1..{total_pages})")
+        page = doc.load_page(page_num - 1)
+        page_width = round(float(page.rect.width), 2)
+        page_height = round(float(page.rect.height), 2)
+        native_text = str(page.get_text("text") or "").strip()
+        is_ocr = len(native_text) < _MIN_NATIVE_PAGE_CHARS
+
+        raw_rects: list[tuple[float, float, float, float]] = []
+        if snippet_text and not is_ocr:
+            for needle in _extract_highlight_needles(snippet_text):
+                for rect in page.search_for(needle):
+                    if rect.width > 1 and rect.height > 1:
+                        raw_rects.append(
+                            (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1))
+                        )
+                        if len(raw_rects) >= 40:
+                            break
+                if len(raw_rects) >= 40:
+                    break
+
+        # Merge rects on nearby y-bands to form clean row/paragraph highlight boxes
+        raw_rects.sort(key=lambda r: (r[1], r[0]))
+        merged: list[list[float]] = []
+        for x0, y0, x1, y1 in raw_rects:
+            if merged and abs(y0 - merged[-1][1]) <= 6.0 and abs(y1 - merged[-1][3]) <= 8.0:
+                merged[-1][0] = min(merged[-1][0], x0)
+                merged[-1][1] = min(merged[-1][1], y0)
+                merged[-1][2] = max(merged[-1][2], x1)
+                merged[-1][3] = max(merged[-1][3], y1)
+            else:
+                merged.append([round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)])
+            if len(merged) >= 16:
+                break
+
+        return {
+            "page": page_num,
+            "total_pages": total_pages,
+            "page_width": page_width,
+            "page_height": page_height,
+            "is_ocr": is_ocr,
+            "highlights": merged,
+        }
+    finally:
+        doc.close()
+
+
 def _coerce_metrics(raw: object) -> list[dict[str, Any]]:
     if not isinstance(raw, list):
         return []
