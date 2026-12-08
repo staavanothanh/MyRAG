@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AlertTriangle,
   Loader2,
   Menu,
   PanelLeftOpen,
@@ -10,9 +9,9 @@ import {
   Search,
   ShieldCheck,
   Sparkles,
+  AlertTriangle,
   X,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type {
@@ -32,6 +31,7 @@ import {
 } from "@/lib/localSearch";
 import { cn } from "@/lib/utils";
 import { ModeSwitchPills } from "./ModeSwitchPills";
+import { ScopeSummaryBadges } from "./ScopeSummaryBadges";
 import { SearchResultCard } from "./SearchResultCard";
 import { SearchSelectionBar } from "./SearchSelectionBar";
 
@@ -121,6 +121,13 @@ export function SearchWorkspace({
     return hits.filter((h) => h.kind === sourceKind);
   }, [hits, sourceKind]);
 
+  const totalForActiveKind =
+    sourceKind === "tabular"
+      ? counts.tabular
+      : sourceKind === "document"
+        ? counts.document
+        : counts.all;
+
   const selectedItems = useMemo(() => Object.values(selectedMap), [selectedMap]);
   const selectedCount = selectedItems.length;
   const selectionAtCap = selectedCount >= MAX_PINNED_EVIDENCE;
@@ -147,9 +154,7 @@ export function SearchWorkspace({
       const target = e.target as HTMLElement | null;
       if (
         target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
+        target.closest('input, select, textarea, [contenteditable="true"]')
       ) {
         return;
       }
@@ -169,6 +174,12 @@ export function SearchWorkspace({
         const hit = displayedHits[nextIdx];
         if (hit) onOpenSource(hit);
       } else if (e.key === " " && keyboardIdx >= 0) {
+        if (
+          target &&
+          target.closest('button, a, [role="checkbox"], [role="button"]')
+        ) {
+          return;
+        }
         const hit = displayedHits[keyboardIdx];
         if (hit) {
           e.preventDefault();
@@ -223,39 +234,11 @@ export function SearchWorkspace({
                 Chạy trên máy · 0% AI
               </span>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground mt-0.5">
-              <span>Phạm vi:</span>
-              {selectedFiles.length === 0 ? (
-                <Badge variant="secondary" className="text-xs font-normal">
-                  Tất cả tài liệu
-                </Badge>
-              ) : (
-                <>
-                  {selectedFiles.slice(0, 2).map((f) => (
-                    <Badge
-                      key={f.id}
-                      variant="secondary"
-                      className="text-xs font-normal max-w-[180px]"
-                      title={f.title}
-                    >
-                      <span className="truncate">{f.title}</span>
-                    </Badge>
-                  ))}
-                  {selectedFiles.length > 2 && (
-                    <Badge variant="secondary" className="text-xs font-normal">
-                      +{selectedFiles.length - 2} tệp khác
-                    </Badge>
-                  )}
-                  <button
-                    type="button"
-                    onClick={onClearFileScope}
-                    className="inline-flex items-center gap-0.5 rounded-[4px] px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground cursor-pointer"
-                    title="Quay lại tìm trên tất cả tài liệu"
-                  >
-                    <X className="h-3 w-3" /> Bỏ lọc
-                  </button>
-                </>
-              )}
+            <div className="mt-0.5">
+              <ScopeSummaryBadges
+                selectedFiles={selectedFiles}
+                onClearScope={onClearFileScope}
+              />
             </div>
           </div>
         </div>
@@ -335,11 +318,27 @@ export function SearchWorkspace({
                 </span>
               ) : searchResult ? (
                 <span>
-                  Tìm thấy{" "}
-                  <strong className="font-semibold text-foreground">
-                    {displayedHits.length}
-                  </strong>{" "}
-                  vị trí khớp · {formatFriendlySearchDuration(searchResult.elapsed_ms)}
+                  {totalForActiveKind > displayedHits.length ? (
+                    <>
+                      Hiển thị{" "}
+                      <strong className="font-semibold text-foreground">
+                        {displayedHits.length}
+                      </strong>{" "}
+                      /{" "}
+                      <strong className="font-semibold text-foreground">
+                        {totalForActiveKind}
+                      </strong>{" "}
+                      vị trí khớp · {formatFriendlySearchDuration(searchResult.elapsed_ms)}
+                    </>
+                  ) : (
+                    <>
+                      Tìm thấy{" "}
+                      <strong className="font-semibold text-foreground">
+                        {displayedHits.length}
+                      </strong>{" "}
+                      vị trí khớp · {formatFriendlySearchDuration(searchResult.elapsed_ms)}
+                    </>
+                  )}
                 </span>
               ) : null}
 

@@ -126,7 +126,7 @@ export function SourcePane({
           </div>
           {(!isUnverifiedLocked || previewEvaluation?.isVaultVerified) &&
             citation.source_type !== "tabular" &&
-            previewEvaluation?.bannerTitle !== "Nguồn từ kho · 0% AI" && (
+            !previewEvaluation?.isLocalSearchPreview && (
               <div className="flex flex-wrap gap-4 font-mono">
                 <span>Liên quan: {(citation.s1_rel * 100).toFixed(0)}%</span>
                 <span>Bằng chứng: {(citation.s1_evid * 100).toFixed(0)}%</span>

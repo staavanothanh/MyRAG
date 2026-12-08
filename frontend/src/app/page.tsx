@@ -130,6 +130,11 @@ export default function HomePage() {
 
   // Local Search & Pinned AI Bridge state
   const [searchSourceKind, setSearchSourceKind] = useState<SearchSourceKind>("all");
+  const [searchKindOverride, setSearchKindOverride] = useState<{
+    sessionId: string | null;
+    turnId: string | null;
+    kind: SearchSourceKind;
+  } | null>(null);
   const recentSearches = useSyncExternalStore(
     subscribeRecentSearches,
     getRecentSearchesSnapshot,
@@ -786,6 +791,7 @@ export default function HomePage() {
 
       const kindToUse = options?.sourceKind ?? searchSourceKind;
       setSearchSourceKind(kindToUse);
+      setSearchKindOverride(null);
       recordRecentSearch(cleanQuery);
 
       searchAbortRef.current?.abort();
@@ -835,7 +841,7 @@ export default function HomePage() {
             session_id: sid,
             collections: null,
             file_ids: fileIdsToUse,
-            source_kind: "all",
+            source_kind: kindToUse,
             limit: 40,
             offset: 0,
           },
@@ -1051,6 +1057,15 @@ export default function HomePage() {
     savedSearchTurns.find((t) => t.id === selectedSearchTurnId) ??
     savedSearchTurns[savedSearchTurns.length - 1] ??
     null;
+  const activeTurnId = activeSavedTurn?.id ?? null;
+  const effectiveSearchSourceKind: SearchSourceKind =
+    liveSearchState.sessionId === activeSessionId
+      ? searchSourceKind
+      : searchKindOverride &&
+          searchKindOverride.sessionId === activeSessionId &&
+          searchKindOverride.turnId === activeTurnId
+        ? searchKindOverride.kind
+        : (activeSavedTurn?.sourceKind ?? searchSourceKind);
   const activeSearchResult =
     liveSearchState.sessionId === activeSessionId && liveSearchState.result
       ? liveSearchState.result
@@ -1307,23 +1322,6 @@ export default function HomePage() {
           onChangeSourceKind={setSearchSourceKind}
           recentSearches={recentSearches}
           onClearRecentSearches={clearRecentSearches}
-          pinnedItems={pinnedItems}
-          pinnedScopeMode={pinnedScopeMode}
-          onChangePinnedScopeMode={setPinnedScopeMode}
-          onRemovePinnedItem={(key) => setPinnedItems((prev) => removePinnedEvidence(prev, key))}
-          onClearPinnedItems={() => setPinnedItems([])}
-          onPreviewPinnedCitation={(cits, idx) => {
-            cancelPendingCitationRequests();
-            setInspectorState({
-              messageId: null,
-              origin: "live",
-              isLocalSearch: true,
-              citations: cits,
-              sourceIndices: cits.map((_, i) => i),
-              index: idx,
-              ambiguityNotice: null,
-            });
-          }}
           onSubmitChat={(q) => void handleSendMessage(q)}
           onSubmitSearch={(q, kind) => void handleExecuteLocalSearch(q, { sourceKind: kind })}
           isSearching={isSearching}
@@ -1339,16 +1337,39 @@ export default function HomePage() {
           session={activeSession}
           vaultFiles={vaultFiles}
           selectedFiles={selectedFiles}
-          onClearFileScope={() => setSelectedFileIds([])}
+          onClearFileScope={() => {
+            setSelectedFileIds([]);
+            if (activeSearchQuery) {
+              void handleExecuteLocalSearch(activeSearchQuery, {
+                sourceKind: effectiveSearchSourceKind,
+                fileIdsOverride: null,
+              });
+            }
+          }}
           activeQuery={activeSearchQuery}
-          sourceKind={searchSourceKind}
-          onChangeSourceKind={setSearchSourceKind}
+          sourceKind={effectiveSearchSourceKind}
+          onChangeSourceKind={(nextKind) => {
+            setSearchSourceKind(nextKind);
+            setSearchKindOverride({
+              sessionId: activeSessionId,
+              turnId: activeTurnId,
+              kind: nextKind,
+            });
+            if (activeSearchQuery) {
+              void handleExecuteLocalSearch(activeSearchQuery, { sourceKind: nextKind });
+            }
+          }}
           searchResult={activeSearchResult}
           savedTurns={savedSearchTurns}
           selectedTurnId={activeSavedTurn?.id ?? null}
           onSelectSavedTurn={(turnId) => {
+            const pickedTurn = savedSearchTurns.find((t) => t.id === turnId);
             setSelectedSearchTurnId(turnId);
             setLiveSearchState({ sessionId: null, query: "", result: null, error: null });
+            setSearchKindOverride(null);
+            if (pickedTurn) {
+              setSearchSourceKind(pickedTurn.sourceKind);
+            }
             setInspectorState(null);
           }}
           isSearching={isSearching}
@@ -1485,7 +1506,9 @@ export default function HomePage() {
         ambiguityNotice={inspectorState?.ambiguityNotice}
         isLocalSearchPreview={Boolean(inspectorState?.isLocalSearch)}
         onAskAiAboutCurrent={
-          selectedCitation && citationToPinnedEvidence(selectedCitation)
+          inspectorState?.isLocalSearch &&
+          selectedCitation &&
+          citationToPinnedEvidence(selectedCitation)
             ? (cit) => {
                 const pinned = citationToPinnedEvidence(cit);
                 if (pinned) {
