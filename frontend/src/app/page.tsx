@@ -1251,10 +1251,10 @@ export default function HomePage() {
       <div
         className={
           mobileSidebarOpen
-            ? "fixed inset-y-0 left-0 z-40 flex md:static"
+            ? "fixed inset-y-0 left-0 z-40 flex w-72 shrink-0 overflow-hidden md:static md:transition-[width] md:duration-200 md:ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
             : desktopSidebarOpen
-              ? "hidden md:flex"
-              : "hidden"
+              ? "hidden md:flex md:w-72 shrink-0 overflow-hidden md:transition-[width] md:duration-200 md:ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
+              : "hidden md:flex md:w-14 shrink-0 overflow-hidden md:transition-[width] md:duration-200 md:ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
         }
       >
         <VaultSidebar
@@ -1320,6 +1320,7 @@ export default function HomePage() {
           )}
           onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
           onToggleDesktopSidebar={() => setDesktopSidebarOpen((prev) => !prev)}
+          collapsed={!desktopSidebarOpen && !mobileSidebarOpen}
         />
       </div>
 
@@ -1352,8 +1353,6 @@ export default function HomePage() {
           isStreaming={isStreaming}
           searchError={activeSearchError}
           onToggleSidebar={() => setMobileSidebarOpen((v) => !v)}
-          desktopSidebarOpen={desktopSidebarOpen}
-          onToggleDesktopSidebar={() => setDesktopSidebarOpen((v) => !v)}
           onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
         />
       ) : activeSessionMode === "search" ? (
@@ -1425,8 +1424,6 @@ export default function HomePage() {
           onAskAiSingle={(hit) => void handleBridgeItemsToAi([searchHitToPinnedEvidence(hit)])}
           onAskAiMultiple={(items) => void handleBridgeItemsToAi(items)}
           onToggleSidebar={() => setMobileSidebarOpen((v) => !v)}
-          desktopSidebarOpen={desktopSidebarOpen}
-          onToggleDesktopSidebar={() => setDesktopSidebarOpen((v) => !v)}
           onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
         />
       ) : (
@@ -1513,8 +1510,6 @@ export default function HomePage() {
               : null
           }
           onToggleSidebar={() => setMobileSidebarOpen((v) => !v)}
-          desktopSidebarOpen={desktopSidebarOpen}
-          onToggleDesktopSidebar={() => setDesktopSidebarOpen((v) => !v)}
           onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
         />
       )}

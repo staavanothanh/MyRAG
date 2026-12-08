@@ -11,7 +11,6 @@ import {
   Copy,
   List,
   Menu,
-  PanelLeftOpen,
   Paperclip,
   RefreshCw,
   RotateCw,
@@ -90,8 +89,6 @@ interface ChatWorkspaceProps {
   selectedChunkId: number | null;
   selectedCitationRef?: { messageId: string | null; sourceIndex: number | null } | null;
   onToggleSidebar: () => void;
-  desktopSidebarOpen: boolean;
-  onToggleDesktopSidebar: () => void;
   onOpenQuickSwitcher: () => void;
 }
 
@@ -449,8 +446,6 @@ export function ChatWorkspace({
   selectedChunkId,
   selectedCitationRef,
   onToggleSidebar,
-  desktopSidebarOpen,
-  onToggleDesktopSidebar,
   onOpenQuickSwitcher,
 }: ChatWorkspaceProps) {
   const [draft, setDraft] = useState("");
@@ -599,16 +594,6 @@ export function ChatWorkspace({
             aria-label="Mở thanh kho tài liệu"
           >
             <Menu className="h-5 w-5" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className={desktopSidebarOpen ? "hidden" : "hidden md:inline-flex h-8 w-8 shrink-0"}
-            onClick={onToggleDesktopSidebar}
-            title="Mở rộng thanh bên"
-            aria-label="Mở rộng thanh bên"
-          >
-            <PanelLeftOpen className="h-4 w-4" />
           </Button>
           <div className="min-w-0">
             <h1 className="truncate text-sm font-semibold text-foreground">

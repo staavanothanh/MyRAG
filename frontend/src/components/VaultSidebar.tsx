@@ -17,6 +17,7 @@ import {
   MessageSquarePlus,
   Moon,
   PanelLeftClose,
+  PanelLeftOpen,
   Pencil,
   RefreshCw,
   Search,
@@ -82,6 +83,7 @@ interface VaultSidebarProps {
   hasAppUpdate?: boolean;
   onOpenQuickSwitcher?: () => void;
   onToggleDesktopSidebar?: () => void;
+  collapsed?: boolean;
 }
 
 function formatVaultFileStatus(f: { lifecycle_status?: string; status: string }): string {
@@ -129,9 +131,10 @@ export function VaultSidebar({
   hasAppUpdate = false,
   onOpenQuickSwitcher,
   onToggleDesktopSidebar,
+  collapsed = false,
 }: VaultSidebarProps) {
   const { isDark, setTheme } = useTheme();
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
   const [sidebarFilter, setSidebarFilter] = useState("");
   const [sessionModeFilter, setSessionModeFilter] = useState<SessionFilterKind>("all");
   const [showFilter, setShowFilter] = useState(false);
@@ -198,63 +201,107 @@ export function VaultSidebar({
   };
 
   return (
-    <aside className="flex h-full w-72 shrink-0 flex-col border-r border-border bg-sidebar text-sidebar-foreground">
+    <aside className="flex h-full w-72 md:w-full min-w-0 shrink-0 flex-col overflow-hidden border-r border-border bg-sidebar text-sidebar-foreground">
       {/* Header: brand + quick search + collapse */}
-      <div className="flex items-center justify-between px-3.5 py-2.5">
-        <div className="flex items-center gap-2">
-          <div className="h-2.5 w-2.5 rounded-full bg-primary" />
+      <div className="flex h-12 shrink-0 items-center justify-between px-2 overflow-hidden">
+        <div
+          aria-hidden={collapsed}
+          className={cn(
+            "flex items-center gap-2 overflow-hidden whitespace-nowrap transition-all duration-200 motion-reduce:transition-none",
+            collapsed ? "w-0 opacity-0 pl-0 pointer-events-none" : "flex-1 opacity-100 pl-2"
+          )}
+        >
+          <div className="h-2.5 w-2.5 rounded-full bg-primary shrink-0" />
           <span className="font-display text-base font-semibold tracking-tight">MyRAG</span>
         </div>
-        <div className="flex items-center gap-0.5">
+        <div className="flex items-center gap-0.5 shrink-0">
           {onOpenQuickSwitcher && (
             <Button
               variant="ghost"
               size="icon"
-              className="h-11 w-11 md:h-8 md:w-8 text-muted-foreground hover:text-foreground"
+              tabIndex={collapsed ? -1 : undefined}
+              aria-hidden={collapsed}
+              className={cn(
+                "text-muted-foreground hover:text-foreground overflow-hidden transition-all duration-150 motion-reduce:transition-none",
+                collapsed
+                  ? "w-0 h-8 p-0 opacity-0 pointer-events-none"
+                  : "h-11 w-11 md:h-8 md:w-8 opacity-100"
+              )}
               onClick={onOpenQuickSwitcher}
               title="Tìm nhanh (Ctrl+K)"
               aria-label="Tìm nhanh (Ctrl+K)"
             >
-              <Search className="h-4 w-4" />
+              <Search className="h-4 w-4 shrink-0" />
             </Button>
           )}
           {onToggleDesktopSidebar && (
             <Button
               variant="ghost"
               size="icon"
-              className="hidden md:inline-flex h-8 w-8 text-muted-foreground hover:text-foreground"
+              className={cn(
+                "hidden md:inline-flex h-8 text-muted-foreground hover:text-foreground transition-all duration-200 motion-reduce:transition-none",
+                collapsed ? "w-10" : "w-8"
+              )}
               onClick={onToggleDesktopSidebar}
-              title="Thu gọn thanh bên"
-              aria-label="Thu gọn thanh bên"
+              title={collapsed ? "Mở rộng thanh bên" : "Thu gọn thanh bên"}
+              aria-label={collapsed ? "Mở rộng thanh bên" : "Thu gọn thanh bên"}
+              aria-expanded={!collapsed}
             >
-              <PanelLeftClose className="h-4 w-4" />
+              {collapsed ? (
+                <PanelLeftOpen className="h-4 w-4" />
+              ) : (
+                <PanelLeftClose className="h-4 w-4" />
+              )}
             </Button>
           )}
         </div>
       </div>
 
       {/* Primary action + flat utility nav rows */}
-      <div className="px-3 pb-2 space-y-1">
+      <div className="px-2 pb-2 space-y-1 shrink-0">
         <Button
           onClick={onNewSession}
           data-testid="sidebar-new-session"
-          className="w-full justify-start gap-2.5 mb-1.5"
+          className="w-full h-9 justify-start gap-2.5 pl-3 pr-3 overflow-hidden mb-1.5"
           size="sm"
+          title={collapsed ? "Phiên mới" : undefined}
+          aria-label="Phiên mới"
         >
-          <MessageSquarePlus className="h-4 w-4" />
-          Phiên mới
+          <MessageSquarePlus className="h-4 w-4 shrink-0" />
+          <span
+            className={cn(
+              "whitespace-nowrap transition-opacity duration-150 motion-reduce:transition-none",
+              collapsed ? "opacity-0" : "opacity-100"
+            )}
+          >
+            Phiên mới
+          </span>
         </Button>
 
         <button
           type="button"
           onClick={onOpenMemories}
-          className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs text-foreground/90 transition-colors hover:bg-sidebar-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          title={collapsed ? `Ghi nhớ (${memoryCount})` : undefined}
+          aria-label={`Ghi nhớ (${memoryCount})`}
+          className="relative flex h-9 w-full items-center justify-between overflow-hidden rounded-md pl-3 pr-2.5 text-xs text-foreground/90 transition-colors hover:bg-sidebar-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <span className="flex items-center gap-2.5">
-            <Brain className="h-3.5 w-3.5 text-primary" />
-            <span>Ghi nhớ</span>
+          <span className="flex items-center gap-2.5 min-w-0">
+            <Brain className="h-4 w-4 text-primary shrink-0" />
+            <span
+              className={cn(
+                "whitespace-nowrap transition-opacity duration-150 motion-reduce:transition-none",
+                collapsed ? "opacity-0" : "opacity-100"
+              )}
+            >
+              Ghi nhớ
+            </span>
           </span>
-          <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+          <span
+            className={cn(
+              "font-mono text-[11px] tabular-nums text-muted-foreground transition-opacity duration-150 motion-reduce:transition-none",
+              collapsed ? "opacity-0" : "opacity-100"
+            )}
+          >
             {memoryCount}
           </span>
         </button>
@@ -262,29 +309,66 @@ export function VaultSidebar({
         <button
           type="button"
           onClick={onOpenConflicts}
-          className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-xs text-foreground/90 transition-colors hover:bg-sidebar-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          title={collapsed ? `Mâu thuẫn (${pendingConflictsCount})` : undefined}
+          aria-label={`Mâu thuẫn (${pendingConflictsCount})`}
+          className="relative flex h-9 w-full items-center justify-between overflow-hidden rounded-md pl-3 pr-2.5 text-xs text-foreground/90 transition-colors hover:bg-sidebar-accent/70 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         >
-          <span className="flex items-center gap-2.5">
+          <span className="flex items-center gap-2.5 min-w-0">
             <AlertTriangle
               className={cn(
-                "h-3.5 w-3.5",
+                "h-4 w-4 shrink-0",
                 pendingConflictsCount > 0 ? "text-warn" : "text-muted-foreground"
               )}
             />
-            <span>Mâu thuẫn</span>
+            <span
+              className={cn(
+                "whitespace-nowrap transition-opacity duration-150 motion-reduce:transition-none",
+                collapsed ? "opacity-0" : "opacity-100"
+              )}
+            >
+              Mâu thuẫn
+            </span>
           </span>
+          {collapsed && pendingConflictsCount > 0 && (
+            <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-warn ring-2 ring-sidebar" />
+          )}
           {pendingConflictsCount > 0 ? (
-            <span className="rounded-sm bg-warn-tint px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-warn-deep">
+            <span
+              className={cn(
+                "rounded-sm bg-warn-tint px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-warn-deep transition-opacity duration-150 motion-reduce:transition-none",
+                collapsed ? "opacity-0" : "opacity-100"
+              )}
+            >
               {pendingConflictsCount}
             </span>
           ) : (
-            <span className="font-mono text-[11px] tabular-nums text-muted-foreground">0</span>
+            <span
+              className={cn(
+                "font-mono text-[11px] tabular-nums text-muted-foreground transition-opacity duration-150 motion-reduce:transition-none",
+                collapsed ? "opacity-0" : "opacity-100"
+              )}
+            >
+              0
+            </span>
           )}
         </button>
       </div>
 
       {/* Unified scrollable workspace: sessions + vault */}
-      <div className="flex-1 overflow-y-auto px-3 py-2 space-y-4">
+      <div
+        className={cn(
+          "flex-1 min-h-0 overflow-x-hidden",
+          collapsed ? "overflow-y-hidden" : "overflow-y-auto"
+        )}
+      >
+        <div
+          aria-hidden={collapsed}
+          inert={collapsed || undefined}
+          className={cn(
+            "w-72 px-3 py-2 space-y-4 transition-opacity duration-150 motion-reduce:transition-none",
+            collapsed ? "opacity-0 pointer-events-none select-none" : "opacity-100"
+          )}
+        >
         {/* Sessions section */}
         <section aria-label="Phiên làm việc" className="space-y-1.5">
           <div className="flex items-center justify-between px-1">
@@ -860,7 +944,7 @@ export function VaultSidebar({
             </label>
 
             {visibleCollections.map((col) => {
-              const isOpen = !collapsed[col.name];
+              const isOpen = !collapsedFolders[col.name];
               const colLabel = col.name === "root" ? "Thư mục gốc" : col.name;
               const activeFiles = col.files.filter(
                 (f) => !f.lifecycle_status || f.lifecycle_status === "active"
@@ -886,7 +970,7 @@ export function VaultSidebar({
                     <button
                       type="button"
                       onClick={() =>
-                        setCollapsed((prev) => ({ ...prev, [col.name]: !prev[col.name] }))
+                        setCollapsedFolders((prev) => ({ ...prev, [col.name]: !prev[col.name] }))
                       }
                       className="flex flex-1 items-center gap-1 text-left truncate"
                     >
@@ -960,39 +1044,72 @@ export function VaultSidebar({
             )}
           </div>
         </section>
+        </div>
       </div>
 
       {/* Pinned footer: local mode indicator + troubleshoot / theme / settings */}
-      <div className="flex items-center justify-between gap-2 border-t border-sidebar-border/70 px-3.5 py-2">
-        <div className="flex items-center gap-2 min-w-0 text-xs text-muted-foreground">
-          <span className="h-2 w-2 rounded-full bg-primary shrink-0" />
-          <span className="truncate">Trên máy</span>
+      <div className="relative h-12 shrink-0 overflow-hidden border-t border-sidebar-border/70">
+        <div
+          aria-hidden={collapsed}
+          inert={collapsed || undefined}
+          className={cn(
+            "absolute inset-y-0 left-0 flex w-72 items-center justify-between gap-2 px-3.5 py-2 transition-opacity duration-150 motion-reduce:transition-none",
+            collapsed ? "opacity-0 pointer-events-none" : "opacity-100"
+          )}
+        >
+          <div className="flex items-center gap-2 min-w-0 text-xs text-muted-foreground">
+            <span className="h-2 w-2 rounded-full bg-primary shrink-0" />
+            <span className="truncate">Trên máy</span>
+          </div>
+          <div className="flex items-center gap-0.5 shrink-0">
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-11 w-11 md:h-8 md:w-8 text-muted-foreground hover:text-foreground"
+              onClick={onOpenTroubleshoot}
+              title="Khắc phục sự cố"
+              aria-label="Khắc phục sự cố"
+            >
+              <Wrench className="h-4 w-4" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-11 w-11 md:h-8 md:w-8 text-muted-foreground hover:text-foreground"
+              onClick={() => setTheme(isDark ? "light" : "dark")}
+              title={isDark ? "Chuyển nền sáng" : "Chuyển nền tối"}
+              aria-label={isDark ? "Chuyển sang giao diện sáng" : "Chuyển sang giao diện tối"}
+            >
+              {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="relative h-11 w-11 md:h-8 md:w-8 text-muted-foreground hover:text-foreground"
+              onClick={onOpenSettings}
+              title={hasAppUpdate ? "Cài đặt (Có bản cập nhật mới)" : "Cài đặt"}
+              aria-label={hasAppUpdate ? "Mở cài đặt, có bản cập nhật mới" : "Mở cài đặt"}
+            >
+              <Settings className="h-4 w-4" />
+              {hasAppUpdate && (
+                <span className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-primary ring-2 ring-sidebar" />
+              )}
+            </Button>
+          </div>
         </div>
-        <div className="flex items-center gap-0.5 shrink-0">
+
+        <div
+          aria-hidden={!collapsed}
+          inert={!collapsed || undefined}
+          className={cn(
+            "absolute inset-y-0 left-0 flex w-14 items-center justify-center transition-opacity duration-150 motion-reduce:transition-none",
+            collapsed ? "opacity-100" : "opacity-0 pointer-events-none"
+          )}
+        >
           <Button
             variant="ghost"
             size="icon"
-            className="h-11 w-11 md:h-8 md:w-8 text-muted-foreground hover:text-foreground"
-            onClick={onOpenTroubleshoot}
-            title="Khắc phục sự cố"
-            aria-label="Khắc phục sự cố"
-          >
-            <Wrench className="h-4 w-4" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="h-11 w-11 md:h-8 md:w-8 text-muted-foreground hover:text-foreground"
-            onClick={() => setTheme(isDark ? "light" : "dark")}
-            title={isDark ? "Chuyển nền sáng" : "Chuyển nền tối"}
-            aria-label={isDark ? "Chuyển sang giao diện sáng" : "Chuyển sang giao diện tối"}
-          >
-            {isDark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="relative h-11 w-11 md:h-8 md:w-8 text-muted-foreground hover:text-foreground"
+            className="relative h-8 w-8 text-muted-foreground hover:text-foreground"
             onClick={onOpenSettings}
             title={hasAppUpdate ? "Cài đặt (Có bản cập nhật mới)" : "Cài đặt"}
             aria-label={hasAppUpdate ? "Mở cài đặt, có bản cập nhật mới" : "Mở cài đặt"}
