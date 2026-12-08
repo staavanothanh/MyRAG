@@ -29,7 +29,6 @@ import {
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { toast } from "sonner";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import type {
@@ -52,6 +51,7 @@ import { getVerificationDisplay } from "@/lib/verification";
 import { cn } from "@/lib/utils";
 import { ModeSwitchPills } from "./search/ModeSwitchPills";
 import { PinnedEvidenceTray } from "./search/PinnedEvidenceTray";
+import { ScopeSummaryBadges } from "./search/ScopeSummaryBadges";
 
 interface ChatWorkspaceProps {
   session: ChatSession | undefined;
@@ -614,40 +614,7 @@ export function ChatWorkspace({
             <h1 className="truncate text-sm font-semibold text-foreground">
               {session?.title ?? "MyRAG — Trợ lý tra cứu tài liệu"}
             </h1>
-            <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
-              <span>Phạm vi:</span>
-              {selectedFiles.length === 0 ? (
-                <Badge variant="secondary" className="text-xs font-normal">
-                  Tất cả tài liệu
-                </Badge>
-              ) : (
-                <>
-                  {selectedFiles.slice(0, 2).map((f) => (
-                    <Badge
-                      key={f.id}
-                      variant="secondary"
-                      className="text-xs font-normal max-w-[180px]"
-                      title={f.title}
-                    >
-                      <span className="truncate">{f.title}</span>
-                    </Badge>
-                  ))}
-                  {selectedFiles.length > 2 && (
-                    <Badge variant="secondary" className="text-xs font-normal">
-                      +{selectedFiles.length - 2} tệp khác
-                    </Badge>
-                  )}
-                  <button
-                    type="button"
-                    onClick={onClearScope}
-                    className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
-                    title="Quay lại tìm trên tất cả tài liệu"
-                  >
-                    <X className="h-3 w-3" /> Bỏ lọc
-                  </button>
-                </>
-              )}
-            </div>
+            <ScopeSummaryBadges selectedFiles={selectedFiles} onClearScope={onClearScope} />
           </div>
         </div>
 

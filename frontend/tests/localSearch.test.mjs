@@ -9,6 +9,7 @@ import {
   extractPinnedBadgesFromMessage,
   extractSavedSearchTurns,
   filterAndCountSessions,
+  formatEvidenceLocation,
   formatFriendlySearchDuration,
   getPinnedEvidenceKey,
   normalizeRecentSearches,
@@ -104,6 +105,20 @@ test("searchHitToCitation maps document and tabular hits for Unified Source Work
   const previewEval = createLocalSearchPreviewEvaluation(tabCit);
   assert.equal(previewEval.allowTabularPreview, true);
   assert.equal(previewEval.isVaultVerified, true);
+  assert.equal(previewEval.isLocalSearchPreview, true);
+
+  assert.equal(
+    formatEvidenceLocation({ kind: "document", page_start: 2, page_end: 5 }),
+    "Trang 2–5"
+  );
+  assert.equal(
+    formatEvidenceLocation({ kind: "document", line_start: 10, line_end: 12 }),
+    "Dòng 10–12"
+  );
+  assert.equal(
+    formatEvidenceLocation({ kind: "tabular", sheet_name: "Rates", row_index: 7 }),
+    "Rates · Dòng 7"
+  );
 });
 
 test("addPinnedEvidence deduplicates and enforces max 12 cap; payload strips UI metadata", () => {

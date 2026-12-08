@@ -163,29 +163,45 @@ export function splitHighlightSegments(
   return segments;
 }
 
-export function formatSearchHitLocation(hit: LocalSearchHit): string {
-  if (hit.kind === "tabular") {
+export function formatEvidenceLocation(
+  input: {
+    kind: "document" | "tabular";
+    sheet_name?: string | null;
+    row_index?: number | null;
+    page_start?: number | null;
+    page_end?: number | null;
+    section_path?: string | null;
+    line_start?: number | null;
+    line_end?: number | null;
+  },
+  fallback = ""
+): string {
+  if (input.kind === "tabular") {
     const parts: string[] = [];
-    if (hit.sheet_name) parts.push(hit.sheet_name);
-    if (hit.row_index !== null && hit.row_index !== undefined) {
-      parts.push(`Dòng ${hit.row_index}`);
+    if (input.sheet_name) parts.push(String(input.sheet_name));
+    if (input.row_index !== null && input.row_index !== undefined) {
+      parts.push(`Dòng ${input.row_index}`);
     }
-    return parts.join(" · ") || "Bảng tính";
+    return parts.join(" · ") || fallback;
   }
-  if (hit.page_start !== null && hit.page_start !== undefined) {
-    if (hit.page_end && hit.page_end !== hit.page_start) {
-      return `Trang ${hit.page_start}–${hit.page_end}`;
+  if (input.page_start !== null && input.page_start !== undefined) {
+    if (input.page_end && input.page_end !== input.page_start) {
+      return `Trang ${input.page_start}–${input.page_end}`;
     }
-    return `Trang ${hit.page_start}`;
+    return `Trang ${input.page_start}`;
   }
-  if (hit.section_path) return hit.section_path;
-  if (hit.line_start !== null && hit.line_start !== undefined) {
-    if (hit.line_end && hit.line_end !== hit.line_start) {
-      return `Dòng ${hit.line_start}–${hit.line_end}`;
+  if (input.section_path) return String(input.section_path);
+  if (input.line_start !== null && input.line_start !== undefined) {
+    if (input.line_end && input.line_end !== input.line_start) {
+      return `Dòng ${input.line_start}–${input.line_end}`;
     }
-    return `Dòng ${hit.line_start}`;
+    return `Dòng ${input.line_start}`;
   }
-  return "Văn bản";
+  return fallback;
+}
+
+export function formatSearchHitLocation(hit: LocalSearchHit): string {
+  return formatEvidenceLocation(hit, hit.kind === "tabular" ? "Bảng tính" : "Văn bản");
 }
 
 export function searchHitToCitation(hit: LocalSearchHit): CitationItem {
@@ -264,6 +280,7 @@ export function createLocalSearchPreviewEvaluation(
     resolvedPageImageUrl: citation.page_image_url ?? null,
     resolvedTabularPreview: null,
     isVaultVerified: true,
+    isLocalSearchPreview: true,
     verifiedGeneration: null,
   };
 }
@@ -334,13 +351,17 @@ export function citationToPinnedEvidence(citation: CitationItem): PinnedEvidence
     file_id: citation.file_id,
     chunk_id: citation.chunk_id,
   };
-  const loc =
-    citation.page_start !== null && citation.page_start !== undefined
-      ? citation.page_end && citation.page_end !== citation.page_start
-        ? `Trang ${citation.page_start}–${citation.page_end}`
-        : `Trang ${citation.page_start}`
-      : citation.section_path ||
-        (citation.line_start ? `Dòng ${citation.line_start}` : "Văn bản");
+  const loc = formatEvidenceLocation(
+    {
+      kind: "document",
+      page_start: citation.page_start,
+      page_end: citation.page_end,
+      section_path: citation.section_path,
+      line_start: citation.line_start,
+      line_end: citation.line_end,
+    },
+    "Văn bản"
+  );
   return {
     key: getPinnedEvidenceKey(ref),
     ref,
@@ -520,22 +541,16 @@ export function extractPinnedBadgesFromMessage(msg: ChatMessage): PinnedMessageB
     if (!item || typeof item !== "object") continue;
     const kind = item.kind === "tabular" ? "tabular" : "document";
     const title = String(item.title ?? item.label ?? "Nguồn đã chọn").trim();
-    let locationLabel = "";
-    if (kind === "tabular") {
-      const parts: string[] = [];
-      if (item.sheet_name) parts.push(String(item.sheet_name));
-      if (item.row_index !== null && item.row_index !== undefined) {
-        parts.push(`Dòng ${item.row_index}`);
-      }
-      locationLabel = parts.join(" · ");
-    } else if (item.page_start !== null && item.page_start !== undefined) {
-      locationLabel =
-        item.page_end && item.page_end !== item.page_start
-          ? `Trang ${item.page_start}–${item.page_end}`
-          : `Trang ${item.page_start}`;
-    } else if (item.section_path) {
-      locationLabel = String(item.section_path);
-    }
+    const locationLabel = formatEvidenceLocation({
+      kind,
+      sheet_name: item.sheet_name ?? null,
+      row_index: item.row_index ?? null,
+      page_start: item.page_start ?? null,
+      page_end: item.page_end ?? null,
+      section_path: item.section_path ?? null,
+      line_start: item.line_start ?? null,
+      line_end: item.line_end ?? null,
+    });
     badges.push({
       key: `${msg.id}-pin-${i}-${item.file_id ?? title}`,
       kind,

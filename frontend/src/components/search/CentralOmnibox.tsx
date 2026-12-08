@@ -12,24 +12,14 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import type {
-  CitationItem,
-  PinnedScopeMode,
-  SearchSourceKind,
-  VaultFileItem,
-} from "@/lib/api";
-import {
-  buildPinnedStarterPrompts,
-  type PinnedEvidenceItem,
-  type WorkspaceMode,
-} from "@/lib/localSearch";
+import type { SearchSourceKind, VaultFileItem } from "@/lib/api";
+import type { WorkspaceMode } from "@/lib/localSearch";
 import { cn } from "@/lib/utils";
 import { ModeSwitchPills } from "./ModeSwitchPills";
-import { PinnedEvidenceTray } from "./PinnedEvidenceTray";
+import { ScopeSummaryBadges } from "./ScopeSummaryBadges";
 
 interface StarterPrompt {
   title: string;
@@ -68,7 +58,7 @@ function buildVaultStarterPrompts(vaultFiles: VaultFileItem[]): StarterPrompt[] 
       prompts.push({
         title: `Đếm danh mục trong ${doc.title}`,
         subtitle: "Quét toàn bộ tài liệu để thống kê phụ lục hoặc danh mục",
-        query: `Trong phần phụ lục hoặc danh mục của ${doc.title} có bao nhiêu mục/mặt hàng?`,
+        query: `Trong phần phụ lục hoặc danh mục của ${doc.title} có bao nhiêu mục?`,
       });
     }
   }
@@ -92,12 +82,6 @@ interface CentralOmniboxProps {
   onChangeSourceKind: (kind: SearchSourceKind) => void;
   recentSearches: string[];
   onClearRecentSearches: () => void;
-  pinnedItems: PinnedEvidenceItem[];
-  pinnedScopeMode: PinnedScopeMode;
-  onChangePinnedScopeMode: (mode: PinnedScopeMode) => void;
-  onRemovePinnedItem: (key: string) => void;
-  onClearPinnedItems: () => void;
-  onPreviewPinnedCitation: (citations: CitationItem[], index: number) => void;
   onSubmitChat: (query: string) => void;
   onSubmitSearch: (query: string, sourceKind?: SearchSourceKind) => void;
   isSearching?: boolean;
@@ -124,12 +108,6 @@ export function CentralOmnibox({
   onChangeSourceKind,
   recentSearches,
   onClearRecentSearches,
-  pinnedItems,
-  pinnedScopeMode,
-  onChangePinnedScopeMode,
-  onRemovePinnedItem,
-  onClearPinnedItems,
-  onPreviewPinnedCitation,
   onSubmitChat,
   onSubmitSearch,
   isSearching = false,
@@ -145,10 +123,7 @@ export function CentralOmnibox({
 
   const isSearchMode = mode === "search";
   const vaultEmpty = vaultFiles.length === 0;
-  const starterPrompts =
-    !isSearchMode && pinnedItems.length > 0
-      ? buildPinnedStarterPrompts(pinnedItems)
-      : buildVaultStarterPrompts(vaultFiles);
+  const starterPrompts = !isSearchMode ? buildVaultStarterPrompts(vaultFiles) : [];
 
   const handleSubmit = () => {
     const clean = draft.trim();
@@ -231,28 +206,14 @@ export function CentralOmnibox({
             <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-foreground">
               {isSearchMode
                 ? "Tìm nguyên văn & bảng tính trên máy"
-                : pinnedItems.length > 0
-                  ? "Hỏi AI từ các nguồn đã chọn"
-                  : "Bạn muốn hỏi gì từ kho tài liệu?"}
+                : "Bạn muốn hỏi gì từ kho tài liệu?"}
             </h2>
             <p className="text-sm text-muted-foreground">
               {isSearchMode
-                ? "Tìm nhanh trong tài liệu · Không dùng AI · Mở ngay trang PDF hoặc dòng Excel gốc."
+                ? "Tìm nhanh trong tài liệu · Không dùng AI · Mở ngay trang PDF hoặc dòng bảng tính gốc."
                 : "Mọi câu trả lời đều kèm trích dẫn nguồn và trang hoặc dòng gốc để đối chiếu."}
             </p>
           </div>
-
-          {/* Pinned evidence tray when bridged to new chat */}
-          {!isSearchMode && pinnedItems.length > 0 && (
-            <PinnedEvidenceTray
-              items={pinnedItems}
-              scopeMode={pinnedScopeMode}
-              onChangeScopeMode={onChangePinnedScopeMode}
-              onRemoveItem={onRemovePinnedItem}
-              onClearAll={onClearPinnedItems}
-              onPreviewCitation={onPreviewPinnedCitation}
-            />
-          )}
 
           {/* Central Omnibox */}
           <div
@@ -267,39 +228,10 @@ export function CentralOmnibox({
             {/* Scope + status line */}
             {(selectedFiles.length > 0 || isSearchMode) && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                  <span className="text-muted-foreground">Phạm vi:</span>
-                  {selectedFiles.length === 0 ? (
-                    <Badge variant="secondary" className="text-xs font-normal">
-                      Tất cả tài liệu
-                    </Badge>
-                  ) : (
-                    <>
-                      {selectedFiles.slice(0, 2).map((f) => (
-                        <Badge
-                          key={f.id}
-                          variant="secondary"
-                          className="text-xs font-normal max-w-[160px]"
-                          title={f.title}
-                        >
-                          <span className="truncate">{f.title}</span>
-                        </Badge>
-                      ))}
-                      {selectedFiles.length > 2 && (
-                        <Badge variant="secondary" className="text-xs font-normal">
-                          +{selectedFiles.length - 2} tệp
-                        </Badge>
-                      )}
-                      <button
-                        type="button"
-                        onClick={onClearScope}
-                        className="inline-flex items-center gap-0.5 rounded-[4px] px-1.5 py-0.5 text-xs text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer"
-                      >
-                        <X className="h-3 w-3" /> Bỏ lọc
-                      </button>
-                    </>
-                  )}
-                </div>
+                <ScopeSummaryBadges
+                  selectedFiles={selectedFiles}
+                  onClearScope={onClearScope}
+                />
 
                 {isSearchMode && (
                   <span className="inline-flex items-center gap-1 rounded-[4px] border border-primary/30 bg-fern-tint px-2 py-0.5 text-[11px] font-medium text-fern-deep shrink-0">
@@ -325,7 +257,7 @@ export function CentralOmnibox({
                         handleSubmit();
                       }
                     }}
-                    placeholder="Nhập mã số, số hiệu văn bản, tên hàng hoặc cụm từ…"
+                    placeholder="Nhập mã định danh, số hiệu văn bản hoặc cụm từ…"
                     aria-label="Từ khóa tra cứu"
                     className="h-12 pl-9 pr-8 bg-background text-[15px]"
                     autoFocus
@@ -368,11 +300,7 @@ export function CentralOmnibox({
                       handleSubmit();
                     }
                   }}
-                  placeholder={
-                    pinnedItems.length > 0
-                      ? "Đặt câu hỏi phân tích, tính toán hoặc đối chiếu từ các nguồn đã chọn…"
-                      : "Đặt câu hỏi về văn bản, PDF scan hoặc bảng tính… (Enter để gửi)"
-                  }
+                  placeholder="Đặt câu hỏi về văn bản, PDF scan hoặc bảng tính… (Enter để gửi)"
                   rows={2}
                   className="min-h-[56px] max-h-40 resize-none bg-background text-[15px]"
                   disabled={isStreaming}
@@ -472,7 +400,7 @@ export function CentralOmnibox({
             </div>
           ) : (
             starterPrompts.length > 0 && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
                 {starterPrompts.map((item) => (
                   <button
                     key={item.title}
