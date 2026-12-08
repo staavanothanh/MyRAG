@@ -12,6 +12,7 @@ import {
   List,
   Menu,
   PanelLeftOpen,
+  Paperclip,
   RefreshCw,
   RotateCw,
   Search,
@@ -37,12 +38,20 @@ import type {
   CitationItem,
   ConflictEventPayload,
   MemoryEventPayload,
+  PinnedScopeMode,
   VaultFileItem,
   VerificationResult,
 } from "@/lib/api";
 import { getInterruptedTurnCopy, type InterruptedChatTurn } from "@/lib/chatInterrupted";
+import {
+  buildPinnedStarterPrompts,
+  extractPinnedBadgesFromMessage,
+  type PinnedEvidenceItem,
+} from "@/lib/localSearch";
 import { getVerificationDisplay } from "@/lib/verification";
 import { cn } from "@/lib/utils";
+import { ModeSwitchPills } from "./search/ModeSwitchPills";
+import { PinnedEvidenceTray } from "./search/PinnedEvidenceTray";
 
 interface ChatWorkspaceProps {
   session: ChatSession | undefined;
@@ -50,6 +59,13 @@ interface ChatWorkspaceProps {
   vaultFiles: VaultFileItem[];
   selectedFiles: { id: string; title: string }[];
   onClearScope: () => void;
+  pinnedItems?: PinnedEvidenceItem[];
+  pinnedScopeMode?: PinnedScopeMode;
+  onChangePinnedScopeMode?: (mode: PinnedScopeMode) => void;
+  onRemovePinnedItem?: (key: string) => void;
+  onClearPinnedItems?: () => void;
+  onPreviewPinnedCitation?: (citations: CitationItem[], index: number) => void;
+  onSwitchToSearchMode?: () => void;
   pendingUserQuery: string | null;
   streamingText: string;
   streamingStatus: string;
@@ -402,6 +418,13 @@ export function ChatWorkspace({
   vaultFiles,
   selectedFiles,
   onClearScope,
+  pinnedItems = [],
+  pinnedScopeMode = "pinned_plus_retrieve",
+  onChangePinnedScopeMode,
+  onRemovePinnedItem,
+  onClearPinnedItems,
+  onPreviewPinnedCitation,
+  onSwitchToSearchMode,
   pendingUserQuery,
   streamingText,
   streamingStatus,
@@ -438,7 +461,10 @@ export function ChatWorkspace({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [expandedCitations, setExpandedCitations] = useState<Record<string, boolean>>({});
 
-  const starterPrompts = buildStarterPrompts(vaultFiles);
+  const starterPrompts =
+    pinnedItems.length > 0
+      ? buildPinnedStarterPrompts(pinnedItems)
+      : buildStarterPrompts(vaultFiles);
 
   const handleCopyAnswer = async (msgId: string, content: string) => {
     try {
@@ -660,7 +686,12 @@ export function ChatWorkspace({
             </div>
 
             {starterPrompts.length > 0 && (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <div
+                className={cn(
+                  "grid grid-cols-1 gap-2.5",
+                  pinnedItems.length > 0 ? "sm:grid-cols-3" : "sm:grid-cols-2"
+                )}
+              >
                 {starterPrompts.map((item) => (
                   <button
                     key={item.title}
@@ -704,8 +735,38 @@ export function ChatWorkspace({
               )}
             >
               {m.role === "user" ? (
-                <div className="rounded-lg bg-primary px-4 py-2.5 text-[15px] leading-relaxed text-primary-foreground max-w-[82%]">
-                  <p className="whitespace-pre-wrap">{m.content}</p>
+                <div className="flex flex-col items-end gap-1.5 max-w-[85%]">
+                  <div className="rounded-lg bg-primary px-4 py-2.5 text-[15px] leading-relaxed text-primary-foreground">
+                    <p className="whitespace-pre-wrap">{m.content}</p>
+                  </div>
+                  {(() => {
+                    const badges = extractPinnedBadgesFromMessage(m);
+                    if (badges.length === 0) return null;
+                    return (
+                      <div
+                        data-testid="user-message-pinned-badges"
+                        className="flex flex-wrap justify-end gap-1"
+                      >
+                        {badges.map((b) => (
+                          <span
+                            key={b.key}
+                            className="inline-flex items-center gap-1 rounded-[4px] border border-border bg-card px-2 py-0.5 text-[11px] text-muted-foreground max-w-[240px]"
+                            title={
+                              b.locationLabel ? `${b.title} · ${b.locationLabel}` : b.title
+                            }
+                          >
+                            <Paperclip className="h-3 w-3 text-primary shrink-0" />
+                            <span className="truncate font-medium text-foreground">{b.title}</span>
+                            {b.locationLabel && (
+                              <span className="shrink-0 font-mono text-[10px]">
+                                · {b.locationLabel}
+                              </span>
+                            )}
+                          </span>
+                        ))}
+                      </div>
+                    );
+                  })()}
                 </div>
               ) : (
                 <>
@@ -1072,6 +1133,19 @@ export function ChatWorkspace({
 
       <div className="border-t border-border bg-card/40 p-3">
         <div className="relative mx-auto max-w-3xl space-y-2">
+          {pinnedItems.length > 0 &&
+            onChangePinnedScopeMode &&
+            onRemovePinnedItem &&
+            onPreviewPinnedCitation && (
+              <PinnedEvidenceTray
+                items={pinnedItems}
+                scopeMode={pinnedScopeMode}
+                onChangeScopeMode={onChangePinnedScopeMode}
+                onRemoveItem={onRemovePinnedItem}
+                onClearAll={onClearPinnedItems}
+                onPreviewCitation={onPreviewPinnedCitation}
+              />
+            )}
           {isSlashMenuOpen && (
             <div
               role="listbox"
@@ -1209,18 +1283,29 @@ export function ChatWorkspace({
               </Button>
             )}
           </div>
-          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground px-1">
-            <button
-              type="button"
-              onClick={handleToggleSlashMenu}
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-accent hover:text-foreground transition-colors"
-            >
-              <span>Gõ</span>
-              <code className="rounded border border-border bg-background px-1 font-mono text-[11px]">
-                /
-              </code>
-              <span>để mở lệnh nhanh</span>
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground px-1">
+            <div className="flex flex-wrap items-center gap-2">
+              {onSwitchToSearchMode && (
+                <ModeSwitchPills
+                  mode="chat"
+                  onChangeMode={(next) => {
+                    if (next === "search") onSwitchToSearchMode();
+                  }}
+                  compact
+                />
+              )}
+              <button
+                type="button"
+                onClick={handleToggleSlashMenu}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 hover:bg-accent hover:text-foreground transition-colors"
+              >
+                <span>Gõ</span>
+                <code className="rounded border border-border bg-background px-1 font-mono text-[11px]">
+                  /
+                </code>
+                <span>để mở lệnh nhanh</span>
+              </button>
+            </div>
             <span>Luôn đối chiếu theo tài liệu gốc</span>
           </div>
         </div>
