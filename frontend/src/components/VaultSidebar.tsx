@@ -311,17 +311,17 @@ export function VaultSidebar({
             </button>
           </div>
 
-          {/* 3 compact filter pills: Tất cả · Trò chuyện · Tra cứu */}
+          {/* 3 compact segmented tabs on one clean row: Tất cả · Trò chuyện · Tra cứu */}
           <div
             role="tablist"
             aria-label="Lọc loại phiên"
-            className="flex flex-wrap items-center gap-1 px-0.5"
+            className="flex w-full items-center gap-0.5 rounded-[5px] border border-border bg-muted/45 p-0.5"
           >
             {(
               [
-                { value: "all", label: `Tất cả (${sessionCounts.all})` },
-                { value: "chat", label: `Trò chuyện (${sessionCounts.chat})` },
-                { value: "search", label: `Tra cứu (${sessionCounts.search})` },
+                { value: "all", label: "Tất cả", count: sessionCounts.all },
+                { value: "chat", label: "Trò chuyện", count: sessionCounts.chat },
+                { value: "search", label: "Tra cứu", count: sessionCounts.search },
               ] as const
             ).map((pill) => {
               const active = sessionModeFilter === pill.value;
@@ -334,18 +334,21 @@ export function VaultSidebar({
                   data-testid={`sidebar-filter-${pill.value}`}
                   onClick={() => setSessionModeFilter(pill.value)}
                   className={cn(
-                    "whitespace-nowrap rounded-[4px] border px-2 py-1 text-[11px] transition-colors duration-[120ms] cursor-pointer text-center",
+                    "flex-1 inline-flex items-center justify-center gap-1 whitespace-nowrap rounded-[4px] px-1.5 py-1 text-[11px] leading-none transition-colors duration-[120ms] cursor-pointer",
                     active && pill.value === "search"
-                      ? "border-primary/40 bg-fern-tint text-fern-deep font-medium"
+                      ? "bg-fern-tint text-fern-deep font-medium"
                       : active && pill.value === "chat"
-                        ? "border-teal/40 bg-teal-tint text-teal-deep font-medium"
+                        ? "bg-teal-tint text-teal-deep font-medium"
                         : active
-                          ? "border-border bg-sidebar-accent text-sidebar-accent-foreground font-medium"
-                          : "border-transparent text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground"
+                          ? "bg-background text-foreground font-medium shadow-soft"
+                          : "text-muted-foreground hover:text-foreground"
                   )}
-                  title={pill.label}
+                  title={`${pill.label} (${pill.count})`}
                 >
-                  {pill.label}
+                  <span>{pill.label}</span>
+                  <span className="font-mono text-[10px] tabular-nums opacity-75">
+                    {pill.count}
+                  </span>
                 </button>
               );
             })}

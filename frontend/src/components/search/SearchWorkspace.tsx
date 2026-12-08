@@ -2,14 +2,13 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   Loader2,
   Menu,
   PanelLeftOpen,
   RefreshCw,
   Search,
-  ShieldCheck,
   Sparkles,
-  AlertTriangle,
   X,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -17,13 +16,14 @@ import { Input } from "@/components/ui/input";
 import type {
   ChatSession,
   LocalSearchHit,
-  SearchSourceKind,
   VaultFileItem,
   VaultSearchResponse,
 } from "@/lib/api";
 import {
+  buildAvailableFileFormatOptions,
   formatFriendlySearchDuration,
   getPinnedEvidenceKey,
+  hitMatchesFormatFilter,
   MAX_PINNED_EVIDENCE,
   searchHitToPinnedEvidence,
   type PinnedEvidenceItem,
@@ -41,15 +41,15 @@ interface SearchWorkspaceProps {
   selectedFiles: { id: string; title: string }[];
   onClearFileScope: () => void;
   activeQuery: string;
-  sourceKind: SearchSourceKind;
-  onChangeSourceKind: (kind: SearchSourceKind) => void;
+  formatFilter: string;
+  onChangeFormatFilter: (formatId: string) => void;
   searchResult: VaultSearchResponse | null;
   savedTurns: SavedLocalSearchTurn[];
   selectedTurnId: string | null;
   onSelectSavedTurn: (turnId: string) => void;
   isSearching: boolean;
   searchError: string | null;
-  onExecuteSearch: (query: string, kindOverride?: SearchSourceKind) => void;
+  onExecuteSearch: (query: string, formatIdOverride?: string) => void;
   onResetFiltersAndSearch: () => void;
   onFallbackAskAi: (query: string) => void;
   onSwitchToChatMode: () => void;
@@ -69,8 +69,8 @@ export function SearchWorkspace({
   selectedFiles,
   onClearFileScope,
   activeQuery,
-  sourceKind,
-  onChangeSourceKind,
+  formatFilter,
+  onChangeFormatFilter,
   searchResult,
   savedTurns,
   selectedTurnId,
@@ -116,17 +116,35 @@ export function SearchWorkspace({
     document: hits.filter((h) => h.kind === "document").length,
   };
 
+  const formatOptions = useMemo(
+    () => buildAvailableFileFormatOptions(vaultFiles),
+    [vaultFiles]
+  );
+  const activeFormatId = formatOptions.some((o) => o.id === formatFilter)
+    ? formatFilter
+    : "all";
+  const activeFormatOption = formatOptions.find((o) => o.id === activeFormatId) ?? formatOptions[0];
+
   const displayedHits = useMemo(() => {
-    if (sourceKind === "all") return hits;
-    return hits.filter((h) => h.kind === sourceKind);
-  }, [hits, sourceKind]);
+    if (activeFormatId === "all") return hits;
+    return hits.filter((h) => hitMatchesFormatFilter(h, activeFormatId));
+  }, [hits, activeFormatId]);
+
+  const singleDocFormat =
+    formatOptions.filter((o) => o.id !== "all" && o.sourceKind === "document").length === 1;
+  const singleTabFormat =
+    formatOptions.filter((o) => o.id !== "all" && o.sourceKind === "tabular").length === 1;
 
   const totalForActiveKind =
-    sourceKind === "tabular"
-      ? counts.tabular
-      : sourceKind === "document"
-        ? counts.document
-        : counts.all;
+    activeFormatId === "all"
+      ? counts.all
+      : activeFormatOption?.sourceKind === "tabular"
+        ? singleTabFormat
+          ? counts.tabular
+          : Math.max(displayedHits.length, searchResult ? counts.tabular : 0)
+        : singleDocFormat
+          ? counts.document
+          : Math.max(displayedHits.length, searchResult ? counts.document : 0);
 
   const selectedItems = useMemo(() => Object.values(selectedMap), [selectedMap]);
   const selectedCount = selectedItems.length;
@@ -195,10 +213,10 @@ export function SearchWorkspace({
   const submitDraft = () => {
     const clean = draftQuery.trim();
     if (!clean || isSearching) return;
-    onExecuteSearch(clean, sourceKind);
+    onExecuteSearch(clean, activeFormatId);
   };
 
-  const hasFilters = selectedFiles.length > 0 || sourceKind !== "all";
+  const hasFilters = selectedFiles.length > 0 || activeFormatId !== "all";
 
   return (
     <main className="relative flex flex-1 flex-col min-w-0 bg-background">
@@ -230,9 +248,6 @@ export function SearchWorkspace({
               <h1 className="truncate text-sm font-semibold text-foreground">
                 {session?.title ?? (activeQuery || "Tra cứu tài liệu")}
               </h1>
-              <span className="hidden sm:inline-flex items-center gap-1 rounded-[4px] border border-primary/30 bg-fern-tint px-1.5 py-0.5 text-[11px] font-medium text-fern-deep shrink-0">
-                Chạy trên máy · 0% AI
-              </span>
             </div>
             <div className="mt-0.5">
               <ScopeSummaryBadges
@@ -286,28 +301,44 @@ export function SearchWorkspace({
 
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { value: "all", label: `Tất cả (${counts.all})` },
-                  { value: "tabular", label: `Bảng tính (${counts.tabular})` },
-                  { value: "document", label: `Văn bản (${counts.document})` },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.value}
-                  type="button"
-                  data-testid={`search-filter-${tab.value}`}
-                  onClick={() => onChangeSourceKind(tab.value)}
-                  className={cn(
-                    "min-h-[36px] sm:min-h-0 sm:h-7 rounded-[5px] border px-2.5 text-xs transition-colors duration-[120ms] cursor-pointer",
-                    sourceKind === tab.value
-                      ? "border-primary/45 bg-fern-tint text-fern-deep font-medium"
-                      : "border-border bg-card text-muted-foreground hover:text-foreground hover:bg-muted/50"
-                  )}
-                >
-                  {tab.label}
-                </button>
-              ))}
+              {formatOptions.map((opt) => {
+                let countBadge: number | null = null;
+                if (searchResult) {
+                  if (opt.id === "all" && activeFormatId === "all") {
+                    countBadge = counts.all;
+                  } else if (activeFormatId === "all") {
+                    if (opt.sourceKind === "tabular" && singleTabFormat) {
+                      countBadge = counts.tabular;
+                    } else if (opt.sourceKind === "document" && singleDocFormat) {
+                      countBadge = counts.document;
+                    }
+                  } else if (opt.id === activeFormatId) {
+                    countBadge =
+                      (opt.sourceKind === "tabular" && singleTabFormat) ||
+                      (opt.sourceKind === "document" && singleDocFormat)
+                        ? totalForActiveKind
+                        : displayedHits.length;
+                  }
+                }
+                const labelText =
+                  countBadge !== null ? `${opt.label} (${countBadge})` : opt.label;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-testid={`search-filter-${opt.id}`}
+                    onClick={() => onChangeFormatFilter(opt.id)}
+                    className={cn(
+                      "min-h-[36px] sm:min-h-0 sm:h-7 rounded-[5px] border px-2.5 text-xs transition-colors duration-[120ms] cursor-pointer",
+                      activeFormatId === opt.id
+                        ? "border-primary/45 bg-fern-tint text-fern-deep font-medium"
+                        : "border-border bg-card text-muted-foreground hover:text-foreground hover:bg-muted/50"
+                    )}
+                  >
+                    {labelText}
+                  </button>
+                );
+              })}
             </div>
 
             <div className="flex items-center gap-2 text-xs text-muted-foreground">
@@ -347,7 +378,7 @@ export function SearchWorkspace({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={() => onExecuteSearch(activeQuery, sourceKind)}
+                  onClick={() => onExecuteSearch(activeQuery, activeFormatId)}
                   className="h-7 px-2 text-xs gap-1 text-muted-foreground hover:text-foreground"
                   title="Tìm lại theo trạng thái kho mới nhất"
                 >
@@ -535,10 +566,6 @@ export function SearchWorkspace({
                 }}
                 compact
               />
-              <span className="hidden sm:inline-flex items-center gap-1 text-[11px] text-muted-foreground">
-                <ShieldCheck className="h-3.5 w-3.5 text-primary" />
-                <span>Chạy trên máy · 0% AI</span>
-              </span>
             </div>
             <span className="hidden md:inline text-[11px]">
               ↑ ↓ xem trước · Space chọn nhiều · Esc đóng khung nguồn

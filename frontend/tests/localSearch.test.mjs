@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   MAX_PINNED_EVIDENCE,
   addPinnedEvidence,
+  buildAvailableFileFormatOptions,
   buildPinnedStarterPrompts,
   citationToPinnedEvidence,
   createLocalSearchPreviewEvaluation,
@@ -11,9 +12,11 @@ import {
   filterAndCountSessions,
   formatEvidenceLocation,
   formatFriendlySearchDuration,
+  formatHitTypeBadge,
   getPinnedEvidenceKey,
   normalizeRecentSearches,
   removePinnedEvidence,
+  resolveSearchFormatQueryParams,
   searchHitToCitation,
   searchHitToPinnedEvidence,
   splitHighlightSegments,
@@ -282,4 +285,64 @@ test("extractSavedSearchTurns and extractPinnedBadgesFromMessage parse persisted
 
   const prompts = buildPinnedStarterPrompts([searchHitToPinnedEvidence(makeTabularHit())]);
   assert.equal(prompts.length, 3);
+});
+
+test("buildAvailableFileFormatOptions builds dynamic format pills from active vault files", () => {
+  const sampleFiles = [
+    {
+      id: "f1",
+      rel_path: "docs/a.pdf",
+      title: "a.pdf",
+      collection: "root",
+      file_ext: ".pdf",
+      file_size: 100,
+      track: "track_b",
+      status: "indexed",
+      chunk_count: 10,
+      lifecycle_status: "active",
+    },
+    {
+      id: "f2",
+      rel_path: "sheets/b.xlsx",
+      title: "b.xlsx",
+      collection: "root",
+      file_ext: ".xlsx",
+      file_size: 200,
+      track: "track_a",
+      status: "indexed",
+      chunk_count: 1,
+      lifecycle_status: "active",
+    },
+    {
+      id: "f3",
+      rel_path: "notes/c.md",
+      title: "c.md",
+      collection: "root",
+      file_ext: ".md",
+      file_size: 50,
+      track: "track_c",
+      status: "indexed",
+      chunk_count: 2,
+      lifecycle_status: "archived",
+    },
+  ];
+
+  const opts = buildAvailableFileFormatOptions(sampleFiles);
+  assert.deepEqual(
+    opts.map((o) => o.label),
+    ["Tất cả", "PDF", "Excel"]
+  );
+
+  const pdfParams = resolveSearchFormatQueryParams({
+    formatId: "pdf",
+    vaultFiles: sampleFiles,
+    selectedFileIds: [],
+  });
+  assert.equal(pdfParams.sourceKind, "document");
+  assert.deepEqual(pdfParams.fileIds, ["f1"]);
+
+  const hitBadge = formatHitTypeBadge(
+    makeTabularHit({ title: "BieuThue.xlsx", rel_path: "BieuThue.xlsx" })
+  );
+  assert.equal(hitBadge, "Excel");
 });

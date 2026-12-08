@@ -158,8 +158,8 @@ function QuickSwitcherInner({
     ? [
         {
           id: "act-local-search",
-          group: "Tra cứu cục bộ · 0% AI",
-          label: `Tra cứu «${rawTrimmed}» trong nội dung tài liệu (0% AI)`,
+          group: "Tra cứu trực tiếp",
+          label: `Tra cứu «${rawTrimmed}» trong tài liệu`,
           keywords: rawTrimmed.toLowerCase(),
           kind: "local_search",
           onSelect: () => closeAnd(() => onSearchVault(rawTrimmed)),

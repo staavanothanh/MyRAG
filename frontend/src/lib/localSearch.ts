@@ -7,6 +7,7 @@ import type {
   PinnedEvidenceRef,
   SearchSourceKind,
   SessionMode,
+  VaultFileItem,
   VaultSearchResponse,
 } from "./api";
 import type { CitationPreviewEvaluation } from "./citationSafety";
@@ -273,7 +274,7 @@ export function createLocalSearchPreviewEvaluation(
     allowPageImagePreview: Boolean(citation.page_image_url),
     allowStoredContentPreview: true,
     bannerKind: "info",
-    bannerTitle: "Nguồn từ kho · 0% AI",
+    bannerTitle: "Nguồn đối chiếu từ kho",
     bannerDetail:
       "Đang hiển thị nguyên văn trực tiếp từ tài liệu trên máy để bạn đối chiếu.",
     resolvedContent: citation.content || citation.excerpt || null,
@@ -581,4 +582,181 @@ export function buildPinnedStarterPrompts(items: PinnedEvidenceItem[]): PinnedSt
       query: `Phân tích điều kiện áp dụng, ngoại lệ và các rủi ro cần lưu ý từ ${countLabel}.`,
     },
   ];
+}
+
+export interface SearchFileFormatOption {
+  id: string;
+  label: string;
+  sourceKind: SearchSourceKind;
+  fileIds: string[];
+  fileCount: number;
+}
+
+const KNOWN_FORMAT_SPECS: Record<
+  string,
+  { id: string; label: string; sourceKind: SearchSourceKind; order: number }
+> = {
+  ".pdf": { id: "pdf", label: "PDF", sourceKind: "document", order: 1 },
+  ".xlsx": { id: "excel", label: "Excel", sourceKind: "tabular", order: 2 },
+  ".xls": { id: "excel", label: "Excel", sourceKind: "tabular", order: 2 },
+  ".xlsm": { id: "excel", label: "Excel", sourceKind: "tabular", order: 2 },
+  ".docx": { id: "word", label: "Word", sourceKind: "document", order: 3 },
+  ".doc": { id: "word", label: "Word", sourceKind: "document", order: 3 },
+  ".md": { id: "markdown", label: "Markdown", sourceKind: "document", order: 4 },
+  ".markdown": { id: "markdown", label: "Markdown", sourceKind: "document", order: 4 },
+  ".txt": { id: "txt", label: "TXT", sourceKind: "document", order: 5 },
+  ".csv": { id: "csv", label: "CSV", sourceKind: "tabular", order: 6 },
+};
+
+function extractExtFromName(name?: string | null): string {
+  const clean = (name ?? "").trim().toLowerCase();
+  const dot = clean.lastIndexOf(".");
+  if (dot < 0 || dot === clean.length - 1) return "";
+  return clean.slice(dot);
+}
+
+export function resolveFileFormatMeta(
+  fileExt?: string | null,
+  fallbackKind?: "tabular" | "document"
+): { id: string; label: string; sourceKind: SearchSourceKind; order: number } {
+  const ext = (fileExt ?? "").trim().toLowerCase();
+  const dotted = ext ? (ext.startsWith(".") ? ext : `.${ext}`) : "";
+  if (dotted && KNOWN_FORMAT_SPECS[dotted]) {
+    return KNOWN_FORMAT_SPECS[dotted];
+  }
+  if (dotted.length > 1) {
+    const raw = dotted.slice(1);
+    return {
+      id: raw,
+      label: raw.toUpperCase(),
+      sourceKind: fallbackKind === "tabular" ? "tabular" : "document",
+      order: 50,
+    };
+  }
+  if (fallbackKind === "tabular") {
+    return { id: "tabular", label: "Bảng tính", sourceKind: "tabular", order: 90 };
+  }
+  return { id: "document", label: "Tài liệu", sourceKind: "document", order: 91 };
+}
+
+export function buildAvailableFileFormatOptions(
+  vaultFiles: VaultFileItem[]
+): SearchFileFormatOption[] {
+  const activeFiles = vaultFiles.filter(
+    (f) => !f.lifecycle_status || f.lifecycle_status === "active"
+  );
+  const grouped = new Map<
+    string,
+    { label: string; sourceKind: SearchSourceKind; fileIds: string[]; order: number }
+  >();
+
+  for (const file of activeFiles) {
+    const ext = file.file_ext || extractExtFromName(file.rel_path || file.title);
+    const meta = resolveFileFormatMeta(ext, file.track === "track_a" ? "tabular" : "document");
+    const existing = grouped.get(meta.id);
+    if (existing) {
+      existing.fileIds.push(file.id);
+    } else {
+      grouped.set(meta.id, {
+        label: meta.label,
+        sourceKind: meta.sourceKind,
+        fileIds: [file.id],
+        order: meta.order,
+      });
+    }
+  }
+
+  const formatOptions: SearchFileFormatOption[] = Array.from(grouped.entries())
+    .sort((a, b) => a[1].order - b[1].order || a[1].label.localeCompare(b[1].label, "vi"))
+    .map(([id, info]) => ({
+      id,
+      label: info.label,
+      sourceKind: info.sourceKind,
+      fileIds: info.fileIds,
+      fileCount: info.fileIds.length,
+    }));
+
+  return [
+    {
+      id: "all",
+      label: "Tất cả",
+      sourceKind: "all",
+      fileIds: activeFiles.map((f) => f.id),
+      fileCount: activeFiles.length,
+    },
+    ...formatOptions,
+  ];
+}
+
+export function resolveSearchFormatQueryParams(input: {
+  formatId: string;
+  vaultFiles: VaultFileItem[];
+  selectedFileIds: string[];
+}): { formatId: string; sourceKind: SearchSourceKind; fileIds: string[] | null } {
+  const { formatId, vaultFiles, selectedFileIds } = input;
+  const options = buildAvailableFileFormatOptions(vaultFiles);
+  const picked = options.find((o) => o.id === formatId);
+  if (!picked || picked.id === "all") {
+    return {
+      formatId: "all",
+      sourceKind: "all",
+      fileIds: selectedFileIds.length > 0 ? selectedFileIds : null,
+    };
+  }
+  const formatIdSet = new Set(picked.fileIds);
+  const scopedIds =
+    selectedFileIds.length > 0
+      ? selectedFileIds.filter((id) => formatIdSet.has(id))
+      : picked.fileIds;
+  return {
+    formatId: picked.id,
+    sourceKind: picked.sourceKind,
+    fileIds: scopedIds,
+  };
+}
+
+export function hitMatchesFormatFilter(hit: LocalSearchHit, formatId: string): boolean {
+  if (!formatId || formatId === "all") return true;
+  const ext = extractExtFromName(hit.rel_path || hit.title);
+  const meta = resolveFileFormatMeta(ext, hit.kind);
+  return meta.id === formatId;
+}
+
+export function formatHitTypeBadge(hit: LocalSearchHit): string {
+  const ext = extractExtFromName(hit.rel_path || hit.title);
+  return resolveFileFormatMeta(ext, hit.kind).label;
+}
+
+export function inferFormatFilterFromSavedTurn(
+  turn: SavedLocalSearchTurn,
+  vaultFiles: VaultFileItem[],
+  selectedFileIds: string[]
+): string {
+  const options = buildAvailableFileFormatOptions(vaultFiles);
+  if (turn.fileIds && turn.fileIds.length > 0) {
+    const turnSet = new Set(turn.fileIds);
+    for (const opt of options) {
+      if (opt.id === "all") continue;
+      const optSet = new Set(opt.fileIds);
+      const expected =
+        selectedFileIds.length > 0
+          ? selectedFileIds.filter((id) => optSet.has(id))
+          : opt.fileIds;
+      if (
+        expected.length === turnSet.size &&
+        expected.every((id) => turnSet.has(id))
+      ) {
+        return opt.id;
+      }
+    }
+  }
+  if (turn.sourceKind === "tabular") {
+    const tabOpts = options.filter((o) => o.id !== "all" && o.sourceKind === "tabular");
+    if (tabOpts.length === 1) return tabOpts[0].id;
+  }
+  if (turn.sourceKind === "document") {
+    const docOpts = options.filter((o) => o.id !== "all" && o.sourceKind === "document");
+    if (docOpts.length === 1) return docOpts[0].id;
+  }
+  return "all";
 }

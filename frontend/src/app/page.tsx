@@ -24,7 +24,6 @@ import {
   type MemoryEventPayload,
   myragApi,
   type PinnedScopeMode,
-  type SearchSourceKind,
   type SettingsUpdatePayload,
   streamChat,
   type VaultFileItem,
@@ -47,10 +46,12 @@ import {
   citationToPinnedEvidence,
   createLocalSearchPreviewEvaluation,
   extractSavedSearchTurns,
+  inferFormatFilterFromSavedTurn,
   normalizeRecentSearches,
   type PinnedEvidenceItem,
   RECENT_SEARCHES_STORAGE_KEY,
   removePinnedEvidence,
+  resolveSearchFormatQueryParams,
   resolveSessionMode,
   searchHitToCitation,
   searchHitToPinnedEvidence,
@@ -130,11 +131,11 @@ export default function HomePage() {
   const [inspectingFile, setInspectingFile] = useState<VaultFileItem | null>(null);
 
   // Local Search & Pinned AI Bridge state
-  const [searchSourceKind, setSearchSourceKind] = useState<SearchSourceKind>("all");
-  const [searchKindOverride, setSearchKindOverride] = useState<{
+  const [searchFormatFilter, setSearchFormatFilter] = useState<string>("all");
+  const [searchFormatOverride, setSearchFormatOverride] = useState<{
     sessionId: string | null;
     turnId: string | null;
-    kind: SearchSourceKind;
+    formatId: string;
   } | null>(null);
   const recentSearches = useSyncExternalStore(
     subscribeRecentSearches,
@@ -782,17 +783,17 @@ export default function HomePage() {
     async (
       rawQuery: string,
       options?: {
-        sourceKind?: SearchSourceKind;
-        fileIdsOverride?: string[] | null;
+        formatFilter?: string;
+        selectedFileIdsOverride?: string[];
         forceNewSession?: boolean;
       }
     ) => {
       const cleanQuery = rawQuery.trim();
       if (!cleanQuery) return;
 
-      const kindToUse = options?.sourceKind ?? searchSourceKind;
-      setSearchSourceKind(kindToUse);
-      setSearchKindOverride(null);
+      const formatToUse = options?.formatFilter ?? searchFormatFilter;
+      setSearchFormatFilter(formatToUse);
+      setSearchFormatOverride(null);
       recordRecentSearch(cleanQuery);
 
       searchAbortRef.current?.abort();
@@ -833,20 +834,26 @@ export default function HomePage() {
           error: null,
         });
 
-        const fileIdsToUse =
-          options?.fileIdsOverride !== undefined
-            ? options.fileIdsOverride
-            : selectedFileIds.length > 0
-              ? selectedFileIds
-              : null;
+        const baseSelectedFileIds =
+          options?.selectedFileIdsOverride !== undefined
+            ? options.selectedFileIdsOverride
+            : selectedFileIds;
+        const activeVaultFiles = (tree?.collections ?? []).flatMap((col) =>
+          col.files.filter((f) => !f.lifecycle_status || f.lifecycle_status === "active")
+        );
+        const resolved = resolveSearchFormatQueryParams({
+          formatId: formatToUse,
+          vaultFiles: activeVaultFiles,
+          selectedFileIds: baseSelectedFileIds,
+        });
 
         const resp = await myragApi.searchVault(
           {
             query: cleanQuery,
             session_id: sid,
             collections: null,
-            file_ids: fileIdsToUse,
-            source_kind: kindToUse,
+            file_ids: resolved.fileIds,
+            source_kind: resolved.sourceKind,
             limit: 40,
             offset: 0,
           },
@@ -880,7 +887,15 @@ export default function HomePage() {
         setIsSearching(false);
       }
     },
-    [activeSessionId, queryClient, recordRecentSearch, searchSourceKind, selectedFileIds, sessions]
+    [
+      activeSessionId,
+      queryClient,
+      recordRecentSearch,
+      searchFormatFilter,
+      selectedFileIds,
+      sessions,
+      tree,
+    ]
   );
 
   const handleBridgeItemsToAi = useCallback(
@@ -1065,14 +1080,22 @@ export default function HomePage() {
     savedSearchTurns[savedSearchTurns.length - 1] ??
     null;
   const activeTurnId = activeSavedTurn?.id ?? null;
-  const effectiveSearchSourceKind: SearchSourceKind =
+  const vaultFiles = (tree?.collections ?? []).flatMap((col) =>
+    col.files.filter((f) => !f.lifecycle_status || f.lifecycle_status === "active")
+  );
+  const selectedFiles = vaultFiles
+    .filter((f) => selectedFileIds.includes(f.id))
+    .map((f) => ({ id: f.id, title: f.title }));
+  const effectiveSearchFormatFilter =
     liveSearchState.sessionId === activeSessionId
-      ? searchSourceKind
-      : searchKindOverride &&
-          searchKindOverride.sessionId === activeSessionId &&
-          searchKindOverride.turnId === activeTurnId
-        ? searchKindOverride.kind
-        : (activeSavedTurn?.sourceKind ?? searchSourceKind);
+      ? searchFormatFilter
+      : searchFormatOverride &&
+          searchFormatOverride.sessionId === activeSessionId &&
+          searchFormatOverride.turnId === activeTurnId
+        ? searchFormatOverride.formatId
+        : activeSavedTurn
+          ? inferFormatFilterFromSavedTurn(activeSavedTurn, vaultFiles, selectedFileIds)
+          : searchFormatFilter;
   const activeSearchResult =
     liveSearchState.sessionId === activeSessionId && liveSearchState.result
       ? liveSearchState.result
@@ -1125,12 +1148,6 @@ export default function HomePage() {
     messages,
     dismissedKeys: dismissedInterruptKeys,
   });
-  const vaultFiles = (tree?.collections ?? []).flatMap((col) =>
-    col.files.filter((f) => !f.lifecycle_status || f.lifecycle_status === "active")
-  );
-  const selectedFiles = vaultFiles
-    .filter((f) => selectedFileIds.includes(f.id))
-    .map((f) => ({ id: f.id, title: f.title }));
 
   const isSyncRunning = syncMutation.isPending || syncStatus?.status === "running";
   const parsedCheckedAtMs = inspection?.checked_at ? Date.parse(inspection.checked_at) : Number.NaN;
@@ -1325,12 +1342,12 @@ export default function HomePage() {
           vaultFiles={vaultFiles}
           selectedFiles={selectedFiles}
           onClearScope={() => setSelectedFileIds([])}
-          sourceKind={searchSourceKind}
-          onChangeSourceKind={setSearchSourceKind}
+          formatFilter={searchFormatFilter}
+          onChangeFormatFilter={setSearchFormatFilter}
           recentSearches={recentSearches}
           onClearRecentSearches={clearRecentSearches}
           onSubmitChat={(q) => void handleSendMessage(q)}
-          onSubmitSearch={(q, kind) => void handleExecuteLocalSearch(q, { sourceKind: kind })}
+          onSubmitSearch={(q, fmt) => void handleExecuteLocalSearch(q, { formatFilter: fmt })}
           isSearching={isSearching}
           isStreaming={isStreaming}
           searchError={activeSearchError}
@@ -1349,22 +1366,22 @@ export default function HomePage() {
             setSelectedFileIds([]);
             if (activeSearchQuery) {
               void handleExecuteLocalSearch(activeSearchQuery, {
-                sourceKind: effectiveSearchSourceKind,
-                fileIdsOverride: null,
+                formatFilter: effectiveSearchFormatFilter,
+                selectedFileIdsOverride: [],
               });
             }
           }}
           activeQuery={activeSearchQuery}
-          sourceKind={effectiveSearchSourceKind}
-          onChangeSourceKind={(nextKind) => {
-            setSearchSourceKind(nextKind);
-            setSearchKindOverride({
+          formatFilter={effectiveSearchFormatFilter}
+          onChangeFormatFilter={(nextFormat) => {
+            setSearchFormatFilter(nextFormat);
+            setSearchFormatOverride({
               sessionId: activeSessionId,
               turnId: activeTurnId,
-              kind: nextKind,
+              formatId: nextFormat,
             });
             if (activeSearchQuery) {
-              void handleExecuteLocalSearch(activeSearchQuery, { sourceKind: nextKind });
+              void handleExecuteLocalSearch(activeSearchQuery, { formatFilter: nextFormat });
             }
           }}
           searchResult={activeSearchResult}
@@ -1374,22 +1391,24 @@ export default function HomePage() {
             const pickedTurn = savedSearchTurns.find((t) => t.id === turnId);
             setSelectedSearchTurnId(turnId);
             setLiveSearchState({ sessionId: null, query: "", result: null, error: null });
-            setSearchKindOverride(null);
+            setSearchFormatOverride(null);
             if (pickedTurn) {
-              setSearchSourceKind(pickedTurn.sourceKind);
+              setSearchFormatFilter(
+                inferFormatFilterFromSavedTurn(pickedTurn, vaultFiles, selectedFileIds)
+              );
             }
             setInspectorState(null);
           }}
           isSearching={isSearching}
           searchError={activeSearchError}
-          onExecuteSearch={(q, kind) => void handleExecuteLocalSearch(q, { sourceKind: kind })}
+          onExecuteSearch={(q, fmt) => void handleExecuteLocalSearch(q, { formatFilter: fmt })}
           onResetFiltersAndSearch={() => {
             setSelectedFileIds([]);
-            setSearchSourceKind("all");
+            setSearchFormatFilter("all");
             if (activeSearchQuery) {
               void handleExecuteLocalSearch(activeSearchQuery, {
-                sourceKind: "all",
-                fileIdsOverride: null,
+                formatFilter: "all",
+                selectedFileIdsOverride: [],
               });
             }
           }}

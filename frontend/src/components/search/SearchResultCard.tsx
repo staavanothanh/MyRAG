@@ -4,7 +4,7 @@ import { BookOpen, FileText, Sparkles, Table2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import type { LocalSearchHit } from "@/lib/api";
-import { formatSearchHitLocation } from "@/lib/localSearch";
+import { formatHitTypeBadge, formatSearchHitLocation } from "@/lib/localSearch";
 import { cn } from "@/lib/utils";
 import { HighlightedText } from "./HighlightedText";
 
@@ -32,6 +32,7 @@ export function SearchResultCard({
   onFocusCard,
 }: SearchResultCardProps) {
   const isTabular = hit.kind === "tabular";
+  const typeBadgeLabel = formatHitTypeBadge(hit);
   const locationLabel = formatSearchHitLocation(hit);
   const matchedTerms = hit.matched_terms ?? [];
   const rowCells = hit.row_cells ?? [];
@@ -78,7 +79,7 @@ export function SearchResultCard({
                     : "border-sage/35 bg-sage-tint text-sage-deep"
                 )}
               >
-                {isTabular ? "Bảng tính" : "Văn bản"}
+                {typeBadgeLabel}
               </span>
               <span className="font-mono text-[11px] text-muted-foreground truncate">
                 {locationLabel}

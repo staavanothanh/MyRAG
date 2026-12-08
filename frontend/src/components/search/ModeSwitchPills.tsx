@@ -72,18 +72,6 @@ export function ModeSwitchPills({
           )}
         />
         <span>Tra cứu</span>
-        {!compact && (
-          <span
-            className={cn(
-              "rounded-[4px] border px-1.5 py-0.5 text-[10px] font-mono",
-              mode === "search"
-                ? "border-primary/35 bg-background/75 text-fern-deep"
-                : "border-border bg-muted text-muted-foreground"
-            )}
-          >
-            0% AI
-          </span>
-        )}
       </button>
     </div>
   );

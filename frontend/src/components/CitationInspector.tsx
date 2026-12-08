@@ -267,7 +267,7 @@ export function CitationInspector({
                   {effectiveEval.status === "verifying"
                     ? "Đang đối chiếu kho…"
                     : isLocalSearchPreview
-                      ? "Nguồn từ kho · 0% AI"
+                      ? "Nguồn đối chiếu từ kho"
                       : isVaultVerified
                         ? "Đã xác minh khớp kho"
                         : effectiveEval.bannerTitle}

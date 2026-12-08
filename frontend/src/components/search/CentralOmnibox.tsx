@@ -8,7 +8,6 @@ import {
   PanelLeftOpen,
   Search,
   Send,
-  ShieldCheck,
   Sparkles,
   Trash2,
   X,
@@ -16,8 +15,11 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import type { SearchSourceKind, VaultFileItem } from "@/lib/api";
-import type { WorkspaceMode } from "@/lib/localSearch";
+import type { VaultFileItem } from "@/lib/api";
+import {
+  buildAvailableFileFormatOptions,
+  type WorkspaceMode,
+} from "@/lib/localSearch";
 import { cn } from "@/lib/utils";
 import { ModeSwitchPills } from "./ModeSwitchPills";
 import { ScopeSummaryBadges } from "./ScopeSummaryBadges";
@@ -79,12 +81,12 @@ interface CentralOmniboxProps {
   vaultFiles: VaultFileItem[];
   selectedFiles: { id: string; title: string }[];
   onClearScope: () => void;
-  sourceKind: SearchSourceKind;
-  onChangeSourceKind: (kind: SearchSourceKind) => void;
+  formatFilter: string;
+  onChangeFormatFilter: (formatId: string) => void;
   recentSearches: string[];
   onClearRecentSearches: () => void;
   onSubmitChat: (query: string) => void;
-  onSubmitSearch: (query: string, sourceKind?: SearchSourceKind) => void;
+  onSubmitSearch: (query: string, formatId?: string) => void;
   isSearching?: boolean;
   isStreaming?: boolean;
   searchError?: string | null;
@@ -94,20 +96,14 @@ interface CentralOmniboxProps {
   onOpenQuickSwitcher: () => void;
 }
 
-const SOURCE_KIND_OPTIONS: Array<{ value: SearchSourceKind; label: string }> = [
-  { value: "all", label: "Tất cả" },
-  { value: "tabular", label: "Bảng tính" },
-  { value: "document", label: "Văn bản" },
-];
-
 export function CentralOmnibox({
   mode,
   onChangeMode,
   vaultFiles,
   selectedFiles,
   onClearScope,
-  sourceKind,
-  onChangeSourceKind,
+  formatFilter,
+  onChangeFormatFilter,
   recentSearches,
   onClearRecentSearches,
   onSubmitChat,
@@ -127,13 +123,17 @@ export function CentralOmnibox({
   const isSearchMode = mode === "search";
   const vaultEmpty = vaultFiles.length === 0;
   const starterPrompts = !isSearchMode ? buildVaultStarterPrompts(vaultFiles) : [];
+  const formatOptions = buildAvailableFileFormatOptions(vaultFiles);
+  const activeFormatFilter = formatOptions.some((o) => o.id === formatFilter)
+    ? formatFilter
+    : "all";
 
   const handleSubmit = () => {
     const clean = draft.trim();
     if (!clean) return;
     if (isSearchMode) {
       if (isSearching) return;
-      onSubmitSearch(clean, sourceKind);
+      onSubmitSearch(clean, activeFormatFilter);
     } else {
       if (isStreaming) return;
       setDraft("");
@@ -196,24 +196,24 @@ export function CentralOmnibox({
             <div className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
               {isSearchMode ? (
                 <>
-                  <ShieldCheck className="h-3.5 w-3.5 text-primary" />
-                  <span>Chạy trên máy · 0% AI</span>
+                  <Search className="h-3.5 w-3.5 text-primary" />
+                  <span>Tra cứu trực tiếp</span>
                 </>
               ) : (
                 <>
                   <Sparkles className="h-3.5 w-3.5 text-teal" />
-                  <span>Hỏi đáp &amp; phân tích cùng AI</span>
+                  <span>Hỏi đáp cùng AI</span>
                 </>
               )}
             </div>
             <h2 className="font-display text-xl sm:text-2xl font-semibold tracking-tight text-foreground">
               {isSearchMode
-                ? "Tìm nguyên văn & bảng tính trên máy"
+                ? "Tìm nhanh trong tài liệu"
                 : "Bạn muốn hỏi gì từ kho tài liệu?"}
             </h2>
             <p className="text-sm text-muted-foreground">
               {isSearchMode
-                ? "Tìm nhanh trong tài liệu · Không dùng AI · Mở ngay trang PDF hoặc dòng bảng tính gốc."
+                ? "Tìm chính xác từ khóa, mã số hoặc dòng dữ liệu và mở xem ngay trang tài liệu hay bảng tính gốc."
                 : "Mọi câu trả lời đều kèm trích dẫn nguồn và trang hoặc dòng gốc để đối chiếu."}
             </p>
           </div>
@@ -228,19 +228,13 @@ export function CentralOmnibox({
                 : "border-border focus-within:border-teal/60"
             )}
           >
-            {/* Scope + status line */}
-            {(selectedFiles.length > 0 || isSearchMode) && (
+            {/* Scope line (only shown when files are narrowed in sidebar) */}
+            {selectedFiles.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <ScopeSummaryBadges
                   selectedFiles={selectedFiles}
                   onClearScope={onClearScope}
                 />
-
-                {isSearchMode && (
-                  <span className="inline-flex items-center gap-1 rounded-[4px] border border-primary/30 bg-fern-tint px-2 py-0.5 text-[11px] font-medium text-fern-deep shrink-0">
-                    Chạy trên máy · 0% AI
-                  </span>
-                )}
               </div>
             )}
 
@@ -356,25 +350,27 @@ export function CentralOmnibox({
                 </div>
               )}
 
-              {/* Source kind filters */}
-              <div className="flex flex-wrap items-center justify-center gap-1.5">
-                {SOURCE_KIND_OPTIONS.map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    data-testid={`omnibox-kind-${opt.value}`}
-                    onClick={() => onChangeSourceKind(opt.value)}
-                    className={cn(
-                      "min-h-[36px] sm:min-h-0 sm:h-7 rounded-[5px] border px-3 text-xs transition-colors duration-[120ms] cursor-pointer",
-                      sourceKind === opt.value
-                        ? "border-primary/45 bg-fern-tint text-fern-deep font-medium"
-                        : "border-border bg-card text-muted-foreground hover:text-foreground hover:bg-muted/50"
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
+              {/* Dynamic file format filters based on available vault files */}
+              {formatOptions.length > 1 && (
+                <div className="flex flex-wrap items-center justify-center gap-1.5">
+                  {formatOptions.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`omnibox-format-${opt.id}`}
+                      onClick={() => onChangeFormatFilter(opt.id)}
+                      className={cn(
+                        "min-h-[36px] sm:min-h-0 sm:h-7 rounded-[5px] border px-3 text-xs transition-colors duration-[120ms] cursor-pointer",
+                        activeFormatFilter === opt.id
+                          ? "border-primary/45 bg-fern-tint text-fern-deep font-medium"
+                          : "border-border bg-card text-muted-foreground hover:text-foreground hover:bg-muted/50"
+                      )}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {/* Recent searches */}
               {recentSearches.length > 0 && (
@@ -397,7 +393,7 @@ export function CentralOmnibox({
                       <button
                         key={term}
                         type="button"
-                        onClick={() => onSubmitSearch(term, sourceKind)}
+                        onClick={() => onSubmitSearch(term, activeFormatFilter)}
                         className="min-h-[36px] sm:min-h-0 rounded-[4px] border border-border bg-card px-2.5 py-1 text-xs text-foreground hover:border-primary/45 hover:bg-fern-tint/40 transition-colors duration-[120ms] cursor-pointer max-w-[220px] truncate"
                       >
                         {term}
