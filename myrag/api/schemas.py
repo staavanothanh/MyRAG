@@ -1,8 +1,8 @@
 """Pydantic v2 API request and response schemas."""
 
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class HealthResponse(BaseModel):
@@ -169,8 +169,10 @@ class HistoricalCitationPreviewResponse(BaseModel):
 
 
 class SessionCreate(BaseModel):
-    title: str = Field(default="Cuộc trò chuyện mới", min_length=1, max_length=200)
+    title: str | None = Field(default=None, min_length=1, max_length=200)
     collections: list[str] = Field(default_factory=list)
+    mode: Literal["chat", "search"] = "chat"
+    source_session_id: str | None = Field(default=None, max_length=128)
 
 
 class SessionUpdate(BaseModel):
@@ -182,6 +184,8 @@ class SessionResponse(BaseModel):
     id: str
     title: str
     collections: list[str]
+    mode: Literal["chat", "search"] = "chat"
+    source_session_id: str | None = None
     created_at: str
     updated_at: str
 
@@ -196,11 +200,96 @@ class MessageResponse(BaseModel):
     created_at: str
 
 
+class SearchRowCell(BaseModel):
+    header: str
+    value: str
+    matched: bool = False
+
+
+class LocalSearchHit(BaseModel):
+    hit_id: str
+    kind: Literal["tabular", "document"]
+    file_id: str
+    title: str
+    collection: str
+    rel_path: str
+    score: float
+    snippet: str
+    matched_terms: list[str] = Field(default_factory=list)
+    chunk_id: int | None = None
+    page_start: int | None = None
+    page_end: int | None = None
+    section_path: str | None = None
+    line_start: int | None = None
+    line_end: int | None = None
+    page_image_url: str | None = None
+    sheet_name: str | None = None
+    row_index: int | None = None
+    matched_columns: list[str] | None = None
+    row_cells: list[SearchRowCell] | None = None
+    parent_context: str | None = None
+
+
+class VaultSearchCounts(BaseModel):
+    all: int
+    tabular: int
+    document: int
+
+
+class VaultSearchRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=500)
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    collections: list[str] | None = None
+    file_ids: list[str] | None = None
+    source_kind: Literal["all", "tabular", "document"] = "all"
+    limit: int = Field(default=40, ge=1, le=100)
+    offset: int = Field(default=0, ge=0, le=500)
+
+    @field_validator("query")
+    @classmethod
+    def _validate_trimmed_query(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed or len(trimmed) > 500:
+            raise ValueError("query must be 1..500 non-whitespace characters")
+        return trimmed
+
+
+class VaultSearchResponse(BaseModel):
+    query: str
+    session_id: str | None = None
+    matched_terms: list[str] = Field(default_factory=list)
+    elapsed_ms: float
+    engine: Literal["local_fts_duckdb"] = "local_fts_duckdb"
+    counts: VaultSearchCounts
+    results: list[LocalSearchHit] = Field(default_factory=list)
+
+
+class PinnedEvidenceRef(BaseModel):
+    kind: Literal["document", "tabular"]
+    file_id: str = Field(min_length=1, max_length=128)
+    chunk_id: int | None = Field(default=None, ge=1)
+    sheet_name: str | None = Field(default=None, min_length=1, max_length=200)
+    row_index: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_kind_fields(self) -> "PinnedEvidenceRef":
+        if self.kind == "document":
+            if self.chunk_id is None:
+                raise ValueError("Document pinned_evidence requires chunk_id")
+        elif self.kind == "tabular":
+            if not self.sheet_name or not self.sheet_name.strip() or self.row_index is None:
+                raise ValueError("Tabular pinned_evidence requires sheet_name and row_index")
+            self.sheet_name = self.sheet_name.strip()
+        return self
+
+
 class ChatStreamRequest(BaseModel):
     session_id: str = Field(min_length=1)
     query: str = Field(min_length=1, max_length=8000)
     collections: list[str] | None = None
     file_ids: list[str] | None = None
+    pinned_evidence: list[PinnedEvidenceRef] | None = Field(default=None, max_length=12)
+    pinned_scope_mode: Literal["pinned_plus_retrieve", "pinned_files_only"] = "pinned_plus_retrieve"
 
 
 class S1ThresholdsSchema(BaseModel):

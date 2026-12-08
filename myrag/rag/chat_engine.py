@@ -13,9 +13,9 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from myrag.ai.embeddings import EmbeddingAdapter
 from myrag.ai.llm import LLMAdapter
@@ -27,10 +27,17 @@ from myrag.ai.system_one import (
     SystemOneThresholds,
     resolve_runtime_thresholds,
 )
+from myrag.api.schemas import PinnedEvidenceRef
 from myrag.db.store import LocalStore, RetrievedChunk
-from myrag.exceptions import ExternalServiceError, RateLimitError
+from myrag.db.tabular_store import TabularStore
+from myrag.exceptions import ExternalServiceError, InvalidInputError, RateLimitError
 from myrag.rag.conflict_resolver import ConflictResolver
 from myrag.rag.memory_manager import MemoryManager
+from myrag.rag.pinned_evidence import (
+    PinnedEvidenceBundle,
+    format_chunk_citation_label,
+    rehydrate_pinned_evidence,
+)
 from myrag.rag.query_planner import QueryPlan, QueryPlanner
 from myrag.rag.route_metrics import RouteTrace
 from myrag.rag.tabular_query import TabularEvidence, TabularLookupBundle, TabularQueryEngine
@@ -49,17 +56,7 @@ class ChatStreamEvent:
 
 
 def _citation_label(chunk: RetrievedChunk) -> str:
-    if chunk.page_start is not None:
-        if chunk.page_end is not None and chunk.page_end != chunk.page_start:
-            return f"{chunk.title} | Trang {chunk.page_start}-{chunk.page_end}"
-        return f"{chunk.title} | Trang {chunk.page_start}"
-    if chunk.line_start is not None:
-        if chunk.line_end is not None and chunk.line_end != chunk.line_start:
-            return f"{chunk.title} | Dòng {chunk.line_start}-{chunk.line_end}"
-        return f"{chunk.title} | Dòng {chunk.line_start}"
-    if chunk.section_path:
-        return f"{chunk.title} | {chunk.section_path}"
-    return f"{chunk.title} | Chunk #{chunk.chunk_id}"
+    return format_chunk_citation_label(chunk)
 
 
 def _build_chunk_citation_payload(judged: JudgedPassage, *, is_conflict: bool) -> dict[str, Any]:
@@ -337,6 +334,7 @@ class UnifiedChatRAG:
         embedder: EmbeddingAdapter,
         judge: SystemOneJudge,
         llm: LLMAdapter,
+        tabular_store: TabularStore | None = None,
         tabular_engine: TabularQueryEngine | None = None,
         verifier: AnswerVerifier | None = None,
         memory_manager: MemoryManager | None = None,
@@ -352,6 +350,9 @@ class UnifiedChatRAG:
         self.embedder = embedder
         self.judge = judge
         self.llm = llm
+        self.tabular_store = tabular_store or (
+            tabular_engine.tabular_store if tabular_engine is not None else None
+        )
         self.tabular_engine = tabular_engine
         self.verifier = verifier
         self.memory_manager = memory_manager
@@ -904,6 +905,11 @@ class UnifiedChatRAG:
         user_query: str,
         collections: list[str] | None = None,
         file_ids: list[str] | None = None,
+        pinned_evidence: Sequence[PinnedEvidenceRef] | None = None,
+        pinned_scope_mode: Literal[
+            "pinned_plus_retrieve", "pinned_files_only"
+        ] = "pinned_plus_retrieve",
+        prehydrated_pinned: PinnedEvidenceBundle | None = None,
     ) -> AsyncIterator[ChatStreamEvent]:
         """Measure the public stream, including early returns, failure and cancellation."""
         trace = RouteTrace()
@@ -914,6 +920,9 @@ class UnifiedChatRAG:
             user_query=user_query,
             collections=collections,
             file_ids=file_ids,
+            pinned_evidence=pinned_evidence,
+            pinned_scope_mode=pinned_scope_mode,
+            prehydrated_pinned=prehydrated_pinned,
             trace=trace,
         )
         try:
@@ -942,6 +951,89 @@ class UnifiedChatRAG:
                     session_id=session_id, metadata=trace.finish(outcome=outcome)
                 )
 
+    async def _screen_pinned_evidence(
+        self,
+        *,
+        session_id: str,
+        clean_query: str,
+        pinned_bundle: PinnedEvidenceBundle | None,
+        thresholds: SystemOneThresholds | None,
+    ) -> tuple[
+        list[JudgedPassage],
+        list[TabularEvidence],
+        set[int],
+        set[tuple[str, str, int | None]],
+    ]:
+        if pinned_bundle is None or pinned_bundle.is_empty:
+            return [], [], set(), set()
+
+        safe_chunks, rejected_chunks, chunk_scan_ms = await self.judge.scan_injections_batched(
+            pinned_bundle.chunks, thresholds=thresholds
+        )
+        tab_wrappers = [
+            RetrievedChunk(
+                chunk_id=-(idx + 1),
+                file_id=ev.file_id,
+                rel_path=ev.rel_path,
+                title=ev.title,
+                collection=ev.collection,
+                content=ev.summary_line,
+                page_start=None,
+                page_end=None,
+                section_path=f"Sheet {ev.sheet_name}",
+                line_start=ev.row_index,
+                line_end=ev.row_index,
+                rrf_score=1.0,
+            )
+            for idx, ev in enumerate(pinned_bundle.tabular_evidences)
+        ]
+        (
+            safe_tab_wrappers,
+            rejected_tab_wrappers,
+            tab_scan_ms,
+        ) = await self.judge.scan_injections_batched(tab_wrappers, thresholds=thresholds)
+        safe_tab_indices = {(-w.chunk_id - 1) for w in safe_tab_wrappers}
+        rejected_tab_indices = {(-w.chunk_id - 1) for w in rejected_tab_wrappers}
+
+        await self.store.log_system_one_telemetry(
+            session_id=session_id,
+            query=clean_query,
+            gate="chot2_pinned_scan",
+            model=self.judge.adapter.model,
+            candidate_count=len(pinned_bundle.chunks) + len(pinned_bundle.tabular_evidences),
+            accepted_count=len(safe_chunks) + len(safe_tab_wrappers),
+            conflicting_count=0,
+            rejected_count=len(rejected_chunks) + len(rejected_tab_wrappers),
+            latency_ms=chunk_scan_ms + tab_scan_ms,
+            metadata={
+                "pinned_chunks": len(pinned_bundle.chunks),
+                "pinned_tabular": len(pinned_bundle.tabular_evidences),
+            },
+        )
+
+        safe_judged = [
+            JudgedPassage(
+                chunk=ch,
+                relevance=1.0,
+                evidence=1.0,
+                contradiction=0.0,
+                injection=0.0,
+                verdict="accepted",
+                reason="pinned_evidence",
+            )
+            for ch in safe_chunks
+        ]
+        safe_tabular = [
+            ev for idx, ev in enumerate(pinned_bundle.tabular_evidences) if idx in safe_tab_indices
+        ]
+        excluded_chunk_ids = {ch.chunk_id for ch in [*safe_chunks, *rejected_chunks]}
+        excluded_tab_keys = {
+            (ev.file_id, ev.sheet_name, ev.row_index)
+            for idx, ev in enumerate(pinned_bundle.tabular_evidences)
+            if idx in safe_tab_indices or idx in rejected_tab_indices
+        }
+        return safe_judged, safe_tabular, excluded_chunk_ids, excluded_tab_keys
+
     async def _stream_answer(
         self,
         *,
@@ -949,6 +1041,9 @@ class UnifiedChatRAG:
         user_query: str,
         collections: list[str] | None,
         file_ids: list[str] | None,
+        pinned_evidence: Sequence[PinnedEvidenceRef] | None,
+        pinned_scope_mode: Literal["pinned_plus_retrieve", "pinned_files_only"],
+        prehydrated_pinned: PinnedEvidenceBundle | None,
         trace: RouteTrace,
     ) -> AsyncGenerator[ChatStreamEvent, None]:
         clean_query = user_query.strip()
@@ -959,7 +1054,12 @@ class UnifiedChatRAG:
             )
             return
 
-        if file_ids is not None and not any(file_ids):
+        if (
+            not pinned_evidence
+            and prehydrated_pinned is None
+            and file_ids is not None
+            and not any(file_ids)
+        ):
             yield ChatStreamEvent(
                 event="error",
                 data={"detail": "No files in the requested scope", "error_code": "invalid_input"},
@@ -968,8 +1068,48 @@ class UnifiedChatRAG:
             return
 
         session = await self.store.get_session(session_id)
+        if session.get("mode", "chat") != "chat":
+            raise InvalidInputError(
+                "Không thể gửi tin nhắn AI trong phiên Tra cứu.",
+                error_code="invalid_session_mode",
+            )
+
+        pinned_bundle: PinnedEvidenceBundle | None = prehydrated_pinned
+        if pinned_bundle is None and pinned_evidence:
+            pinned_bundle = await rehydrate_pinned_evidence(
+                store=self.store,
+                tabular_store=getattr(self, "tabular_store", None),
+                refs=pinned_evidence,
+            )
+        has_pinned = pinned_bundle is not None and not pinned_bundle.is_empty
+
+        effective_collections = collections
+        effective_file_ids = file_ids
+        if has_pinned and pinned_scope_mode == "pinned_files_only":
+            assert pinned_bundle is not None
+            effective_file_ids = list(pinned_bundle.file_ids)
+            effective_collections = None
+
+        if effective_file_ids is not None and not any(effective_file_ids):
+            yield ChatStreamEvent(
+                event="error",
+                data={"detail": "No files in the requested scope", "error_code": "invalid_input"},
+            )
+            yield ChatStreamEvent(event="done", data={"abstained": True, "route": "clarify"})
+            return
+
         prior_messages = await self.store.list_messages(session_id, limit=20)
-        await self.store.add_message(session_id=session_id, role="user", content=clean_query)
+        user_metadata = (
+            pinned_bundle.to_user_metadata(pinned_scope_mode)
+            if has_pinned and pinned_bundle is not None
+            else None
+        )
+        await self.store.add_message(
+            session_id=session_id,
+            role="user",
+            content=clean_query,
+            metadata=user_metadata,
+        )
 
         if session["title"] == _DEFAULT_SESSION_TITLE and not prior_messages:
             short_title = clean_query[:60].strip()
@@ -978,10 +1118,14 @@ class UnifiedChatRAG:
             await self.store.update_session(
                 session_id,
                 title=short_title,
-                collections=collections if collections is not None else session["collections"],
+                collections=(
+                    effective_collections
+                    if effective_collections is not None
+                    else session["collections"]
+                ),
             )
-        elif collections is not None:
-            await self.store.update_session(session_id, collections=collections)
+        elif effective_collections is not None:
+            await self.store.update_session(session_id, collections=effective_collections)
 
         # Slash-command dispatch (`/memory` & `/docs-update`)
         lowered = clean_query.lower()
@@ -1089,16 +1233,18 @@ class UnifiedChatRAG:
             return
 
         thresholds, reasoning_enabled, memory_mode = await self._load_runtime_overrides()
-        scoped_file_ids = list(dict.fromkeys(f for f in (file_ids or []) if f)) or None
+        scoped_file_ids = list(dict.fromkeys(f for f in (effective_file_ids or []) if f)) or None
         scoped_file_set = set(scoped_file_ids) if scoped_file_ids else None
         tabular_catalog = (
-            await self.store.list_tabular_catalog(collections=collections, file_ids=scoped_file_ids)
+            await self.store.list_tabular_catalog(
+                collections=effective_collections, file_ids=scoped_file_ids
+            )
             if self.tabular_engine is not None
             else []
         )
         trees_summary = (
             await self.store.list_document_trees(
-                collections=collections, limit=24 if scoped_file_set else 8
+                collections=effective_collections, limit=24 if scoped_file_set else 8
             )
             if self.tree_navigator is not None
             else []
@@ -1108,7 +1254,7 @@ class UnifiedChatRAG:
                 t for t in trees_summary if str(t.get("file_id", "")) in scoped_file_set
             ]
 
-        # Chốt 1: Input Gate & Router
+        # Chốt 1: Input Gate & Router (bypass clarify/direct drop when pinned_evidence is provided)
         yield ChatStreamEvent(event="status", data={"message": "Đang đọc hiểu câu hỏi…"})
         recent_hist = [
             {"role": str(m["role"]), "content": str(m["content"])[:400]}
@@ -1121,6 +1267,8 @@ class UnifiedChatRAG:
             structured_trees_summary=trees_summary,
             thresholds=thresholds,
         )
+        if has_pinned and chot1.action in {"direct", "clarify"}:
+            chot1.action = "retrieve"
         trace.chot1_action = chot1.action
         trace.chot1_route = chot1.route
         trace.executed_action = chot1.action
@@ -1135,7 +1283,11 @@ class UnifiedChatRAG:
             conflicting_count=0,
             rejected_count=0 if chot1.action == "retrieve" else 1,
             latency_ms=chot1.latency_ms,
-            metadata={"action": chot1.action, "route": chot1.route},
+            metadata={
+                "action": chot1.action,
+                "route": chot1.route,
+                "has_pinned_evidence": has_pinned,
+            },
         )
 
         if chot1.action == "direct":
@@ -1220,8 +1372,8 @@ class UnifiedChatRAG:
                 data={"message": "Đang lập kế hoạch tìm kiếm trong tài liệu…"},
             )
             vault_files = await self.store.list_vault_files()
-            if collections:
-                allowed_cols = set(collections)
+            if effective_collections:
+                allowed_cols = set(effective_collections)
                 vault_files = [f for f in vault_files if f.get("collection") in allowed_cols]
             if scoped_file_set is not None:
                 vault_files = [f for f in vault_files if str(f.get("id", "")) in scoped_file_set]
@@ -1247,67 +1399,89 @@ class UnifiedChatRAG:
                 or query_plan.invalid_target
                 or (query_plan.mode in {"tabular", "multi_source"} and not query_plan.target_sheets)
             ):
-                trace.executed_action = "clarify"
-                trace.executed_route = "clarify"
-                message = (
-                    "Kho có quá nhiều sheet để chọn nguồn an toàn trong một lượt. "
-                    "Bạn vui lòng chọn phạm vi tài liệu hẹp hơn rồi thử lại."
-                )
-                saved = await self.store.add_message(
-                    session_id=session_id,
-                    role="assistant",
-                    content=message,
-                    citations=[],
-                    metadata={"route": "clarify", "catalog_truncated": True},
-                )
-                yield ChatStreamEvent(event="token", data={"text": message})
-                yield ChatStreamEvent(event="citations", data={"citations": []})
-                yield ChatStreamEvent(
-                    event="done",
-                    data={"message_id": saved["id"], "abstained": True, "route": "clarify"},
-                )
-                return
-            trace.planner_used = True
-            effective_query = query_plan.standalone_query
-            if query_plan.target_files:
-                target_set = set(query_plan.target_files)
-                matched_files = [
-                    f
-                    for f in vault_files
-                    if f.get("title") in target_set
-                    and f.get("lifecycle_status", "active") == "active"
-                ]
-                if matched_files:
-                    target_file_ids = [str(f["id"]) for f in matched_files]
-                    non_tabular_target_ids = [
-                        str(f["id"]) for f in matched_files if f.get("track") != "track_a"
+                if has_pinned:
+                    # Pinned evidence already anchors the turn; skip planner-only clarify abort
+                    query_plan = None
+                else:
+                    trace.executed_action = "clarify"
+                    trace.executed_route = "clarify"
+                    message = (
+                        "Kho có quá nhiều sheet để chọn nguồn an toàn trong một lượt. "
+                        "Bạn vui lòng chọn phạm vi tài liệu hẹp hơn rồi thử lại."
+                    )
+                    saved = await self.store.add_message(
+                        session_id=session_id,
+                        role="assistant",
+                        content=message,
+                        citations=[],
+                        metadata={"route": "clarify", "catalog_truncated": True},
+                    )
+                    yield ChatStreamEvent(event="token", data={"text": message})
+                    yield ChatStreamEvent(event="citations", data={"citations": []})
+                    yield ChatStreamEvent(
+                        event="done",
+                        data={"message_id": saved["id"], "abstained": True, "route": "clarify"},
+                    )
+                    return
+            if query_plan is not None:
+                trace.planner_used = True
+                effective_query = query_plan.standalone_query
+                if query_plan.target_files:
+                    target_set = set(query_plan.target_files)
+                    matched_files = [
+                        f
+                        for f in vault_files
+                        if f.get("title") in target_set
+                        and f.get("lifecycle_status", "active") == "active"
                     ]
+                    if matched_files:
+                        target_file_ids = [str(f["id"]) for f in matched_files]
+                        non_tabular_target_ids = [
+                            str(f["id"]) for f in matched_files if f.get("track") != "track_a"
+                        ]
 
-            if query_plan.mode == "full_doc" and len(non_tabular_target_ids) == 1:
-                trace.executed_route = "full_doc"
-                async for evt in self._stream_full_doc_answer(
-                    session_id=session_id,
-                    clean_query=clean_query,
-                    effective_query=effective_query,
-                    file_id=non_tabular_target_ids[0],
-                    query_plan=query_plan,
-                    prior_messages=prior_messages,
-                    thresholds=thresholds,
-                    reasoning_enabled=reasoning_enabled,
-                    memory_mode=memory_mode,
+                if (
+                    query_plan.mode == "full_doc"
+                    and len(non_tabular_target_ids) == 1
+                    and not has_pinned
                 ):
-                    yield evt
-                return
+                    trace.executed_route = "full_doc"
+                    async for evt in self._stream_full_doc_answer(
+                        session_id=session_id,
+                        clean_query=clean_query,
+                        effective_query=effective_query,
+                        file_id=non_tabular_target_ids[0],
+                        query_plan=query_plan,
+                        prior_messages=prior_messages,
+                        thresholds=thresholds,
+                        reasoning_enabled=reasoning_enabled,
+                        memory_mode=memory_mode,
+                    ):
+                        yield evt
+                    return
 
-            if query_plan.mode == "multi_source":
-                effective_route = "multi_source_hybrid"
-            elif query_plan.mode == "tabular":
-                effective_route = "tabular_sql"
-            elif query_plan.mode == "text" and effective_route in {
-                "tabular_sql",
-                "multi_source_hybrid",
-            }:
-                effective_route = "hybrid_chunks"
+                if query_plan.mode == "multi_source":
+                    effective_route = "multi_source_hybrid"
+                elif query_plan.mode == "tabular":
+                    effective_route = "tabular_sql"
+                elif query_plan.mode == "text" and effective_route in {
+                    "tabular_sql",
+                    "multi_source_hybrid",
+                }:
+                    effective_route = "hybrid_chunks"
+
+        # Screen pinned evidence through Chốt 2 injection gate first
+        (
+            safe_pinned_judged,
+            safe_pinned_tabular,
+            excluded_pinned_chunk_ids,
+            excluded_pinned_tab_keys,
+        ) = await self._screen_pinned_evidence(
+            session_id=session_id,
+            clean_query=clean_query,
+            pinned_bundle=pinned_bundle,
+            thresholds=thresholds,
+        )
 
         # Retrieval stage according to Strategy Brain (`query_plan`) or Chốt 1 route
         trace.executed_route = effective_route
@@ -1325,7 +1499,7 @@ class UnifiedChatRAG:
             )
             tab_bundle = await self.tabular_engine.query(
                 effective_query,
-                collections=collections,
+                collections=effective_collections,
                 file_ids=target_file_ids or None,
                 target_sheets=planned_sheets or None,
             )
@@ -1340,7 +1514,7 @@ class UnifiedChatRAG:
                         session_id=session_id,
                         plan=query_plan,
                         target_file_ids=target_file_ids,
-                        collections=collections,
+                        collections=effective_collections,
                         thresholds=thresholds,
                         strict_file_ids=scoped_file_ids,
                     )
@@ -1348,7 +1522,7 @@ class UnifiedChatRAG:
                     decision, candidate_count, query_vec = await self._retrieve_and_filter_chunks(
                         session_id=session_id,
                         clean_query=effective_query,
-                        collections=collections,
+                        collections=effective_collections,
                         thresholds=thresholds,
                         file_ids=scoped_file_ids,
                     )
@@ -1359,7 +1533,7 @@ class UnifiedChatRAG:
             )
             tab_task = self.tabular_engine.query(
                 effective_query,
-                collections=collections,
+                collections=effective_collections,
                 file_ids=target_file_ids or None,
                 target_sheets=planned_sheets or None,
             )
@@ -1369,7 +1543,7 @@ class UnifiedChatRAG:
                     session_id=session_id,
                     plan=query_plan,
                     target_file_ids=text_target_ids,
-                    collections=collections,
+                    collections=effective_collections,
                     thresholds=thresholds,
                     strict_file_ids=scoped_file_ids,
                 )
@@ -1377,7 +1551,7 @@ class UnifiedChatRAG:
                 else self._retrieve_and_filter_chunks(
                     session_id=session_id,
                     clean_query=effective_query,
-                    collections=collections,
+                    collections=effective_collections,
                     thresholds=thresholds,
                     file_ids=scoped_file_ids,
                 )
@@ -1393,7 +1567,7 @@ class UnifiedChatRAG:
             decision, candidate_count, query_vec = await self._retrieve_tree_plus_hybrid(
                 session_id=session_id,
                 clean_query=effective_query,
-                collections=collections,
+                collections=effective_collections,
                 thresholds=thresholds,
                 file_ids=scoped_file_ids,
             )
@@ -1407,7 +1581,7 @@ class UnifiedChatRAG:
                     session_id=session_id,
                     plan=query_plan,
                     target_file_ids=non_tabular_target_ids or target_file_ids,
-                    collections=collections,
+                    collections=effective_collections,
                     thresholds=thresholds,
                     strict_file_ids=scoped_file_ids,
                 )
@@ -1415,10 +1589,32 @@ class UnifiedChatRAG:
                 decision, candidate_count, query_vec = await self._retrieve_and_filter_chunks(
                     session_id=session_id,
                     clean_query=effective_query,
-                    collections=collections,
+                    collections=effective_collections,
                     thresholds=thresholds,
                     file_ids=scoped_file_ids,
                 )
+
+        if has_pinned:
+            decision.accepted = [
+                *safe_pinned_judged,
+                *[
+                    j
+                    for j in decision.accepted
+                    if j.chunk.chunk_id not in excluded_pinned_chunk_ids
+                ],
+            ]
+            decision.conflicting = [
+                j for j in decision.conflicting if j.chunk.chunk_id not in excluded_pinned_chunk_ids
+            ]
+            tab_bundle.evidences = [
+                *safe_pinned_tabular,
+                *[
+                    ev
+                    for ev in tab_bundle.evidences
+                    if (ev.file_id, ev.sheet_name, ev.row_index) not in excluded_pinned_tab_keys
+                ],
+            ]
+            candidate_count += len(safe_pinned_judged) + len(safe_pinned_tabular)
 
         # Mark any evidence belonging to a pending doc conflict as Conflicting Evidence
         pending_fids = await self.store.list_pending_conflict_file_ids()

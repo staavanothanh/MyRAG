@@ -19,6 +19,7 @@ from myrag.api.schemas import (
 )
 from myrag.exceptions import InvalidInputError, MyRAGError, format_user_error
 from myrag.rag.citation_ref import resolve_citation
+from myrag.rag.pinned_evidence import PinnedEvidenceBundle, rehydrate_pinned_evidence
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -47,9 +48,10 @@ def _format_sse(event: str, data: dict[str, object]) -> str:
 
 @router.get("/sessions", response_model=list[SessionResponse])
 async def list_sessions(
+    mode: Literal["chat", "search"] | None = Query(default=None),
     container: AppContainer = Depends(get_container),
 ) -> list[SessionResponse]:
-    rows = await container.store.list_sessions()
+    rows = await container.store.list_sessions(mode=mode)
     return [SessionResponse(**row) for row in rows]
 
 
@@ -61,6 +63,8 @@ async def create_session(
     row = await container.store.create_session(
         title=payload.title,
         collections=payload.collections,
+        mode=payload.mode,
+        source_session_id=payload.source_session_id,
     )
     return SessionResponse(**row)
 
@@ -163,7 +167,20 @@ async def stream_chat(
     container: AppContainer = Depends(get_container),
 ) -> StreamingResponse:
     """Stream UnifiedChatRAG events (`status`, `token`, `citations`, `done`, `error`) over SSE."""
-    await container.store.get_session(payload.session_id)
+    session = await container.store.get_session(payload.session_id)
+    if session.get("mode", "chat") != "chat":
+        raise InvalidInputError(
+            "Không thể gửi tin nhắn AI trong phiên Tra cứu.",
+            error_code="invalid_session_mode",
+        )
+
+    prehydrated_pinned: PinnedEvidenceBundle | None = None
+    if payload.pinned_evidence:
+        prehydrated_pinned = await rehydrate_pinned_evidence(
+            store=container.store,
+            tabular_store=container.tabular_store,
+            refs=payload.pinned_evidence,
+        )
 
     async def event_generator() -> AsyncIterator[str]:
         try:
@@ -176,6 +193,9 @@ async def stream_chat(
                 user_query=payload.query,
                 collections=payload.collections,
                 file_ids=payload.file_ids,
+                pinned_evidence=payload.pinned_evidence,
+                pinned_scope_mode=payload.pinned_scope_mode,
+                prehydrated_pinned=prehydrated_pinned,
             ):
                 if evt.event == "done" and isinstance(evt.data.get("message_id"), str):
                     await container.store.complete_chat_attempt(
