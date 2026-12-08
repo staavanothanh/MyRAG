@@ -2,6 +2,7 @@
 
 import { useRef, useState } from "react";
 import {
+  AlertTriangle,
   Clock,
   Menu,
   PanelLeftOpen,
@@ -86,6 +87,7 @@ interface CentralOmniboxProps {
   onSubmitSearch: (query: string, sourceKind?: SearchSourceKind) => void;
   isSearching?: boolean;
   isStreaming?: boolean;
+  searchError?: string | null;
   onToggleSidebar: () => void;
   desktopSidebarOpen: boolean;
   onToggleDesktopSidebar: () => void;
@@ -112,6 +114,7 @@ export function CentralOmnibox({
   onSubmitSearch,
   isSearching = false,
   isStreaming = false,
+  searchError = null,
   onToggleSidebar,
   desktopSidebarOpen,
   onToggleDesktopSidebar,
@@ -340,6 +343,19 @@ export function CentralOmnibox({
           {/* Contextual secondary area */}
           {isSearchMode ? (
             <div className="space-y-3 pt-1">
+              {searchError && (
+                <div
+                  role="alert"
+                  className="rounded-[5px] border border-destructive/45 bg-destructive-tint p-3 text-xs text-danger-deep flex items-start gap-2"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <div className="font-semibold">Không thể thực hiện tra cứu</div>
+                    <p>{searchError}</p>
+                  </div>
+                </div>
+              )}
+
               {/* Source kind filters */}
               <div className="flex flex-wrap items-center justify-center gap-1.5">
                 {SOURCE_KIND_OPTIONS.map((opt) => (

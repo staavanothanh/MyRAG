@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+from loguru import logger
 
 from myrag.exceptions import DatabaseOperationError, InvalidInputError
 
@@ -206,6 +207,63 @@ class TabularStore:
     async def query_readonly(self, sql: str, *, max_rows: int = 50) -> TabularQueryResult:
         """Execute a validated single-statement SELECT/WITH query in DuckDB read-only mode."""
         return await asyncio.to_thread(self._query_readonly_sync, sql, max_rows)
+
+    def _list_existing_tables_sync(self) -> set[str]:
+        if not self.db_path.exists():
+            return set()
+        con = duckdb.connect(str(self.db_path), read_only=True)
+        try:
+            rows = con.execute("SHOW TABLES").fetchall()
+            return {str(row[0]) for row in rows if row and row[0]}
+        except duckdb.Error as exc:
+            raise DatabaseOperationError(f"DuckDB table listing failed: {exc}") from exc
+        finally:
+            con.close()
+
+    async def list_existing_tables(self) -> set[str]:
+        """Return table names currently present in DuckDB (read-only)."""
+        return await asyncio.to_thread(self._list_existing_tables_sync)
+
+    def _query_readonly_batch_sync(
+        self,
+        items: Sequence[tuple[str, Sequence[Any]]],
+        max_rows: int,
+    ) -> list[TabularQueryResult | None]:
+        if not items or not self.db_path.exists():
+            return [None for _ in items]
+        validated_items = [(validate_readonly_sql(sql), list(params)) for sql, params in items]
+        con = duckdb.connect(str(self.db_path), read_only=True)
+        results: list[TabularQueryResult | None] = []
+        try:
+            for validated, param_list in validated_items:
+                try:
+                    cur = con.execute(validated, param_list)
+                    results.append(self._cursor_to_result(cur, max_rows=max_rows))
+                except duckdb.CatalogException as exc:
+                    if "does not exist" in str(exc).lower():
+                        logger.warning(
+                            "Skipping missing DuckDB table during readonly batch query: {}",
+                            exc,
+                        )
+                        results.append(None)
+                    else:
+                        raise DatabaseOperationError(
+                            f"DuckDB read-only query failed: {exc}"
+                        ) from exc
+                except duckdb.Error as exc:
+                    raise DatabaseOperationError(f"DuckDB read-only query failed: {exc}") from exc
+            return results
+        finally:
+            con.close()
+
+    async def query_readonly_batch(
+        self,
+        items: Sequence[tuple[str, Sequence[Any]]],
+        *,
+        max_rows: int = 50,
+    ) -> list[TabularQueryResult | None]:
+        """Run multiple read-only parameterized queries over one DuckDB connection."""
+        return await asyncio.to_thread(self._query_readonly_batch_sync, items, max_rows)
 
     def _query_readonly_params_sync(
         self, sql: str, params: Sequence[Any], max_rows: int

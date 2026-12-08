@@ -14,6 +14,7 @@ import { SearchWorkspace } from "@/components/search/SearchWorkspace";
 import { SettingsDialog, type SettingsTab } from "@/components/SettingsDialog";
 import { VaultSidebar } from "@/components/VaultSidebar";
 import {
+  type ChatSession,
   type CitationItem,
   type ConflictEventPayload,
   createVaultSyncIdempotencyController,
@@ -816,6 +817,10 @@ export default function HomePage() {
             title: "Tra cứu mới",
           });
           sid = created.id;
+          queryClient.setQueryData<ChatSession[]>(["chat-sessions"], (prev) => [
+            created,
+            ...(prev ?? []).filter((s) => s.id !== created.id),
+          ]);
         }
 
         setIsDraftNewSession(false);
@@ -861,11 +866,13 @@ export default function HomePage() {
         if (extractApiErrorInfo(err).isAborted) return;
         const msg =
           err instanceof Error ? formatFriendlyError(err.message) : "Không thể thực hiện tra cứu.";
+        toast.error(msg);
         setLiveSearchState((prev) => ({
           ...prev,
           query: cleanQuery,
           error: msg,
         }));
+        void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       } finally {
         if (searchAbortRef.current === controller) {
           searchAbortRef.current = null;
@@ -1089,7 +1096,7 @@ export default function HomePage() {
 
   const showCentralOmnibox =
     isDraftNewSession ||
-    (!activeSession && !isSearching && !isStreaming && !pendingUserQuery) ||
+    (!activeSession && !isSearching && !isStreaming && !pendingUserQuery && !activeSearchError) ||
     (Boolean(activeSession) &&
       !isLoadingMessages &&
       messages.length === 0 &&
@@ -1326,6 +1333,7 @@ export default function HomePage() {
           onSubmitSearch={(q, kind) => void handleExecuteLocalSearch(q, { sourceKind: kind })}
           isSearching={isSearching}
           isStreaming={isStreaming}
+          searchError={activeSearchError}
           onToggleSidebar={() => setMobileSidebarOpen((v) => !v)}
           desktopSidebarOpen={desktopSidebarOpen}
           onToggleDesktopSidebar={() => setDesktopSidebarOpen((v) => !v)}

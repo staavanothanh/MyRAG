@@ -15,6 +15,8 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from loguru import logger
+
 from myrag.api.schemas import (
     LocalSearchHit,
     SearchRowCell,
@@ -22,7 +24,12 @@ from myrag.api.schemas import (
     VaultSearchResponse,
 )
 from myrag.db.store import LocalStore
-from myrag.db.tabular_store import TabularStore, _quote_ident, build_header_labels
+from myrag.db.tabular_store import (
+    TabularQueryResult,
+    TabularStore,
+    _quote_ident,
+    build_header_labels,
+)
 from myrag.utils.text_utils import (
     norm_unicode_for_fts,
     safe_fts_trigram_terms,
@@ -486,48 +493,65 @@ class LocalVaultSearchService:
         finally:
             conn.close()
 
-    async def _search_one_sheet(
+    def _build_sheet_query(
         self,
         sheet: dict[str, Any],
         qa: _QueryAnalysis,
-    ) -> list[LocalSearchHit]:
+        *,
+        fast_lower: bool = False,
+    ) -> tuple[str, list[Any], list[str]] | None:
         user_cols = [str(c["sql_name"]) for c in (sheet.get("columns") or []) if c.get("sql_name")]
         if not user_cols:
-            return []
+            return None
 
         if qa.is_single_code_query:
-            search_terms = [qa.norm_query]
+            norm_terms = [qa.norm_query]
+            sql_terms = [qa.raw_cf] if fast_lower else norm_terms
+            sql_phrase = qa.raw_cf if fast_lower else qa.norm_query
         else:
             code_norm = [norm_unicode_for_fts(t) for t in qa.code_tokens]
             code_subparts = {sub for ct in code_norm for sub in _TOKEN_RE.findall(ct)}
             filtered_norm_terms = [t for t in qa.norm_terms if t not in code_subparts]
-            search_terms = list(dict.fromkeys([*code_norm, *filtered_norm_terms]))[:8]
-            if not search_terms:
-                search_terms = [qa.norm_query]
+            norm_terms = list(dict.fromkeys([*code_norm, *filtered_norm_terms]))[:8]
+            if not norm_terms:
+                norm_terms = [qa.norm_query]
+            if fast_lower:
+                raw_terms_cf = list(
+                    dict.fromkeys([t.casefold() for t in qa.code_tokens + qa.raw_terms if t])
+                )[:8]
+                sql_terms = raw_terms_cf or [qa.raw_cf]
+                sql_phrase = qa.raw_cf
+            else:
+                sql_terms = norm_terms
+                sql_phrase = qa.norm_query
 
         quoted_tbl = _quote_ident(str(sheet["table_name"]))
         col_exprs = ", ".join(
             f"COALESCE(CAST({_quote_ident(c)} AS VARCHAR), '')" for c in user_cols
         )
-        cells_expr = (
-            "REPLACE(REPLACE(LOWER(strip_accents("
-            f"CONCAT_WS(' ', {col_exprs})"
-            ")), 'đ', 'd'), 'Đ', 'd')"
-        )
-        pctx_expr = (
-            "REPLACE(REPLACE(LOWER(strip_accents("
-            "COALESCE(CAST(parent_context AS VARCHAR), '')"
-            ")), 'đ', 'd'), 'Đ', 'd')"
-        )
+        if fast_lower:
+            cells_expr = f"LOWER(CONCAT_WS(' ', {col_exprs}))"
+            pctx_expr = "LOWER(COALESCE(CAST(parent_context AS VARCHAR), ''))"
+        else:
+            cells_expr = (
+                "REPLACE(REPLACE(LOWER(strip_accents("
+                f"CONCAT_WS(' ', {col_exprs})"
+                ")), 'đ', 'd'), 'Đ', 'd')"
+            )
+            pctx_expr = (
+                "REPLACE(REPLACE(LOWER(strip_accents("
+                "COALESCE(CAST(parent_context AS VARCHAR), '')"
+                ")), 'đ', 'd'), 'Đ', 'd')"
+            )
 
         where_parts = " OR ".join(
-            "CONTAINS(CONCAT_WS(' ', _cells_norm, _pctx_norm), ?)" for _ in search_terms
+            "CONTAINS(CONCAT_WS(' ', _cells_norm, _pctx_norm), ?)" for _ in sql_terms
         )
         term_cell_scores = " + ".join(
-            "CASE WHEN CONTAINS(_cells_norm, ?) THEN 10 ELSE 0 END" for _ in search_terms
+            "CASE WHEN CONTAINS(_cells_norm, ?) THEN 10 ELSE 0 END" for _ in sql_terms
         )
         term_pctx_scores = " + ".join(
-            "CASE WHEN CONTAINS(_pctx_norm, ?) THEN 3 ELSE 0 END" for _ in search_terms
+            "CASE WHEN CONTAINS(_pctx_norm, ?) THEN 3 ELSE 0 END" for _ in sql_terms
         )
         sql = (
             f"WITH normed AS ("
@@ -544,16 +568,37 @@ class LocalVaultSearchService:
             f") DESC, row_index ASC LIMIT ?"
         )
         params: list[Any] = [
-            *search_terms,
-            qa.norm_query,
-            qa.norm_query,
-            *search_terms,
-            *search_terms,
+            *sql_terms,
+            sql_phrase,
+            sql_phrase,
+            *sql_terms,
+            *sql_terms,
             self.per_sheet_cap,
         ]
+        return sql, params, norm_terms
+
+    async def _search_one_sheet(
+        self,
+        sheet: dict[str, Any],
+        qa: _QueryAnalysis,
+    ) -> list[LocalSearchHit]:
+        built = self._build_sheet_query(sheet, qa)
+        if built is None:
+            return []
+        sql, params, search_terms = built
         qres = await self.tabular_store.query_readonly_params(
             sql, params, max_rows=self.per_sheet_cap
         )
+        return self._parse_sheet_rows(sheet, qa, qres, search_terms)
+
+    def _parse_sheet_rows(
+        self,
+        sheet: dict[str, Any],
+        qa: _QueryAnalysis,
+        qres: TabularQueryResult,
+        search_terms: list[str],
+    ) -> list[LocalSearchHit]:
+        user_cols = [str(c["sql_name"]) for c in (sheet.get("columns") or []) if c.get("sql_name")]
         if not qres.rows:
             return []
 
@@ -715,12 +760,50 @@ class LocalVaultSearchService:
         if not active_catalog:
             return []
 
-        per_sheet_results = await asyncio.gather(
-            *(self._search_one_sheet(sh, qa) for sh in active_catalog)
+        existing_tables = await self.tabular_store.list_existing_tables()
+        if not existing_tables:
+            return []
+
+        missing_tables = [
+            str(sh["table_name"])
+            for sh in active_catalog
+            if str(sh["table_name"]) not in existing_tables
+        ]
+        if missing_tables:
+            logger.warning(
+                "Skipping {} tabular sheet(s) registered in SQLite but missing from DuckDB: {}",
+                len(missing_tables),
+                ", ".join(missing_tables[:8]),
+            )
+
+        async def _run_batch(*, fast_lower: bool) -> list[LocalSearchHit]:
+            query_sheets: list[tuple[dict[str, Any], list[str]]] = []
+            batch_queries: list[tuple[str, list[Any]]] = []
+            for sh in active_catalog:
+                if str(sh["table_name"]) not in existing_tables:
+                    continue
+                built = self._build_sheet_query(sh, qa, fast_lower=fast_lower)
+                if built is not None:
+                    sql, params, terms = built
+                    query_sheets.append((sh, terms))
+                    batch_queries.append((sql, params))
+            if not batch_queries:
+                return []
+            batch_results = await self.tabular_store.query_readonly_batch(
+                batch_queries, max_rows=self.per_sheet_cap
+            )
+            out: list[LocalSearchHit] = []
+            for (sh, terms), qres in zip(query_sheets, batch_results, strict=True):
+                if qres is not None:
+                    out.extend(self._parse_sheet_rows(sh, qa, qres, terms))
+            return out
+
+        prefer_fast_lower = qa.has_diacritics or (
+            qa.is_single_code_query and qa.raw_query.isascii()
         )
-        merged: list[LocalSearchHit] = []
-        for batch in per_sheet_results:
-            merged.extend(batch)
+        merged = await _run_batch(fast_lower=prefer_fast_lower)
+        if prefer_fast_lower and qa.has_diacritics and not merged:
+            merged = await _run_batch(fast_lower=False)
         merged.sort(key=lambda h: (-h.score, h.file_id, h.sheet_name or "", h.row_index or 0))
         return merged
 

@@ -633,3 +633,51 @@ async def test_local_search_enforces_auth_gate(tmp_path: Path) -> None:
             json={"query": "test"},
         )
         assert authed.status_code == 200
+
+
+async def test_local_search_skips_missing_duckdb_table_without_500(tmp_path: Path) -> None:
+    """Missing DuckDB tables in SQLite must not fail search across valid sheets or FTS5."""
+    container = _build_zero_ai_container(tmp_path)
+    seeded = await _seed_local_search_data(container.store, container.tabular_store)
+
+    # Register an extra sheet in SQLite whose physical table does NOT exist in DuckDB
+    fid_orphan = await container.store.upsert_vault_file_with_chunks(
+        rel_path="sheets/orphan.xlsx",
+        collection="root",
+        title="orphan.xlsx",
+        file_ext=".xlsx",
+        sha256="hash-orphan",
+        size_bytes=512,
+        mtime_ns=99,
+        track="track_a",
+        status="indexed",
+        status_message="",
+        chunks=[],
+        embeddings=[],
+    )
+    await container.store.replace_tabular_catalog_for_file(
+        file_id=fid_orphan,
+        rel_path="sheets/orphan.xlsx",
+        collection="root",
+        title="orphan.xlsx",
+        sheets=[
+            {
+                "sheet_name": "MISSING_SHEET",
+                "table_name": "tb_missing_orphan_sheet",
+                "row_count": 42,
+                "data_start_row": 2,
+                "banner": "",
+                "columns": [{"col_index": 0, "header": "Mô tả", "sql_name": "col_1"}],
+                "sample_rows": [],
+            }
+        ],
+    )
+
+    app = create_app(container)
+    with TestClient(app) as client:
+        resp = client.post("/api/vault/search", json={"query": "8308.90.10"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["counts"]["tabular"] >= 1
+        assert all(hit["file_id"] != fid_orphan for hit in data["results"])
+        assert any(hit["file_id"] == seeded["fid_tab"] for hit in data["results"])
