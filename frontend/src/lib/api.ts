@@ -282,9 +282,97 @@ export interface GDriveSyncResponse {
   duration_ms: number;
 }
 
+export type SessionMode = "chat" | "search";
+
+export type SearchSourceKind = "all" | "tabular" | "document";
+
+export type PinnedScopeMode = "pinned_plus_retrieve" | "pinned_files_only";
+
+export interface TabularRowCell {
+  header: string;
+  value: string;
+  matched: boolean;
+}
+
+export interface LocalSearchHit {
+  hit_id: string;
+  kind: "tabular" | "document";
+  file_id: string;
+  title: string;
+  collection: string;
+  rel_path: string;
+  score: number;
+  snippet: string;
+  matched_terms: string[];
+  chunk_id?: number | null;
+  page_start?: number | null;
+  page_end?: number | null;
+  section_path?: string | null;
+  line_start?: number | null;
+  line_end?: number | null;
+  page_image_url?: string | null;
+  sheet_name?: string | null;
+  row_index?: number | null;
+  matched_columns?: string[];
+  row_cells?: TabularRowCell[];
+  parent_context?: string | null;
+}
+
+export interface VaultSearchRequest {
+  query: string;
+  session_id?: string | null;
+  collections?: string[] | null;
+  file_ids?: string[] | null;
+  source_kind?: SearchSourceKind;
+  limit?: number;
+  offset?: number;
+}
+
+export interface VaultSearchResponse {
+  query: string;
+  session_id: string | null;
+  matched_terms: string[];
+  elapsed_ms: number;
+  engine: string;
+  counts: {
+    all: number;
+    tabular: number;
+    document: number;
+  };
+  results: LocalSearchHit[];
+}
+
+export interface PinnedEvidenceRef {
+  kind: "document" | "tabular";
+  file_id: string;
+  chunk_id?: number | null;
+  sheet_name?: string | null;
+  row_index?: number | null;
+}
+
+export interface PinnedEvidenceMetadataItem {
+  kind?: "document" | "tabular";
+  file_id?: string;
+  title?: string;
+  label?: string;
+  rel_path?: string;
+  collection?: string;
+  chunk_id?: number | null;
+  page_start?: number | null;
+  page_end?: number | null;
+  line_start?: number | null;
+  line_end?: number | null;
+  section_path?: string | null;
+  page_image_url?: string | null;
+  sheet_name?: string | null;
+  row_index?: number | null;
+}
+
 export interface ChatSession {
   id: string;
   title: string;
+  mode?: SessionMode;
+  source_session_id?: string | null;
   collections: string[];
   created_at: string;
   updated_at: string;
@@ -301,6 +389,22 @@ export interface ChatMessage {
     memory_event?: MemoryEventPayload;
     route?: string;
     abstained?: boolean;
+    entry_kind?: string;
+    query?: string;
+    source_kind?: SearchSourceKind;
+    collections?: string[] | null;
+    file_ids?: string[] | null;
+    matched_terms?: string[];
+    elapsed_ms?: number;
+    engine?: string;
+    counts?: {
+      all: number;
+      tabular: number;
+      document: number;
+    };
+    results?: LocalSearchHit[];
+    pinned_evidence?: PinnedEvidenceMetadataItem[];
+    pinned_scope_mode?: PinnedScopeMode;
   };
   created_at: string;
 }
@@ -840,11 +944,36 @@ export const myragApi = {
       method: "POST",
       body: JSON.stringify({ action, note }),
     }),
-  listSessions: () => apiFetch<ChatSession[]>("/api/chat/sessions"),
-  createSession: (collections: string[] = []) =>
+  searchVault: (payload: VaultSearchRequest, options?: { signal?: AbortSignal }) =>
+    apiFetch<VaultSearchResponse>("/api/vault/search", {
+      method: "POST",
+      body: JSON.stringify(payload),
+      signal: options?.signal,
+    }),
+  listSessions: (mode?: SessionMode) => {
+    const qs = mode ? `?mode=${encodeURIComponent(mode)}` : "";
+    return apiFetch<ChatSession[]>(`/api/chat/sessions${qs}`);
+  },
+  createSession: (
+    collections: string[] = [],
+    options?: {
+      mode?: SessionMode;
+      title?: string;
+      source_session_id?: string | null;
+    }
+  ) =>
     apiFetch<ChatSession>("/api/chat/sessions", {
       method: "POST",
-      body: JSON.stringify({ title: "Cuộc trò chuyện mới", collections }),
+      body: JSON.stringify({
+        title:
+          options?.title ??
+          (options?.mode === "search" ? "Tra cứu mới" : "Cuộc trò chuyện mới"),
+        collections,
+        ...(options?.mode ? { mode: options.mode } : {}),
+        ...(options?.source_session_id !== undefined
+          ? { source_session_id: options.source_session_id }
+          : {}),
+      }),
     }),
   deleteSession: (sessionId: string) =>
     apiFetch<void>(`/api/chat/sessions/${sessionId}`, { method: "DELETE" }),
@@ -979,6 +1108,8 @@ export async function streamChat(
     query: string;
     collections: string[] | null;
     file_ids?: string[] | null;
+    pinned_evidence?: PinnedEvidenceRef[] | null;
+    pinned_scope_mode?: PinnedScopeMode;
   },
   handlers: StreamHandlers,
   signal?: AbortSignal

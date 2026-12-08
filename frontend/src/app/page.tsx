@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { ChatWorkspace } from "@/components/ChatWorkspace";
@@ -9,6 +9,8 @@ import { ConflictDialog } from "@/components/ConflictDialog";
 import { FileOutlineDialog } from "@/components/FileOutlineDialog";
 import { MemoryDialog } from "@/components/MemoryDialog";
 import { QuickSwitcherDialog } from "@/components/QuickSwitcherDialog";
+import { CentralOmnibox } from "@/components/search/CentralOmnibox";
+import { SearchWorkspace } from "@/components/search/SearchWorkspace";
 import { SettingsDialog, type SettingsTab } from "@/components/SettingsDialog";
 import { VaultSidebar } from "@/components/VaultSidebar";
 import {
@@ -17,11 +19,15 @@ import {
   createVaultSyncIdempotencyController,
   formatFriendlyError,
   isSyncOutcomeUnknownError,
+  type LocalSearchHit,
   type MemoryEventPayload,
   myragApi,
+  type PinnedScopeMode,
+  type SearchSourceKind,
   type SettingsUpdatePayload,
   streamChat,
   type VaultFileItem,
+  type VaultSearchResponse,
   type VaultSyncIdempotencyController,
   type VerificationResult,
 } from "@/lib/api";
@@ -36,6 +42,21 @@ import {
   resolveInterruptedWorkspaceState,
 } from "@/lib/chatInterrupted";
 import {
+  addPinnedEvidence,
+  citationToPinnedEvidence,
+  createLocalSearchPreviewEvaluation,
+  extractSavedSearchTurns,
+  normalizeRecentSearches,
+  type PinnedEvidenceItem,
+  RECENT_SEARCHES_STORAGE_KEY,
+  removePinnedEvidence,
+  resolveSessionMode,
+  searchHitToCitation,
+  searchHitToPinnedEvidence,
+  toPinnedEvidencePayload,
+  type WorkspaceMode,
+} from "@/lib/localSearch";
+import {
   type CitationInspectorState,
   decideCitationPreviewPolicy,
   evaluateCitationPreview,
@@ -44,11 +65,58 @@ import {
   resolveInspectorSourceIndex,
 } from "@/lib/citationSafety";
 
+type PageInspectorState = CitationInspectorState & {
+  isLocalSearch?: boolean;
+  hitIds?: string[];
+};
+
+const EMPTY_RECENT_SEARCHES: string[] = [];
+const RECENT_SEARCH_EVENT = "myrag-recent-searches-changed";
+let cachedRecentRaw: string | null | undefined;
+let cachedRecentParsed: string[] = EMPTY_RECENT_SEARCHES;
+
+function subscribeRecentSearches(onStoreChange: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const handler = () => onStoreChange();
+  window.addEventListener("storage", handler);
+  window.addEventListener(RECENT_SEARCH_EVENT, handler);
+  return () => {
+    window.removeEventListener("storage", handler);
+    window.removeEventListener(RECENT_SEARCH_EVENT, handler);
+  };
+}
+
+function getRecentSearchesSnapshot(): string[] {
+  if (typeof window === "undefined") return EMPTY_RECENT_SEARCHES;
+  try {
+    const raw = window.localStorage.getItem(RECENT_SEARCHES_STORAGE_KEY);
+    if (raw === cachedRecentRaw) return cachedRecentParsed;
+    cachedRecentRaw = raw;
+    if (!raw) {
+      cachedRecentParsed = EMPTY_RECENT_SEARCHES;
+      return cachedRecentParsed;
+    }
+    const parsed = JSON.parse(raw) as unknown;
+    cachedRecentParsed = Array.isArray(parsed)
+      ? normalizeRecentSearches(parsed.map(String))
+      : EMPTY_RECENT_SEARCHES;
+    return cachedRecentParsed;
+  } catch {
+    return EMPTY_RECENT_SEARCHES;
+  }
+}
+
+function getRecentSearchesServerSnapshot(): string[] {
+  return EMPTY_RECENT_SEARCHES;
+}
+
 export default function HomePage() {
   const queryClient = useQueryClient();
   const [manualSessionId, setManualSessionId] = useState<string | null>(null);
+  const [isDraftNewSession, setIsDraftNewSession] = useState(false);
+  const [draftMode, setDraftMode] = useState<WorkspaceMode>("chat");
   const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
-  const [inspectorState, setInspectorState] = useState<CitationInspectorState | null>(null);
+  const [inspectorState, setInspectorState] = useState<PageInspectorState | null>(null);
   const resolveSeqRef = useRef(0);
   const resolveAbortRef = useRef<AbortController | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -59,6 +127,51 @@ export default function HomePage() {
   const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(true);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
   const [inspectingFile, setInspectingFile] = useState<VaultFileItem | null>(null);
+
+  // Local Search & Pinned AI Bridge state
+  const [searchSourceKind, setSearchSourceKind] = useState<SearchSourceKind>("all");
+  const recentSearches = useSyncExternalStore(
+    subscribeRecentSearches,
+    getRecentSearchesSnapshot,
+    getRecentSearchesServerSnapshot
+  );
+  const [liveSearchState, setLiveSearchState] = useState<{
+    sessionId: string | null;
+    query: string;
+    result: VaultSearchResponse | null;
+    error: string | null;
+  }>({ sessionId: null, query: "", result: null, error: null });
+  const [selectedSearchTurnId, setSelectedSearchTurnId] = useState<string | null>(null);
+  const [isSearching, setIsSearching] = useState(false);
+  const searchAbortRef = useRef<AbortController | null>(null);
+
+  const [pinnedItems, setPinnedItems] = useState<PinnedEvidenceItem[]>([]);
+  const [pinnedScopeMode, setPinnedScopeMode] =
+    useState<PinnedScopeMode>("pinned_plus_retrieve");
+
+  const recordRecentSearch = useCallback((query: string) => {
+    const next = normalizeRecentSearches(getRecentSearchesSnapshot(), query);
+    try {
+      const serialized = JSON.stringify(next);
+      window.localStorage.setItem(RECENT_SEARCHES_STORAGE_KEY, serialized);
+      cachedRecentRaw = serialized;
+      cachedRecentParsed = next;
+      window.dispatchEvent(new Event(RECENT_SEARCH_EVENT));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
+
+  const clearRecentSearches = useCallback(() => {
+    try {
+      window.localStorage.removeItem(RECENT_SEARCHES_STORAGE_KEY);
+      cachedRecentRaw = null;
+      cachedRecentParsed = EMPTY_RECENT_SEARCHES;
+      window.dispatchEvent(new Event(RECENT_SEARCH_EVENT));
+    } catch {
+      // ignore
+    }
+  }, []);
 
   useEffect(() => {
     const handleGlobalKey = (e: KeyboardEvent) => {
@@ -93,10 +206,10 @@ export default function HomePage() {
 
   const { data: sessions = [] } = useQuery({
     queryKey: ["chat-sessions"],
-    queryFn: myragApi.listSessions,
+    queryFn: () => myragApi.listSessions(),
   });
 
-  const activeSessionId = manualSessionId ?? sessions[0]?.id ?? null;
+  const activeSessionId = isDraftNewSession ? null : (manualSessionId ?? sessions[0]?.id ?? null);
   const activeSessionIdRef = useRef<string | null>(activeSessionId);
 
   useEffect(() => {
@@ -274,8 +387,8 @@ export default function HomePage() {
 
   const previewPolicy = decideCitationPreviewPolicy({
     origin: inspectorState?.origin,
-    messageId: inspectorState?.messageId,
-    citationIndex: selectedSourceIndex,
+    messageId: inspectorState?.isLocalSearch ? null : inspectorState?.messageId,
+    citationIndex: inspectorState?.isLocalSearch ? null : selectedSourceIndex,
   });
 
   const {
@@ -298,6 +411,7 @@ export default function HomePage() {
     }),
     enabled:
       Boolean(selectedCitation) &&
+      !inspectorState?.isLocalSearch &&
       previewPolicy.mode === "verify_via_historical_endpoint" &&
       previewPolicy.historicalMessageId !== null &&
       previewPolicy.historicalCitationIndex !== null,
@@ -305,14 +419,16 @@ export default function HomePage() {
   });
 
   const citationPreviewEvaluation = selectedCitation
-    ? evaluateCitationPreview({
-        citation: selectedCitation,
-        policy: previewPolicy,
-        isLoading: isHistoricalPreviewLoading,
-        responseTargetKey: historicalPreviewResult?.targetKey ?? null,
-        data: historicalPreviewResult?.payload,
-        error: historicalPreviewError,
-      })
+    ? inspectorState?.isLocalSearch
+      ? createLocalSearchPreviewEvaluation(selectedCitation)
+      : evaluateCitationPreview({
+          citation: selectedCitation,
+          policy: previewPolicy,
+          isLoading: isHistoricalPreviewLoading,
+          responseTargetKey: historicalPreviewResult?.targetKey ?? null,
+          data: historicalPreviewResult?.payload,
+          error: historicalPreviewError,
+        })
     : null;
 
   useEffect(() => {
@@ -468,22 +584,28 @@ export default function HomePage() {
     },
   });
 
-  const createSessionMutation = useMutation({
-    mutationFn: () => myragApi.createSession([]),
-    onSuccess: (session) => {
+  const enterNewSessionDraft = useCallback(
+    (nextMode: WorkspaceMode = "chat") => {
       cancelPendingCitationRequests();
-      queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
-      setManualSessionId(session.id);
+      searchAbortRef.current?.abort();
+      setIsDraftNewSession(true);
+      setDraftMode(nextMode);
+      setManualSessionId(null);
       setInspectorState(null);
+      setLiveSearchState({ sessionId: null, query: "", result: null, error: null });
+      setSelectedSearchTurnId(null);
+      setPinnedItems([]);
+      setPinnedScopeMode("pinned_plus_retrieve");
+      setMobileSidebarOpen(false);
     },
-    onError: (err: Error) => toast.error(err.message),
-  });
+    [cancelPendingCitationRequests]
+  );
 
   const renameSessionMutation = useMutation({
     mutationFn: ({ id, title }: { id: string; title: string }) => myragApi.renameSession(id, title),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
-      toast.success("Đã đổi tên cuộc trò chuyện");
+      toast.success("Đã đổi tên phiên");
     },
     onError: (err: Error) => toast.error(err.message),
   });
@@ -496,6 +618,8 @@ export default function HomePage() {
         cancelPendingCitationRequests();
         setManualSessionId(null);
         setInspectorState(null);
+        setLiveSearchState({ sessionId: null, query: "", result: null, error: null });
+        setSelectedSearchTurnId(null);
       }
     },
     onError: (err: Error) => toast.error(err.message),
@@ -524,13 +648,22 @@ export default function HomePage() {
   const handleSendMessage = useCallback(
     async (query: string) => {
       if (isStreaming) return;
-      let sid = activeSessionId;
+      const currentActive = sessions.find((s) => s.id === activeSessionId);
+      let sid =
+        currentActive && resolveSessionMode(currentActive) === "chat"
+          ? currentActive.id
+          : null;
       if (!sid) {
-        const created = await myragApi.createSession([]);
+        const created = await myragApi.createSession([], { mode: "chat" });
         sid = created.id;
+        setIsDraftNewSession(false);
         setManualSessionId(sid);
         await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       }
+
+      const activePinnedPayload =
+        pinnedItems.length > 0 ? toPinnedEvidencePayload(pinnedItems) : null;
+      const activePinnedScope = pinnedItems.length > 0 ? pinnedScopeMode : undefined;
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
@@ -554,6 +687,8 @@ export default function HomePage() {
             query,
             collections: null,
             file_ids: selectedFileIds.length > 0 ? selectedFileIds : null,
+            ...(activePinnedPayload ? { pinned_evidence: activePinnedPayload } : {}),
+            ...(activePinnedScope ? { pinned_scope_mode: activePinnedScope } : {}),
           },
           {
             onAttempt: ({ attempt_id }) => {
@@ -582,6 +717,9 @@ export default function HomePage() {
             },
             onDone: () => {
               setRecordedInterruptedTurn((prev) => (prev?.sessionId === sid ? null : prev));
+              if (activePinnedPayload) {
+                setPinnedItems([]);
+              }
             },
             onError: (detail) => {
               sawStreamErrorToast = true;
@@ -623,7 +761,218 @@ export default function HomePage() {
         await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
       }
     },
-    [activeSessionId, isStreaming, queryClient, selectedFileIds]
+    [
+      activeSessionId,
+      isStreaming,
+      pinnedItems,
+      pinnedScopeMode,
+      queryClient,
+      selectedFileIds,
+      sessions,
+    ]
+  );
+
+  const handleExecuteLocalSearch = useCallback(
+    async (
+      rawQuery: string,
+      options?: {
+        sourceKind?: SearchSourceKind;
+        fileIdsOverride?: string[] | null;
+        forceNewSession?: boolean;
+      }
+    ) => {
+      const cleanQuery = rawQuery.trim();
+      if (!cleanQuery) return;
+
+      const kindToUse = options?.sourceKind ?? searchSourceKind;
+      setSearchSourceKind(kindToUse);
+      recordRecentSearch(cleanQuery);
+
+      searchAbortRef.current?.abort();
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
+
+      setIsSearching(true);
+      setInspectorState(null);
+
+      try {
+        const currentActive = sessions.find((s) => s.id === activeSessionId);
+        let sid =
+          !options?.forceNewSession &&
+          currentActive &&
+          resolveSessionMode(currentActive) === "search"
+            ? currentActive.id
+            : null;
+
+        if (!sid) {
+          const created = await myragApi.createSession([], {
+            mode: "search",
+            title: "Tra cứu mới",
+          });
+          sid = created.id;
+        }
+
+        setIsDraftNewSession(false);
+        setManualSessionId(sid);
+        setSelectedSearchTurnId(null);
+        setLiveSearchState({
+          sessionId: sid,
+          query: cleanQuery,
+          result: null,
+          error: null,
+        });
+
+        const fileIdsToUse =
+          options?.fileIdsOverride !== undefined
+            ? options.fileIdsOverride
+            : selectedFileIds.length > 0
+              ? selectedFileIds
+              : null;
+
+        const resp = await myragApi.searchVault(
+          {
+            query: cleanQuery,
+            session_id: sid,
+            collections: null,
+            file_ids: fileIdsToUse,
+            source_kind: "all",
+            limit: 40,
+            offset: 0,
+          },
+          { signal: controller.signal }
+        );
+
+        if (controller.signal.aborted) return;
+        setLiveSearchState({
+          sessionId: sid,
+          query: cleanQuery,
+          result: resp,
+          error: null,
+        });
+        await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+        await queryClient.invalidateQueries({ queryKey: ["chat-messages", sid] });
+      } catch (err) {
+        if (extractApiErrorInfo(err).isAborted) return;
+        const msg =
+          err instanceof Error ? formatFriendlyError(err.message) : "Không thể thực hiện tra cứu.";
+        setLiveSearchState((prev) => ({
+          ...prev,
+          query: cleanQuery,
+          error: msg,
+        }));
+      } finally {
+        if (searchAbortRef.current === controller) {
+          searchAbortRef.current = null;
+        }
+        setIsSearching(false);
+      }
+    },
+    [activeSessionId, queryClient, recordRecentSearch, searchSourceKind, selectedFileIds, sessions]
+  );
+
+  const handleBridgeItemsToAi = useCallback(
+    async (incoming: PinnedEvidenceItem[], initialQuery?: string) => {
+      if (incoming.length === 0) return;
+      cancelPendingCitationRequests();
+      const currentActive = sessions.find((s) => s.id === activeSessionId);
+      const isCurrentEmptyChat =
+        Boolean(currentActive) &&
+        resolveSessionMode(currentActive) === "chat" &&
+        messages.length === 0 &&
+        !isDraftNewSession;
+
+      const sourceSearchSessionId =
+        currentActive && resolveSessionMode(currentActive) === "search"
+          ? currentActive.id
+          : null;
+
+      let targetChatId = isCurrentEmptyChat ? currentActive!.id : null;
+      if (!targetChatId) {
+        const created = await myragApi.createSession([], {
+          mode: "chat",
+          title: "Cuộc trò chuyện mới",
+          source_session_id: sourceSearchSessionId,
+        });
+        targetChatId = created.id;
+        await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      }
+
+      const base = isCurrentEmptyChat ? pinnedItems : [];
+      const merged = addPinnedEvidence(base, incoming);
+      if (merged.truncatedCount > 0) {
+        toast.info("Đã đạt giới hạn 12 nguồn đính kèm; các nguồn vượt quá được bỏ qua.");
+      }
+
+      setPinnedItems(merged.items);
+      setPinnedScopeMode("pinned_plus_retrieve");
+      setIsDraftNewSession(false);
+      setDraftMode("chat");
+      setManualSessionId(targetChatId);
+      setInspectorState(null);
+      setLiveSearchState({ sessionId: null, query: "", result: null, error: null });
+
+      if (initialQuery && initialQuery.trim()) {
+        // Optional immediate ask if invoked with a query
+        void handleSendMessage(initialQuery.trim());
+      }
+    },
+    [
+      activeSessionId,
+      cancelPendingCitationRequests,
+      handleSendMessage,
+      isDraftNewSession,
+      messages.length,
+      pinnedItems,
+      queryClient,
+      sessions,
+    ]
+  );
+
+  const handleFallbackSearchToAi = useCallback(
+    async (query: string) => {
+      const clean = query.trim();
+      const currentActive = sessions.find((s) => s.id === activeSessionId);
+      const sourceSearchSessionId =
+        currentActive && resolveSessionMode(currentActive) === "search"
+          ? currentActive.id
+          : null;
+      const created = await myragApi.createSession([], {
+        mode: "chat",
+        title: "Cuộc trò chuyện mới",
+        source_session_id: sourceSearchSessionId,
+      });
+      await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+      setPinnedItems([]);
+      setIsDraftNewSession(false);
+      setDraftMode("chat");
+      setManualSessionId(created.id);
+      setInspectorState(null);
+      setLiveSearchState({ sessionId: null, query: "", result: null, error: null });
+      if (clean) {
+        void handleSendMessage(clean);
+      }
+    },
+    [activeSessionId, handleSendMessage, queryClient, sessions]
+  );
+
+  const handleOpenSearchHitSource = useCallback(
+    (hit: LocalSearchHit, allHits: LocalSearchHit[]) => {
+      cancelPendingCitationRequests();
+      const idx = allHits.findIndex((h) => h.hit_id === hit.hit_id);
+      const safeHits = idx >= 0 ? allHits : [hit];
+      const safeIdx = idx >= 0 ? idx : 0;
+      setInspectorState({
+        messageId: null,
+        origin: "live",
+        isLocalSearch: true,
+        citations: safeHits.map(searchHitToCitation),
+        sourceIndices: safeHits.map((_, i) => i),
+        hitIds: safeHits.map((h) => h.hit_id),
+        index: safeIdx,
+        ambiguityNotice: null,
+      });
+    },
+    [cancelPendingCitationRequests]
   );
 
   const handleStopStreaming = useCallback(() => {
@@ -693,6 +1042,48 @@ export default function HomePage() {
 
   const pendingConflictsCount = conflicts.filter((c) => c.resolution_status === "pending").length;
   const activeSession = sessions.find((s) => s.id === activeSessionId);
+  const activeSessionMode: WorkspaceMode = activeSession
+    ? resolveSessionMode(activeSession)
+    : draftMode;
+  const savedSearchTurns =
+    activeSessionMode === "search" ? extractSavedSearchTurns(messages) : [];
+  const activeSavedTurn =
+    savedSearchTurns.find((t) => t.id === selectedSearchTurnId) ??
+    savedSearchTurns[savedSearchTurns.length - 1] ??
+    null;
+  const activeSearchResult =
+    liveSearchState.sessionId === activeSessionId && liveSearchState.result
+      ? liveSearchState.result
+      : activeSavedTurn
+        ? {
+            query: activeSavedTurn.query,
+            session_id: activeSessionId,
+            matched_terms: activeSavedTurn.matchedTerms,
+            elapsed_ms: activeSavedTurn.elapsedMs,
+            engine: "local_fts_duckdb",
+            counts: activeSavedTurn.counts,
+            results: activeSavedTurn.results,
+          }
+        : null;
+  const activeSearchQuery =
+    (liveSearchState.sessionId === activeSessionId && liveSearchState.query) ||
+    activeSavedTurn?.query ||
+    "";
+  const activeSearchError =
+    liveSearchState.sessionId === activeSessionId ? liveSearchState.error : null;
+
+  const showCentralOmnibox =
+    isDraftNewSession ||
+    (!activeSession && !isSearching && !isStreaming && !pendingUserQuery) ||
+    (Boolean(activeSession) &&
+      !isLoadingMessages &&
+      messages.length === 0 &&
+      pinnedItems.length === 0 &&
+      !pendingUserQuery &&
+      !isStreaming &&
+      !isSearching &&
+      !activeSearchResult &&
+      !activeSearchError);
   const unresolvedAttemptsQueryError = unresolvedAttemptsError
     ? unresolvedAttemptsQueryErrObj instanceof Error
       ? unresolvedAttemptsQueryErrObj.message
@@ -860,19 +1251,23 @@ export default function HomePage() {
           activeSessionId={activeSessionId}
           onSelectSession={(id) => {
             cancelPendingCitationRequests();
+            searchAbortRef.current?.abort();
             if (activeSessionId && activeSessionId !== id) {
               void queryClient.cancelQueries({
                 queryKey: ["unresolved-attempts", activeSessionId],
               });
             }
+            const picked = sessions.find((s) => s.id === id);
+            setIsDraftNewSession(false);
+            setDraftMode(resolveSessionMode(picked));
             setManualSessionId(id);
             setInspectorState(null);
+            setLiveSearchState({ sessionId: null, query: "", result: null, error: null });
+            setSelectedSearchTurnId(null);
+            setPinnedItems([]);
             setMobileSidebarOpen(false);
           }}
-          onNewSession={() => {
-            createSessionMutation.mutate();
-            setMobileSidebarOpen(false);
-          }}
+          onNewSession={() => enterNewSessionDraft(draftMode)}
           onRenameSession={async (id, title) => {
             await renameSessionMutation.mutateAsync({ id, title });
           }}
@@ -896,75 +1291,185 @@ export default function HomePage() {
         />
       )}
 
-      <ChatWorkspace
-        session={activeSession}
-        messages={messages}
-        vaultFiles={vaultFiles}
-        selectedFiles={selectedFiles}
-        onClearScope={() => setSelectedFileIds([])}
-        pendingUserQuery={pendingUserQuery}
-        streamingText={streamingText}
-        streamingStatus={streamingStatus}
-        streamingVerification={streamingVerification}
-        pendingMemoryCard={pendingMemoryCard}
-        pendingConflictCard={pendingConflictCard}
-        onApproveMemory={async (content) => {
-          await myragApi.createMemory(content);
-          await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
-          setPendingMemoryCard(null);
-          toast.success("Đã lưu vào ghi nhớ");
-        }}
-        onDismissMemoryCard={() => setPendingMemoryCard(null)}
-        onUndoAutoMemory={async (id) => {
-          await myragApi.deleteMemory(id);
-          await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
-          setPendingMemoryCard(null);
-          toast.success("Đã hoàn tác ghi nhớ vừa lưu");
-        }}
-        onOpenConflicts={() => setConflictsOpen(true)}
-        isStreaming={isStreaming}
-        onSendMessage={handleSendMessage}
-        onStopStreaming={handleStopStreaming}
-        interruptedTurn={activeInterruptedTurn}
-        onRetryInterrupted={(retryQuery) => void handleSendMessage(retryQuery)}
-        onDismissInterrupted={(key) => {
-          const matchingAttemptId =
-            activeInterruptedTurn?.dismissKey === key ? activeInterruptedTurn.attemptId : null;
-          setDismissedInterruptKeys((prev) => ({
-            ...prev,
-            [key]: true,
-            ...(matchingAttemptId ? { [`attempt:${matchingAttemptId}`]: true } : {}),
-          }));
-          setRecordedInterruptedTurn((prev) => (prev?.dismissKey === key ? null : prev));
-        }}
-        unresolvedAttemptsIncompleteError={unresolvedAttemptsIncompleteError}
-        isReloadingUnresolvedAttempts={isFetchingUnresolvedAttempts}
-        onReloadUnresolvedAttempts={() => {
-          void refetchUnresolvedAttempts();
-        }}
-        onSelectCitation={(cits, idx, messageId) => {
-          cancelPendingCitationRequests();
-          setInspectorState({
-            messageId,
-            origin: "historical",
-            citations: cits,
-            sourceIndices: cits.map((_, i) => i),
-            index: idx,
-            ambiguityNotice: null,
-          });
-        }}
-        onResolveCitation={handleResolveCitation}
-        selectedChunkId={selectedCitation?.chunk_id ?? null}
-        selectedCitationRef={
-          inspectorState
-            ? { messageId: inspectorState.messageId, sourceIndex: selectedSourceIndex }
-            : null
-        }
-        onToggleSidebar={() => setMobileSidebarOpen((v) => !v)}
-        desktopSidebarOpen={desktopSidebarOpen}
-        onToggleDesktopSidebar={() => setDesktopSidebarOpen((v) => !v)}
-        onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
-      />
+      {showCentralOmnibox ? (
+        <CentralOmnibox
+          mode={activeSession ? activeSessionMode : draftMode}
+          onChangeMode={(next) => {
+            setDraftMode(next);
+            if (activeSession && resolveSessionMode(activeSession) !== next) {
+              enterNewSessionDraft(next);
+            }
+          }}
+          vaultFiles={vaultFiles}
+          selectedFiles={selectedFiles}
+          onClearScope={() => setSelectedFileIds([])}
+          sourceKind={searchSourceKind}
+          onChangeSourceKind={setSearchSourceKind}
+          recentSearches={recentSearches}
+          onClearRecentSearches={clearRecentSearches}
+          pinnedItems={pinnedItems}
+          pinnedScopeMode={pinnedScopeMode}
+          onChangePinnedScopeMode={setPinnedScopeMode}
+          onRemovePinnedItem={(key) => setPinnedItems((prev) => removePinnedEvidence(prev, key))}
+          onClearPinnedItems={() => setPinnedItems([])}
+          onPreviewPinnedCitation={(cits, idx) => {
+            cancelPendingCitationRequests();
+            setInspectorState({
+              messageId: null,
+              origin: "live",
+              isLocalSearch: true,
+              citations: cits,
+              sourceIndices: cits.map((_, i) => i),
+              index: idx,
+              ambiguityNotice: null,
+            });
+          }}
+          onSubmitChat={(q) => void handleSendMessage(q)}
+          onSubmitSearch={(q, kind) => void handleExecuteLocalSearch(q, { sourceKind: kind })}
+          isSearching={isSearching}
+          isStreaming={isStreaming}
+          onToggleSidebar={() => setMobileSidebarOpen((v) => !v)}
+          desktopSidebarOpen={desktopSidebarOpen}
+          onToggleDesktopSidebar={() => setDesktopSidebarOpen((v) => !v)}
+          onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
+        />
+      ) : activeSessionMode === "search" ? (
+        <SearchWorkspace
+          key={activeSessionId ?? "search"}
+          session={activeSession}
+          vaultFiles={vaultFiles}
+          selectedFiles={selectedFiles}
+          onClearFileScope={() => setSelectedFileIds([])}
+          activeQuery={activeSearchQuery}
+          sourceKind={searchSourceKind}
+          onChangeSourceKind={setSearchSourceKind}
+          searchResult={activeSearchResult}
+          savedTurns={savedSearchTurns}
+          selectedTurnId={activeSavedTurn?.id ?? null}
+          onSelectSavedTurn={(turnId) => {
+            setSelectedSearchTurnId(turnId);
+            setLiveSearchState({ sessionId: null, query: "", result: null, error: null });
+            setInspectorState(null);
+          }}
+          isSearching={isSearching}
+          searchError={activeSearchError}
+          onExecuteSearch={(q, kind) => void handleExecuteLocalSearch(q, { sourceKind: kind })}
+          onResetFiltersAndSearch={() => {
+            setSelectedFileIds([]);
+            setSearchSourceKind("all");
+            if (activeSearchQuery) {
+              void handleExecuteLocalSearch(activeSearchQuery, {
+                sourceKind: "all",
+                fileIdsOverride: null,
+              });
+            }
+          }}
+          onFallbackAskAi={(q) => void handleFallbackSearchToAi(q)}
+          onSwitchToChatMode={() => enterNewSessionDraft("chat")}
+          activePreviewHitId={
+            inspectorState?.isLocalSearch && inspectorState.hitIds
+              ? (inspectorState.hitIds[inspectorState.index] ?? null)
+              : null
+          }
+          onOpenSource={(hit) =>
+            handleOpenSearchHitSource(hit, activeSearchResult?.results ?? [hit])
+          }
+          onAskAiSingle={(hit) => void handleBridgeItemsToAi([searchHitToPinnedEvidence(hit)])}
+          onAskAiMultiple={(items) => void handleBridgeItemsToAi(items)}
+          onToggleSidebar={() => setMobileSidebarOpen((v) => !v)}
+          desktopSidebarOpen={desktopSidebarOpen}
+          onToggleDesktopSidebar={() => setDesktopSidebarOpen((v) => !v)}
+          onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
+        />
+      ) : (
+        <ChatWorkspace
+          session={activeSession}
+          messages={messages}
+          vaultFiles={vaultFiles}
+          selectedFiles={selectedFiles}
+          onClearScope={() => setSelectedFileIds([])}
+          pinnedItems={pinnedItems}
+          pinnedScopeMode={pinnedScopeMode}
+          onChangePinnedScopeMode={setPinnedScopeMode}
+          onRemovePinnedItem={(key) => setPinnedItems((prev) => removePinnedEvidence(prev, key))}
+          onClearPinnedItems={() => setPinnedItems([])}
+          onPreviewPinnedCitation={(cits, idx) => {
+            cancelPendingCitationRequests();
+            setInspectorState({
+              messageId: null,
+              origin: "live",
+              isLocalSearch: true,
+              citations: cits,
+              sourceIndices: cits.map((_, i) => i),
+              index: idx,
+              ambiguityNotice: null,
+            });
+          }}
+          onSwitchToSearchMode={() => enterNewSessionDraft("search")}
+          pendingUserQuery={pendingUserQuery}
+          streamingText={streamingText}
+          streamingStatus={streamingStatus}
+          streamingVerification={streamingVerification}
+          pendingMemoryCard={pendingMemoryCard}
+          pendingConflictCard={pendingConflictCard}
+          onApproveMemory={async (content) => {
+            await myragApi.createMemory(content);
+            await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
+            setPendingMemoryCard(null);
+            toast.success("Đã lưu vào ghi nhớ");
+          }}
+          onDismissMemoryCard={() => setPendingMemoryCard(null)}
+          onUndoAutoMemory={async (id) => {
+            await myragApi.deleteMemory(id);
+            await queryClient.invalidateQueries({ queryKey: ["user-memories"] });
+            setPendingMemoryCard(null);
+            toast.success("Đã hoàn tác ghi nhớ vừa lưu");
+          }}
+          onOpenConflicts={() => setConflictsOpen(true)}
+          isStreaming={isStreaming}
+          onSendMessage={handleSendMessage}
+          onStopStreaming={handleStopStreaming}
+          interruptedTurn={activeInterruptedTurn}
+          onRetryInterrupted={(retryQuery) => void handleSendMessage(retryQuery)}
+          onDismissInterrupted={(key) => {
+            const matchingAttemptId =
+              activeInterruptedTurn?.dismissKey === key ? activeInterruptedTurn.attemptId : null;
+            setDismissedInterruptKeys((prev) => ({
+              ...prev,
+              [key]: true,
+              ...(matchingAttemptId ? { [`attempt:${matchingAttemptId}`]: true } : {}),
+            }));
+            setRecordedInterruptedTurn((prev) => (prev?.dismissKey === key ? null : prev));
+          }}
+          unresolvedAttemptsIncompleteError={unresolvedAttemptsIncompleteError}
+          isReloadingUnresolvedAttempts={isFetchingUnresolvedAttempts}
+          onReloadUnresolvedAttempts={() => {
+            void refetchUnresolvedAttempts();
+          }}
+          onSelectCitation={(cits, idx, messageId) => {
+            cancelPendingCitationRequests();
+            setInspectorState({
+              messageId,
+              origin: "historical",
+              citations: cits,
+              sourceIndices: cits.map((_, i) => i),
+              index: idx,
+              ambiguityNotice: null,
+            });
+          }}
+          onResolveCitation={handleResolveCitation}
+          selectedChunkId={selectedCitation?.chunk_id ?? null}
+          selectedCitationRef={
+            inspectorState
+              ? { messageId: inspectorState.messageId, sourceIndex: selectedSourceIndex }
+              : null
+          }
+          onToggleSidebar={() => setMobileSidebarOpen((v) => !v)}
+          desktopSidebarOpen={desktopSidebarOpen}
+          onToggleDesktopSidebar={() => setDesktopSidebarOpen((v) => !v)}
+          onOpenQuickSwitcher={() => setQuickSwitcherOpen(true)}
+        />
+      )}
 
       <CitationInspector
         citations={inspectorState?.citations ?? []}
@@ -978,6 +1483,17 @@ export default function HomePage() {
         tabularPreview={citationPreviewEvaluation?.resolvedTabularPreview}
         previewEvaluation={citationPreviewEvaluation}
         ambiguityNotice={inspectorState?.ambiguityNotice}
+        isLocalSearchPreview={Boolean(inspectorState?.isLocalSearch)}
+        onAskAiAboutCurrent={
+          selectedCitation && citationToPinnedEvidence(selectedCitation)
+            ? (cit) => {
+                const pinned = citationToPinnedEvidence(cit);
+                if (pinned) {
+                  void handleBridgeItemsToAi([pinned]);
+                }
+              }
+            : undefined
+        }
         onClose={() => {
           cancelPendingCitationRequests();
           setInspectorState(null);
@@ -1065,12 +1581,24 @@ export default function HomePage() {
         sessions={sessions}
         files={vaultFiles}
         onSelectSession={(id) => {
+          cancelPendingCitationRequests();
+          searchAbortRef.current?.abort();
+          const picked = sessions.find((s) => s.id === id);
+          setIsDraftNewSession(false);
+          setDraftMode(resolveSessionMode(picked));
           setManualSessionId(id);
+          setInspectorState(null);
+          setLiveSearchState({ sessionId: null, query: "", result: null, error: null });
+          setSelectedSearchTurnId(null);
+          setPinnedItems([]);
           setMobileSidebarOpen(false);
         }}
-        onNewSession={() => {
-          createSessionMutation.mutate();
-          setMobileSidebarOpen(false);
+        onNewSession={() => enterNewSessionDraft(draftMode)}
+        onSearchVault={(q) => {
+          setDraftMode("search");
+          void handleExecuteLocalSearch(q, {
+            forceNewSession: activeSessionMode !== "search",
+          });
         }}
         onSelectFileScope={(fileId) => setSelectedFileIds([fileId])}
         onInspectFile={(file) => setInspectingFile(file)}

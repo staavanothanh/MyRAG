@@ -125,7 +125,8 @@ export function SourcePane({
             {citation.collection === "root" ? "Thư mục gốc" : citation.collection}
           </div>
           {(!isUnverifiedLocked || previewEvaluation?.isVaultVerified) &&
-            citation.source_type !== "tabular" && (
+            citation.source_type !== "tabular" &&
+            previewEvaluation?.bannerTitle !== "Nguồn từ kho · 0% AI" && (
               <div className="flex flex-wrap gap-4 font-mono">
                 <span>Liên quan: {(citation.s1_rel * 100).toFixed(0)}%</span>
                 <span>Bằng chứng: {(citation.s1_evid * 100).toFixed(0)}%</span>

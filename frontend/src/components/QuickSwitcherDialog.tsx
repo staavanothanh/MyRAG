@@ -14,6 +14,7 @@ import {
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import type { ChatSession, VaultFileItem } from "@/lib/api";
+import { resolveSessionMode } from "@/lib/localSearch";
 import { cn } from "@/lib/utils";
 
 interface QuickSwitcherDialogProps {
@@ -23,6 +24,7 @@ interface QuickSwitcherDialogProps {
   files: VaultFileItem[];
   onSelectSession: (sessionId: string) => void;
   onNewSession: () => void;
+  onSearchVault: (query: string) => void;
   onSelectFileScope: (fileId: string) => void;
   onInspectFile: (file: VaultFileItem) => void;
   onOpenMemories: () => void;
@@ -36,17 +38,27 @@ interface SwitcherItem {
   label: string;
   sublabel?: string;
   keywords: string;
-  kind: "new" | "memory" | "conflict" | "settings" | "session" | "file";
+  kind:
+    | "local_search"
+    | "new"
+    | "memory"
+    | "conflict"
+    | "settings"
+    | "session_chat"
+    | "session_search"
+    | "file";
   file?: VaultFileItem;
   onSelect: () => void;
 }
 
 function SwitcherIcon({ kind }: { kind: SwitcherItem["kind"] }) {
+  if (kind === "local_search") return <Search className="h-4 w-4 text-primary shrink-0" />;
   if (kind === "new") return <MessageSquarePlus className="h-4 w-4 text-primary shrink-0" />;
   if (kind === "memory") return <Brain className="h-4 w-4 text-primary shrink-0" />;
   if (kind === "conflict") return <AlertTriangle className="h-4 w-4 text-warn shrink-0" />;
   if (kind === "settings") return <Settings className="h-4 w-4 text-muted-foreground shrink-0" />;
-  if (kind === "session") return <MessageSquare className="h-4 w-4 text-teal shrink-0" />;
+  if (kind === "session_search") return <Search className="h-4 w-4 text-primary shrink-0" />;
+  if (kind === "session_chat") return <MessageSquare className="h-4 w-4 text-teal shrink-0" />;
   return <FileText className="h-4 w-4 text-primary shrink-0" />;
 }
 
@@ -56,6 +68,7 @@ function QuickSwitcherInner({
   files,
   onSelectSession,
   onNewSession,
+  onSearchVault,
   onSelectFileScope,
   onInspectFile,
   onOpenMemories,
@@ -70,12 +83,14 @@ function QuickSwitcherInner({
     fn();
   };
 
+  const rawTrimmed = query.trim();
+
   const allItems: SwitcherItem[] = [
     {
       id: "act-new",
       group: "Thao tác nhanh",
-      label: "Cuộc trò chuyện mới",
-      keywords: "cuoc tro chuyen moi new chat",
+      label: "Phiên mới (Trò chuyện / Tra cứu)",
+      keywords: "phien moi cuoc tro chuyen tra cuu new chat search",
       kind: "new",
       onSelect: () => closeAnd(onNewSession),
     },
@@ -103,14 +118,18 @@ function QuickSwitcherInner({
       kind: "settings",
       onSelect: () => closeAnd(onOpenSettings),
     },
-    ...sessions.map((s) => ({
-      id: `sess-${s.id}`,
-      group: "Phiên trò chuyện",
-      label: s.title,
-      keywords: s.title.toLowerCase(),
-      kind: "session" as const,
-      onSelect: () => closeAnd(() => onSelectSession(s.id)),
-    })),
+    ...sessions.map((s) => {
+      const mode = resolveSessionMode(s);
+      return {
+        id: `sess-${s.id}`,
+        group: "Phiên làm việc",
+        label: s.title,
+        sublabel: mode === "search" ? "Tra cứu" : "Trò chuyện",
+        keywords: `${s.title} ${mode === "search" ? "tra cuu" : "tro chuyen"}`.toLowerCase(),
+        kind: (mode === "search" ? "session_search" : "session_chat") as SwitcherItem["kind"],
+        onSelect: () => closeAnd(() => onSelectSession(s.id)),
+      };
+    }),
     ...files
       .filter((f) => !f.lifecycle_status || f.lifecycle_status === "active")
       .map((f) => ({
@@ -125,8 +144,8 @@ function QuickSwitcherInner({
       })),
   ];
 
-  const q = query.trim().toLowerCase();
-  const filtered = q
+  const q = rawTrimmed.toLowerCase();
+  const baseFiltered = q
     ? allItems.filter(
         (item) =>
           item.label.toLowerCase().includes(q) ||
@@ -134,6 +153,20 @@ function QuickSwitcherInner({
           (item.sublabel?.toLowerCase().includes(q) ?? false)
       )
     : allItems;
+
+  const filtered: SwitcherItem[] = rawTrimmed
+    ? [
+        {
+          id: "act-local-search",
+          group: "Tra cứu cục bộ · 0% AI",
+          label: `Tra cứu «${rawTrimmed}» trong nội dung tài liệu (0% AI)`,
+          keywords: rawTrimmed.toLowerCase(),
+          kind: "local_search",
+          onSelect: () => closeAnd(() => onSearchVault(rawTrimmed)),
+        },
+        ...baseFiltered,
+      ]
+    : baseFiltered;
 
   const clampedIdx = filtered.length > 0 ? Math.min(selectedIdx, filtered.length - 1) : 0;
 
@@ -160,7 +193,7 @@ function QuickSwitcherInner({
               filtered[clampedIdx]?.onSelect();
             }
           }}
-          placeholder="Tìm cuộc trò chuyện, tên tệp hoặc thao tác…"
+          placeholder="Nhập từ khóa để tra cứu hoặc tìm phiên, tệp…"
           className="pl-9 h-10 text-sm"
           autoFocus
         />

@@ -13,6 +13,7 @@ import {
   FolderOpen,
   ListFilter,
   ListTree,
+  MessageSquare,
   MessageSquarePlus,
   Moon,
   PanelLeftClose,
@@ -39,6 +40,11 @@ import {
   formatSyncProgressLabel,
   type VaultStatusDisplay,
 } from "@/lib/knowledgeMaintenance";
+import {
+  filterAndCountSessions,
+  resolveSessionMode,
+  type SessionFilterKind,
+} from "@/lib/localSearch";
 import { useTheme } from "@/lib/stores/theme-store";
 import { cn } from "@/lib/utils";
 
@@ -127,6 +133,7 @@ export function VaultSidebar({
   const { isDark, setTheme } = useTheme();
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [sidebarFilter, setSidebarFilter] = useState("");
+  const [sessionModeFilter, setSessionModeFilter] = useState<SessionFilterKind>("all");
   const [showFilter, setShowFilter] = useState(false);
   const [showAllSessions, setShowAllSessions] = useState(false);
   const [showVaultDetails, setShowVaultDetails] = useState(false);
@@ -138,9 +145,11 @@ export function VaultSidebar({
 
   const allSelected = selectedFileIds.length === 0;
   const normalizedFilter = sidebarFilter.trim().toLowerCase();
-  const visibleSessions = normalizedFilter
-    ? sessions.filter((s) => s.title.toLowerCase().includes(normalizedFilter))
-    : sessions;
+  const { counts: sessionCounts, filtered: visibleSessions } = filterAndCountSessions(
+    sessions,
+    sessionModeFilter,
+    sidebarFilter
+  );
   const hasHiddenActiveSession = visibleSessions
     .slice(SESSION_PREVIEW_COUNT)
     .some((s) => s.id === activeSessionId);
@@ -226,9 +235,14 @@ export function VaultSidebar({
 
       {/* Primary action + flat utility nav rows */}
       <div className="px-3 pb-2 space-y-1">
-        <Button onClick={onNewSession} className="w-full justify-start gap-2.5 mb-1.5" size="sm">
+        <Button
+          onClick={onNewSession}
+          data-testid="sidebar-new-session"
+          className="w-full justify-start gap-2.5 mb-1.5"
+          size="sm"
+        >
           <MessageSquarePlus className="h-4 w-4" />
-          Cuộc trò chuyện mới
+          Phiên mới
         </Button>
 
         <button
@@ -272,10 +286,10 @@ export function VaultSidebar({
       {/* Unified scrollable workspace: sessions + vault */}
       <div className="flex-1 overflow-y-auto px-3 py-2 space-y-4">
         {/* Sessions section */}
-        <section aria-label="Phiên trò chuyện" className="space-y-1.5">
+        <section aria-label="Phiên làm việc" className="space-y-1.5">
           <div className="flex items-center justify-between px-1">
             <span className="text-xs font-medium text-muted-foreground">
-              Phiên trò chuyện ({visibleSessions.length})
+              Phiên làm việc ({sessionCounts.all})
             </span>
             <button
               type="button"
@@ -284,8 +298,8 @@ export function VaultSidebar({
                 setShowFilter((prev) => !prev);
               }}
               aria-expanded={showFilter || Boolean(sidebarFilter)}
-              aria-label="Lọc phiên trò chuyện và tài liệu"
-              title="Lọc nhanh phiên chat hoặc tệp"
+              aria-label="Lọc phiên làm việc và tài liệu"
+              title="Lọc nhanh phiên hoặc tệp"
               className={cn(
                 "rounded p-1 transition-colors hover:bg-sidebar-accent/70 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
                 showFilter || sidebarFilter
@@ -297,14 +311,54 @@ export function VaultSidebar({
             </button>
           </div>
 
+          {/* 3 compact filter pills: Tất cả · Trò chuyện · Tra cứu */}
+          <div
+            role="tablist"
+            aria-label="Lọc loại phiên"
+            className="grid grid-cols-3 gap-1 px-0.5"
+          >
+            {(
+              [
+                { value: "all", label: `Tất cả (${sessionCounts.all})` },
+                { value: "chat", label: `Trò chuyện (${sessionCounts.chat})` },
+                { value: "search", label: `Tra cứu (${sessionCounts.search})` },
+              ] as const
+            ).map((pill) => {
+              const active = sessionModeFilter === pill.value;
+              return (
+                <button
+                  key={pill.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  data-testid={`sidebar-filter-${pill.value}`}
+                  onClick={() => setSessionModeFilter(pill.value)}
+                  className={cn(
+                    "truncate rounded-[4px] border px-1.5 py-1 text-[11px] transition-colors duration-[120ms] cursor-pointer text-center",
+                    active && pill.value === "search"
+                      ? "border-primary/40 bg-fern-tint text-fern-deep font-medium"
+                      : active && pill.value === "chat"
+                        ? "border-teal/40 bg-teal-tint text-teal-deep font-medium"
+                        : active
+                          ? "border-border bg-sidebar-accent text-sidebar-accent-foreground font-medium"
+                          : "border-transparent text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground"
+                  )}
+                  title={pill.label}
+                >
+                  {pill.label}
+                </button>
+              );
+            })}
+          </div>
+
           {(showFilter || sidebarFilter) && (
             <div className="relative">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
                 value={sidebarFilter}
                 onChange={(e) => setSidebarFilter(e.target.value)}
-                placeholder="Lọc phiên chat hoặc tệp…"
-                aria-label="Lọc phiên trò chuyện và tài liệu"
+                placeholder="Lọc phiên hoặc tệp…"
+                aria-label="Lọc phiên làm việc và tài liệu"
                 className="h-7 pl-8 pr-7 text-xs bg-background"
                 autoFocus={showFilter && !sidebarFilter}
               />
@@ -324,12 +378,19 @@ export function VaultSidebar({
           <div className="space-y-0.5">
             {displayedSessions.length === 0 ? (
               <p className="text-xs text-muted-foreground py-1.5 px-2">
-                {normalizedFilter ? "Không có phiên chat nào khớp." : "Chưa có cuộc trò chuyện nào."}
+                {normalizedFilter
+                  ? "Không có phiên nào khớp."
+                  : sessionModeFilter === "search"
+                    ? "Chưa có phiên tra cứu nào."
+                    : sessionModeFilter === "chat"
+                      ? "Chưa có phiên trò chuyện nào."
+                      : "Chưa có phiên làm việc nào."}
               </p>
             ) : (
               displayedSessions.map((s) => {
                 const isEditing = editingSessionId === s.id;
                 const isConfirmingDelete = confirmDeleteId === s.id;
+                const mode = resolveSessionMode(s);
                 return (
                   <div
                     key={s.id}
@@ -402,10 +463,21 @@ export function VaultSidebar({
                         <button
                           type="button"
                           onClick={() => onSelectSession(s.id)}
-                          className="flex-1 truncate text-left pr-1 cursor-pointer"
+                          data-testid={`sidebar-session-${mode}`}
+                          className="flex flex-1 items-center gap-1.5 min-w-0 text-left pr-1 cursor-pointer"
                           title={s.title}
                         >
-                          {s.title}
+                          {mode === "search" ? (
+                            <Search className="h-3.5 w-3.5 text-primary shrink-0" />
+                          ) : (
+                            <MessageSquare className="h-3.5 w-3.5 text-teal shrink-0" />
+                          )}
+                          <span className="truncate flex-1">{s.title}</span>
+                          {mode === "search" && (
+                            <span className="rounded-[4px] border border-primary/30 bg-fern-tint px-1.5 py-0.5 text-[10px] font-medium text-fern-deep shrink-0">
+                              Tra cứu
+                            </span>
+                          )}
                         </button>
                         <div className="flex items-center gap-0.5 shrink-0 opacity-100 md:opacity-0 md:group-hover:opacity-100 md:focus-within:opacity-100 transition-opacity">
                           <button
