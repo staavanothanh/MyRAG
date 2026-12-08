@@ -155,6 +155,7 @@ async def test_legacy_migration_aliases_upgrade_seamlessly(tmp_path: Path) -> No
         "007_backfill_conflict_revisions",
         "008_sync_idempotency",
         "009_chat_attempts",
+        "010_session_mode",
     }
 
 

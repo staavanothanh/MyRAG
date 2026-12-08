@@ -881,26 +881,55 @@ class LocalStore:
         """Return all ordered active chunks for `file_id` alongside summed `token_count`."""
         return await asyncio.to_thread(self._get_all_chunks_for_file_sync, file_id)
 
+    @staticmethod
+    def _chat_sessions_has_mode_cols(conn: sqlite3.Connection) -> bool:
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(chat_sessions)").fetchall()}
+        return "mode" in cols and "source_session_id" in cols
+
     def _create_session_sync(
-        self, title: str, collections: list[str] | None = None
+        self,
+        title: str | None = None,
+        collections: list[str] | None = None,
+        *,
+        mode: str = "chat",
+        source_session_id: str | None = None,
     ) -> dict[str, Any]:
+        if mode not in {"chat", "search"}:
+            raise InvalidInputError(f"Unsupported session mode: {mode}")
+        effective_title = (
+            title.strip()
+            if title is not None and title.strip()
+            else ("Tra cứu mới" if mode == "search" else "Cuộc trò chuyện mới")
+        )
+        clean_source = source_session_id.strip() if source_session_id else None
         with self._write_lock:
             conn = self._connect()
             try:
                 sid = str(uuid.uuid4())
                 now = _utc_now_iso()
                 cols = collections or []
-                conn.execute(
-                    "INSERT INTO chat_sessions"
-                    "(id, title, collections_json, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (sid, title, json.dumps(cols), now, now),
-                )
+                if self._chat_sessions_has_mode_cols(conn):
+                    conn.execute(
+                        "INSERT INTO chat_sessions"
+                        "(id, title, collections_json, mode, source_session_id, "
+                        "created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (sid, effective_title, json.dumps(cols), mode, clean_source, now, now),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO chat_sessions"
+                        "(id, title, collections_json, created_at, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (sid, effective_title, json.dumps(cols), now, now),
+                    )
                 conn.commit()
                 return {
                     "id": sid,
-                    "title": title,
+                    "title": effective_title,
                     "collections": cols,
+                    "mode": mode,
+                    "source_session_id": clean_source,
                     "created_at": now,
                     "updated_at": now,
                 }
@@ -908,22 +937,66 @@ class LocalStore:
                 conn.close()
 
     async def create_session(
-        self, title: str = "Cuộc trò chuyện mới", collections: list[str] | None = None
+        self,
+        title: str | None = None,
+        collections: list[str] | None = None,
+        *,
+        mode: str = "chat",
+        source_session_id: str | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(self._create_session_sync, title, collections)
+        return await asyncio.to_thread(
+            self._create_session_sync,
+            title,
+            collections,
+            mode=mode,
+            source_session_id=source_session_id,
+        )
 
-    def _list_sessions_sync(self) -> list[dict[str, Any]]:
+    def _list_sessions_sync(self, *, mode: str | None = None) -> list[dict[str, Any]]:
+        if mode is not None and mode not in {"chat", "search"}:
+            raise InvalidInputError(f"Unsupported session mode: {mode}")
         conn = self._connect()
         try:
-            rows = conn.execute(
-                "SELECT id, title, collections_json, created_at, updated_at "
-                "FROM chat_sessions ORDER BY updated_at DESC"
-            ).fetchall()
+            has_mode = self._chat_sessions_has_mode_cols(conn)
+            if not has_mode:
+                if mode == "search":
+                    return []
+                rows = conn.execute(
+                    "SELECT id, title, collections_json, created_at, updated_at "
+                    "FROM chat_sessions ORDER BY updated_at DESC"
+                ).fetchall()
+                return [
+                    {
+                        "id": str(row["id"]),
+                        "title": str(row["title"]),
+                        "collections": json.loads(row["collections_json"] or "[]"),
+                        "mode": "chat",
+                        "source_session_id": None,
+                        "created_at": str(row["created_at"]),
+                        "updated_at": str(row["updated_at"]),
+                    }
+                    for row in rows
+                ]
+            if mode is not None:
+                rows = conn.execute(
+                    "SELECT id, title, collections_json, mode, source_session_id, "
+                    "created_at, updated_at "
+                    "FROM chat_sessions WHERE mode = ? ORDER BY updated_at DESC",
+                    (mode,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, title, collections_json, mode, source_session_id, "
+                    "created_at, updated_at "
+                    "FROM chat_sessions ORDER BY updated_at DESC"
+                ).fetchall()
             return [
                 {
                     "id": str(row["id"]),
                     "title": str(row["title"]),
                     "collections": json.loads(row["collections_json"] or "[]"),
+                    "mode": str(row["mode"] or "chat"),
+                    "source_session_id": row["source_session_id"],
                     "created_at": str(row["created_at"]),
                     "updated_at": str(row["updated_at"]),
                 }
@@ -932,23 +1005,34 @@ class LocalStore:
         finally:
             conn.close()
 
-    async def list_sessions(self) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(self._list_sessions_sync)
+    async def list_sessions(self, *, mode: str | None = None) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._list_sessions_sync, mode=mode)
 
     def _get_session_sync(self, session_id: str) -> dict[str, Any] | None:
         conn = self._connect()
         try:
-            row = conn.execute(
-                "SELECT id, title, collections_json, created_at, updated_at "
-                "FROM chat_sessions WHERE id = ?",
-                (session_id,),
-            ).fetchone()
+            has_mode = self._chat_sessions_has_mode_cols(conn)
+            if has_mode:
+                row = conn.execute(
+                    "SELECT id, title, collections_json, mode, source_session_id, "
+                    "created_at, updated_at "
+                    "FROM chat_sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT id, title, collections_json, created_at, updated_at "
+                    "FROM chat_sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
             if not row:
                 return None
             return {
                 "id": str(row["id"]),
                 "title": str(row["title"]),
                 "collections": json.loads(row["collections_json"] or "[]"),
+                "mode": str(row["mode"] or "chat") if has_mode else "chat",
+                "source_session_id": row["source_session_id"] if has_mode else None,
                 "created_at": str(row["created_at"]),
                 "updated_at": str(row["updated_at"]),
             }

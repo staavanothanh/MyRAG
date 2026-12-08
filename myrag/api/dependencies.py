@@ -133,6 +133,7 @@ def build_default_container(settings: MyRAGSettings | None = None) -> AppContain
         embedder=embedder,
         judge=judge,
         llm=llm,
+        tabular_store=tabular_store,
         tabular_engine=tabular_engine,
         verifier=verifier,
         memory_manager=memory_manager,
