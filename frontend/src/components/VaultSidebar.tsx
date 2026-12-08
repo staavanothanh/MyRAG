@@ -315,7 +315,7 @@ export function VaultSidebar({
           <div
             role="tablist"
             aria-label="Lọc loại phiên"
-            className="grid grid-cols-3 gap-1 px-0.5"
+            className="flex flex-wrap items-center gap-1 px-0.5"
           >
             {(
               [
@@ -334,7 +334,7 @@ export function VaultSidebar({
                   data-testid={`sidebar-filter-${pill.value}`}
                   onClick={() => setSessionModeFilter(pill.value)}
                   className={cn(
-                    "truncate rounded-[4px] border px-1.5 py-1 text-[11px] transition-colors duration-[120ms] cursor-pointer text-center",
+                    "whitespace-nowrap rounded-[4px] border px-2 py-1 text-[11px] transition-colors duration-[120ms] cursor-pointer text-center",
                     active && pill.value === "search"
                       ? "border-primary/40 bg-fern-tint text-fern-deep font-medium"
                       : active && pill.value === "chat"
