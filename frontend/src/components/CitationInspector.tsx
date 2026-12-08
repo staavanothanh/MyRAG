@@ -13,6 +13,7 @@ import {
   Loader2,
   Maximize2,
   Minimize2,
+  Sparkles,
   Table2,
   X,
   ZoomIn,
@@ -39,6 +40,8 @@ interface CitationInspectorProps {
   tabularPreview?: TabularPreviewResponse | null;
   previewEvaluation?: CitationPreviewEvaluation | null;
   ambiguityNotice?: string | null;
+  isLocalSearchPreview?: boolean;
+  onAskAiAboutCurrent?: (citation: CitationItem) => void;
   onClose: () => void;
 }
 
@@ -50,6 +53,8 @@ export function CitationInspector({
   tabularPreview,
   previewEvaluation,
   ambiguityNotice,
+  isLocalSearchPreview = false,
+  onAskAiAboutCurrent,
   onClose,
 }: CitationInspectorProps) {
   const [wideMode, setWideMode] = useState(false);
@@ -214,45 +219,61 @@ export function CitationInspector({
             </div>
           </div>
 
-          {/* Dòng phụ: vị trí neo + pill xác minh gọn */}
+          {/* Dòng phụ: vị trí neo + nút Hỏi AI / pill xác minh gọn */}
           <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
             <span className="text-muted-foreground truncate">
               {citation.label} · {citation.rel_path}
             </span>
-            <button
-              type="button"
-              onClick={() => setVerifyDetailOpen((v) => !v)}
-              data-testid="citation-verification-banner"
-              data-preview-status={effectiveEval.status}
-              className={cn(
-                "inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium border transition-colors cursor-pointer shrink-0",
-                effectiveEval.status === "verifying"
-                  ? "border-border bg-muted/60 text-muted-foreground"
-                  : showCriticalBanner
-                    ? "border-destructive/40 bg-destructive/10 text-destructive"
-                    : isVaultVerified
-                      ? "border-fern/40 bg-fern-tint text-fern-deep"
-                      : "border-warn/40 bg-warn-tint text-warn-deep"
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onAskAiAboutCurrent && (
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="inspector-ask-ai"
+                  onClick={() => onAskAiAboutCurrent(citation)}
+                  className="min-h-[36px] sm:min-h-0 sm:h-7 px-2.5 text-xs gap-1"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  <span>Hỏi AI về nguồn này</span>
+                </Button>
               )}
-              title={effectiveEval.bannerDetail}
-            >
-              {effectiveEval.status === "verifying" ? (
-                <Loader2 className="h-3 w-3 animate-spin" />
-              ) : isVaultVerified ? (
-                <CheckCircle2 className="h-3 w-3" />
-              ) : effectiveEval.bannerKind === "warning" || effectiveEval.bannerKind === "error" ? (
-                <AlertTriangle className="h-3 w-3" />
-              ) : (
-                <Info className="h-3 w-3" />
-              )}
-              <span>
-                {effectiveEval.status === "verifying"
-                  ? "Đang đối chiếu kho…"
-                  : isVaultVerified
-                    ? "Đã xác minh khớp kho"
-                    : effectiveEval.bannerTitle}
-              </span>
-            </button>
+              <button
+                type="button"
+                onClick={() => setVerifyDetailOpen((v) => !v)}
+                data-testid="citation-verification-banner"
+                data-preview-status={effectiveEval.status}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium border transition-colors cursor-pointer shrink-0",
+                  effectiveEval.status === "verifying"
+                    ? "border-border bg-muted/60 text-muted-foreground"
+                    : showCriticalBanner
+                      ? "border-destructive/40 bg-destructive/10 text-destructive"
+                      : isVaultVerified
+                        ? "border-fern/40 bg-fern-tint text-fern-deep"
+                        : "border-warn/40 bg-warn-tint text-warn-deep"
+                )}
+                title={effectiveEval.bannerDetail}
+              >
+                {effectiveEval.status === "verifying" ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : isVaultVerified ? (
+                  <CheckCircle2 className="h-3 w-3" />
+                ) : effectiveEval.bannerKind === "warning" || effectiveEval.bannerKind === "error" ? (
+                  <AlertTriangle className="h-3 w-3" />
+                ) : (
+                  <Info className="h-3 w-3" />
+                )}
+                <span>
+                  {effectiveEval.status === "verifying"
+                    ? "Đang đối chiếu kho…"
+                    : isLocalSearchPreview
+                      ? "Nguồn đối chiếu từ kho"
+                      : isVaultVerified
+                        ? "Đã xác minh khớp kho"
+                        : effectiveEval.bannerTitle}
+                </span>
+              </button>
+            </div>
           </div>
 
           {(verifyDetailOpen || showCriticalBanner) && (

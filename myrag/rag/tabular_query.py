@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,7 +14,7 @@ from loguru import logger
 
 from myrag.ai.llm import LLMAdapter
 from myrag.db.store import LocalStore
-from myrag.db.tabular_store import TabularQueryResult, TabularStore
+from myrag.db.tabular_store import TabularQueryResult, TabularStore, build_header_labels
 from myrag.exceptions import DatabaseOperationError, InvalidInputError
 from myrag.rag.hierarchy import resolve_parent_context
 from myrag.rag.sheet_ref import SheetRef
@@ -98,26 +97,6 @@ def _pick_target_sheet(table_name: str, catalog: list[dict[str, Any]]) -> dict[s
         if str(sheet["table_name"]).casefold() == table_name:
             return sheet
     raise InvalidInputError("Validated table not found in catalog")
-
-
-def _build_header_labels(sheet: dict[str, Any]) -> dict[str, str]:
-    raw_cols = sheet.get("columns") or []
-    header_counts = Counter(
-        str(c.get("header") or "").strip() for c in raw_cols if str(c.get("header") or "").strip()
-    )
-    labels: dict[str, str] = {}
-    for col in raw_cols:
-        sql_name = str(col.get("sql_name") or "").strip()
-        hdr = str(col.get("header") or "").strip()
-        if not sql_name:
-            continue
-        if not hdr or hdr == sql_name or hdr.startswith("col_"):
-            labels[sql_name] = sql_name
-        elif header_counts[hdr] > 1:
-            labels[sql_name] = f"{hdr} ({sql_name})"
-        else:
-            labels[sql_name] = hdr
-    return labels
 
 
 class TabularQueryEngine:
@@ -340,7 +319,7 @@ class TabularQueryEngine:
             return TabularLookupBundle(sql=sql, columns=qres.columns, rows=[])
 
         target = _pick_target_sheet(table_name, catalog)
-        header_map = _build_header_labels(target)
+        header_map = build_header_labels(target)
         evidences: list[TabularEvidence] = []
 
         for row in qres.rows:

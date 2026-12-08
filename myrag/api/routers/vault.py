@@ -21,6 +21,8 @@ from myrag.api.schemas import (
     SyncJobStatusResponse,
     SyncResponse,
     TabularPreviewResponse,
+    VaultSearchRequest,
+    VaultSearchResponse,
     VaultTreeResponse,
 )
 from myrag.db.store import StoredChunk
@@ -28,6 +30,7 @@ from myrag.exceptions import InvalidInputError, MyRAGError, NotFoundError
 from myrag.ingest.knowledge_maintenance import KnowledgeMaintenance
 from myrag.ingest.sync_jobs import SyncJobSnapshot, VaultSyncJobManager
 from myrag.ingest.track_b_pdf import inspect_pdf_page_meta, render_single_pdf_page_png
+from myrag.search import LocalVaultSearchService
 
 router = APIRouter(prefix="/api/vault", tags=["vault"])
 
@@ -80,6 +83,76 @@ async def get_vault_tree(
     """List indexed collections and files for the left sidebar."""
     tree = await container.store.get_vault_tree()
     return VaultTreeResponse(**tree)
+
+
+@router.post("/search", response_model=VaultSearchResponse)
+async def search_vault_local(
+    payload: VaultSearchRequest,
+    container: AppContainer = Depends(get_container),
+) -> VaultSearchResponse:
+    """Execute 100% local (0% AI) search across SQLite FTS5 and DuckDB TabularStore."""
+    session: dict[str, Any] | None = None
+    if payload.session_id is not None:
+        session = await container.store.get_session(payload.session_id)
+        if session.get("mode", "chat") != "search":
+            raise InvalidInputError(
+                "Chỉ có thể lưu lượt tra cứu vào phiên ở chế độ Tra cứu.",
+                error_code="invalid_session_mode",
+            )
+
+    service = LocalVaultSearchService(
+        store=container.store,
+        tabular_store=container.tabular_store,
+    )
+    resp = await service.search(
+        query=payload.query,
+        collections=payload.collections,
+        file_ids=payload.file_ids,
+        source_kind=payload.source_kind,
+        limit=payload.limit,
+        offset=payload.offset,
+        session_id=payload.session_id,
+    )
+
+    if payload.session_id is not None and session is not None:
+        prior_messages = await container.store.list_messages(payload.session_id, limit=1)
+        if session["title"] in {"Tra cứu mới", "Cuộc trò chuyện mới"} and not prior_messages:
+            short_title = payload.query[:60].strip()
+            if len(payload.query) > 60:
+                short_title += "…"
+            await container.store.update_session(
+                payload.session_id,
+                title=short_title,
+                collections=(
+                    payload.collections
+                    if payload.collections is not None
+                    else session["collections"]
+                ),
+            )
+        elif payload.collections is not None:
+            await container.store.update_session(
+                payload.session_id, collections=payload.collections
+            )
+        await container.store.add_message(
+            session_id=payload.session_id,
+            role="user",
+            content=resp.query,
+            citations=[],
+            metadata={
+                "entry_kind": "local_search",
+                "query": resp.query,
+                "source_kind": payload.source_kind,
+                "collections": payload.collections,
+                "file_ids": payload.file_ids,
+                "matched_terms": resp.matched_terms,
+                "elapsed_ms": resp.elapsed_ms,
+                "engine": resp.engine,
+                "counts": resp.counts.model_dump(),
+                "results": [hit.model_dump() for hit in resp.results],
+            },
+        )
+
+    return resp
 
 
 @router.post("/inspect", response_model=KnowledgeInspectionResponse)

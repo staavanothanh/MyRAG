@@ -44,6 +44,7 @@ export interface CitationPreviewEvaluation {
   resolvedTabularPreview: TabularPreviewResponse | null;
   resolvedTotalPages?: number | null;
   isVaultVerified?: boolean;
+  isLocalSearchPreview?: boolean;
   verifiedGeneration: string | null;
 }
 
