@@ -298,8 +298,8 @@ export function CentralOmnibox({
                     }
                   }}
                   placeholder="Đặt câu hỏi về văn bản, PDF scan hoặc bảng tính… (Enter để gửi)"
-                  rows={2}
-                  className="min-h-[56px] max-h-40 resize-none bg-background text-[15px]"
+                  rows={1}
+                  className="min-h-[52px] max-h-40 resize-none bg-background py-3 text-[15px]"
                   disabled={isStreaming}
                 />
                 <Button
@@ -307,7 +307,7 @@ export function CentralOmnibox({
                   data-testid="omnibox-chat-submit"
                   onClick={handleSubmit}
                   disabled={!draft.trim() || isStreaming}
-                  className="h-12 px-4 shrink-0"
+                  className="h-[52px] px-4 shrink-0"
                   aria-label="Gửi câu hỏi"
                   title="Gửi câu hỏi"
                 >
