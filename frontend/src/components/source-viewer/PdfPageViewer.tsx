@@ -10,7 +10,7 @@ import {
   RotateCw,
   ZoomIn,
   ZoomOut,
-} from "lucide-react";
+} from "@/components/icons/Icons8";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Badge } from "@/components/ui/badge";

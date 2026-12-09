@@ -1,6 +1,6 @@
 "use client";
 
-import { MessageSquare, Search } from "lucide-react";
+import { MessageSquare, Search } from "@/components/icons/Icons8";
 import type { WorkspaceMode } from "@/lib/localSearch";
 import { cn } from "@/lib/utils";
 

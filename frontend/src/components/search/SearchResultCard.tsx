@@ -1,6 +1,6 @@
 "use client";
 
-import { BookOpen, FileText, Sparkles, Table2 } from "lucide-react";
+import { BookOpen, FileText, Sparkles, Table2 } from "@/components/icons/Icons8";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import type { LocalSearchHit } from "@/lib/api";
@@ -29,7 +29,6 @@ export function SearchResultCard({
   onToggleSelect,
   onOpenSource,
   onAskAiSingle,
-  onFocusCard,
 }: SearchResultCardProps) {
   const isTabular = hit.kind === "tabular";
   const typeBadgeLabel = formatHitTypeBadge(hit);
@@ -42,10 +41,9 @@ export function SearchResultCard({
       data-testid="search-result-card"
       data-hit-id={hit.hit_id}
       data-hit-kind={hit.kind}
-      onMouseEnter={onFocusCard}
       className={cn(
         "rounded-[5px] border bg-card p-3.5 transition-[border-color,background-color,transform] duration-[120ms] ease-out motion-reduce:transition-none",
-        "hover:border-primary/45 hover:-translate-y-px motion-reduce:hover:translate-y-0",
+        "hover:-translate-y-px motion-reduce:hover:translate-y-0",
         isActivePreview
           ? "border-teal/60 bg-excerpt-wash/55"
           : isSelectedForAi

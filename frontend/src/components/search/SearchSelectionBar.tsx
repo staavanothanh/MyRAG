@@ -1,6 +1,6 @@
 "use client";
 
-import { Sparkles, X } from "lucide-react";
+import { Sparkles, X } from "@/components/icons/Icons8";
 import { Button } from "@/components/ui/button";
 import { MAX_PINNED_EVIDENCE } from "@/lib/localSearch";
 

@@ -17,7 +17,7 @@ import {
   Table2,
   X,
   ZoomIn,
-} from "lucide-react";
+} from "@/components/icons/Icons8";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

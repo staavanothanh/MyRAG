@@ -10,7 +10,7 @@ import {
   Minimize2,
   Table2,
   X,
-} from "lucide-react";
+} from "@/components/icons/Icons8";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";

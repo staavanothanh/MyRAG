@@ -1,6 +1,6 @@
 "use client";
 
-import { FileText, Globe, Lock, Table2, X } from "lucide-react";
+import { FileText, Globe, Lock, Table2, X } from "@/components/icons/Icons8";
 import type { CitationItem, PinnedScopeMode } from "@/lib/api";
 import { MAX_PINNED_EVIDENCE, type PinnedEvidenceItem } from "@/lib/localSearch";
 import { cn } from "@/lib/utils";

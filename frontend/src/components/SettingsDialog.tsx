@@ -10,7 +10,7 @@ import {
   SlidersHorizontal,
   Upload,
   Wrench,
-} from "lucide-react";
+} from "@/components/icons/Icons8";
 import { toast } from "sonner";
 import { TroubleshootPanel } from "@/components/TroubleshootPanel";
 import { Badge } from "@/components/ui/badge";
@@ -745,6 +745,20 @@ export function SettingsDialog({
             {...rest}
           />
         )}
+
+        <div className="border-t border-border/60 pt-3 text-[11px] text-muted-foreground flex items-center justify-between">
+          <span>
+            Biểu tượng giao diện bởi{" "}
+            <a
+              href="https://icons8.com"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline underline-offset-2 hover:text-foreground transition-colors"
+            >
+              Icons8
+            </a>
+          </span>
+        </div>
       </DialogContent>
     </Dialog>
   );

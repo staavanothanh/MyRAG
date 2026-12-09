@@ -24,7 +24,7 @@ import {
   Trash2,
   Undo2,
   X,
-} from "lucide-react";
+} from "@/components/icons/Icons8";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { toast } from "sonner";

@@ -10,7 +10,7 @@ import {
   MessageSquarePlus,
   Search,
   Settings,
-} from "lucide-react";
+} from "@/components/icons/Icons8";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import type { ChatSession, VaultFileItem } from "@/lib/api";

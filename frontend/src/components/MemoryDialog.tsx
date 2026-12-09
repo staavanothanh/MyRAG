@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Brain, Check, Pencil, Plus, Trash2 } from "lucide-react";
+import { Brain, Check, Pencil, Plus, Trash2 } from "@/components/icons/Icons8";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { AlertTriangle, CheckCircle2, RefreshCw } from "lucide-react";
+import { AlertTriangle, CheckCircle2, RefreshCw } from "@/components/icons/Icons8";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {

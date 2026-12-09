@@ -3,13 +3,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ArrowDown,
   Loader2,
   Menu,
   RefreshCw,
   Search,
   Sparkles,
   X,
-} from "lucide-react";
+} from "@/components/icons/Icons8";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type {
@@ -103,6 +104,8 @@ export function SearchWorkspace({
   );
   const inputRef = useRef<HTMLInputElement | null>(null);
   const resultsContainerRef = useRef<HTMLDivElement | null>(null);
+  const resultsEndRef = useRef<HTMLDivElement | null>(null);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
 
   const hits = useMemo(() => searchResult?.results ?? [], [searchResult]);
   const counts = searchResult?.counts ?? {
@@ -212,6 +215,22 @@ export function SearchWorkspace({
   };
 
   const hasFilters = selectedFiles.length > 0 || activeFormatId !== "all";
+
+  const handleResultsScroll = useCallback(() => {
+    const el = resultsContainerRef.current;
+    if (!el) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowScrollBottom(distance >= 120);
+  }, []);
+
+  useEffect(() => {
+    handleResultsScroll();
+  }, [displayedHits.length, isSearching, selectedTurnId, handleResultsScroll]);
+
+  const scrollToBottom = () => {
+    setShowScrollBottom(false);
+    resultsEndRef.current?.scrollIntoView({ behavior: "smooth" });
+  };
 
   return (
     <main className="relative flex flex-1 flex-col min-w-0 bg-background">
@@ -379,6 +398,7 @@ export function SearchWorkspace({
       {/* Results Area */}
       <div
         ref={resultsContainerRef}
+        onScroll={handleResultsScroll}
         tabIndex={0}
         aria-label="Danh sách kết quả tra cứu"
         className="flex-1 overflow-y-auto px-4 py-4 space-y-3 focus:outline-none"
@@ -493,7 +513,24 @@ export function SearchWorkspace({
           }}
           onClearSelection={() => setSelectedMap({})}
         />
+        <div ref={resultsEndRef} />
       </div>
+
+      {showScrollBottom && (
+        <div className="pointer-events-none absolute bottom-28 right-6 z-20">
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={scrollToBottom}
+            className="pointer-events-auto h-9 gap-1.5 rounded-full bg-card shadow-[var(--shadow-pop)] text-xs"
+            aria-label="Cuộn xuống cuối kết quả tra cứu"
+          >
+            <ArrowDown className="h-3.5 w-3.5" />
+            Xuống cuối
+          </Button>
+        </div>
+      )}
 
       {/* Docked Bottom Search Omnibox with Mode Switcher */}
       <div className="border-t border-border bg-card/40 p-3 shrink-0">

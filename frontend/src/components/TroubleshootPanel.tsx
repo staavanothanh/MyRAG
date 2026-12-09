@@ -1,6 +1,6 @@
 "use client";
 
-import { AlertTriangle, Clock, ShieldCheck, Wrench } from "lucide-react";
+import { AlertTriangle, Clock, ShieldCheck, Wrench } from "@/components/icons/Icons8";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { getTroubleshootFlowState } from "@/lib/knowledgeMaintenance";

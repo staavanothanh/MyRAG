@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ChevronLeft, ChevronRight, CornerDownLeft, Loader2, Table2 } from "lucide-react";
+import { ChevronLeft, ChevronRight, CornerDownLeft, Loader2, Table2 } from "@/components/icons/Icons8";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";

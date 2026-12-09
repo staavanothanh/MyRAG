@@ -1,6 +1,6 @@
 "use client";
 
-import { X } from "lucide-react";
+import { X } from "@/components/icons/Icons8";
 import { Badge } from "@/components/ui/badge";
 
 interface ScopeSummaryBadgesProps {
