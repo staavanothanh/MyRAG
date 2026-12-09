@@ -42,6 +42,7 @@ interface SearchWorkspaceProps {
   onClearFileScope: () => void;
   activeQuery: string;
   formatFilter: string;
+  baseAllCounts?: { all: number; tabular: number; document: number } | null;
   onChangeFormatFilter: (formatId: string) => void;
   searchResult: VaultSearchResponse | null;
   savedTurns: SavedLocalSearchTurn[];
@@ -50,6 +51,7 @@ interface SearchWorkspaceProps {
   isSearching: boolean;
   searchError: string | null;
   onExecuteSearch: (query: string, formatIdOverride?: string) => void;
+  onRefreshSearch?: () => void;
   onResetFiltersAndSearch: () => void;
   onFallbackAskAi: (query: string) => void;
   onSwitchToChatMode: () => void;
@@ -68,6 +70,7 @@ export function SearchWorkspace({
   onClearFileScope,
   activeQuery,
   formatFilter,
+  baseAllCounts = null,
   onChangeFormatFilter,
   searchResult,
   savedTurns,
@@ -76,6 +79,7 @@ export function SearchWorkspace({
   isSearching,
   searchError,
   onExecuteSearch,
+  onRefreshSearch,
   onResetFiltersAndSearch,
   onFallbackAskAi,
   onSwitchToChatMode,
@@ -93,15 +97,6 @@ export function SearchWorkspace({
   const draftQuery = draftState.base === activeQuery ? draftState.value : activeQuery;
   const setDraftQuery = (val: string) => setDraftState({ base: activeQuery, value: val });
   const [selectedMap, setSelectedMap] = useState<Record<string, PinnedEvidenceItem>>({});
-  const [keyboardState, setKeyboardState] = useState<{ base: string; idx: number }>({
-    base: activeQuery,
-    idx: -1,
-  });
-  const keyboardIdx = keyboardState.base === activeQuery ? keyboardState.idx : -1;
-  const setKeyboardIdx = useCallback(
-    (idx: number) => setKeyboardState({ base: activeQuery, idx }),
-    [activeQuery]
-  );
   const inputRef = useRef<HTMLInputElement | null>(null);
   const resultsContainerRef = useRef<HTMLDivElement | null>(null);
   const resultsEndRef = useRef<HTMLDivElement | null>(null);
@@ -127,6 +122,10 @@ export function SearchWorkspace({
     if (activeFormatId === "all") return hits;
     return hits.filter((h) => hitMatchesFormatFilter(h, activeFormatId));
   }, [hits, activeFormatId]);
+
+  const activeHitIdx = activePreviewHitId
+    ? displayedHits.findIndex((h) => h.hit_id === activePreviewHitId)
+    : -1;
 
   const singleDocFormat =
     formatOptions.filter((o) => o.id !== "all" && o.sourceKind === "document").length === 1;
@@ -179,24 +178,22 @@ export function SearchWorkspace({
       if (e.key === "ArrowDown") {
         e.preventDefault();
         const nextIdx =
-          keyboardIdx < 0 ? 0 : Math.min(displayedHits.length - 1, keyboardIdx + 1);
-        setKeyboardIdx(nextIdx);
+          activeHitIdx < 0 ? 0 : Math.min(displayedHits.length - 1, activeHitIdx + 1);
         const hit = displayedHits[nextIdx];
         if (hit) onOpenSource(hit);
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        const nextIdx = keyboardIdx <= 0 ? 0 : keyboardIdx - 1;
-        setKeyboardIdx(nextIdx);
+        const nextIdx = activeHitIdx <= 0 ? 0 : activeHitIdx - 1;
         const hit = displayedHits[nextIdx];
         if (hit) onOpenSource(hit);
-      } else if (e.key === " " && keyboardIdx >= 0) {
+      } else if (e.key === " " && activeHitIdx >= 0) {
         if (
           target &&
           target.closest('button, a, [role="checkbox"], [role="button"]')
         ) {
           return;
         }
-        const hit = displayedHits[keyboardIdx];
+        const hit = displayedHits[activeHitIdx];
         if (hit) {
           e.preventDefault();
           toggleHitSelection(hit);
@@ -206,7 +203,7 @@ export function SearchWorkspace({
 
     container.addEventListener("keydown", handleKeyDown);
     return () => container.removeEventListener("keydown", handleKeyDown);
-  }, [displayedHits, keyboardIdx, onOpenSource, setKeyboardIdx]);
+  }, [displayedHits, activeHitIdx, onOpenSource]);
 
   const submitDraft = () => {
     const clean = draftQuery.trim();
@@ -306,15 +303,19 @@ export function SearchWorkspace({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
               {formatOptions.map((opt) => {
+                const tabCounts = baseAllCounts ?? counts;
+                const hasAllCounts = Boolean(baseAllCounts) || activeFormatId === "all";
                 let countBadge: number | null = null;
                 if (searchResult) {
-                  if (opt.id === "all" && activeFormatId === "all") {
-                    countBadge = counts.all;
-                  } else if (activeFormatId === "all") {
+                  if (opt.id === "all" && hasAllCounts) {
+                    countBadge = tabCounts.all;
+                  } else if (hasAllCounts) {
                     if (opt.sourceKind === "tabular" && singleTabFormat) {
-                      countBadge = counts.tabular;
+                      countBadge = tabCounts.tabular;
                     } else if (opt.sourceKind === "document" && singleDocFormat) {
-                      countBadge = counts.document;
+                      countBadge = tabCounts.document;
+                    } else if (opt.id === activeFormatId) {
+                      countBadge = displayedHits.length;
                     }
                   } else if (opt.id === activeFormatId) {
                     countBadge =
@@ -382,7 +383,9 @@ export function SearchWorkspace({
                   type="button"
                   variant="ghost"
                   size="sm"
-                  onClick={() => onExecuteSearch(activeQuery, activeFormatId)}
+                  onClick={() =>
+                    onRefreshSearch ? onRefreshSearch() : onExecuteSearch(activeQuery, activeFormatId)
+                  }
                   className="h-7 px-2 text-xs gap-1 text-muted-foreground hover:text-foreground"
                   title="Tìm lại theo trạng thái kho mới nhất"
                 >
@@ -489,16 +492,12 @@ export function SearchWorkspace({
                 key={`${hit.hit_id}-${idx}`}
                 hit={hit}
                 isSelectedForAi={Boolean(selectedMap[key])}
-                isActivePreview={activePreviewHitId === hit.hit_id}
-                isKeyboardFocused={keyboardIdx === idx}
+                isActivePreview={activeHitIdx === idx}
+                isKeyboardFocused={activeHitIdx === idx}
                 selectionDisabled={selectionAtCap}
                 onToggleSelect={toggleHitSelection}
-                onOpenSource={(h) => {
-                  setKeyboardIdx(idx);
-                  onOpenSource(h);
-                }}
+                onOpenSource={onOpenSource}
                 onAskAiSingle={onAskAiSingle}
-                onFocusCard={() => setKeyboardIdx(idx)}
               />
             );
           })}

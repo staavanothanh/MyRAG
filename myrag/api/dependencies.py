@@ -28,6 +28,7 @@ from myrag.rag.query_planner import QueryPlanner
 from myrag.rag.tabular_query import TabularQueryEngine
 from myrag.rag.tree_navigator import TreeNavigator
 from myrag.rag.verifier import AnswerVerifier
+from myrag.search.local_search import LocalVaultSearchService
 
 
 @dataclass(slots=True)
@@ -46,6 +47,7 @@ class AppContainer:
     gdrive_mirror: GoogleDriveMirror
     chat_rag: UnifiedChatRAG
     sync_jobs: VaultSyncJobManager | None = None
+    local_search_service: LocalVaultSearchService | None = None
 
 
 def build_default_container(settings: MyRAGSettings | None = None) -> AppContainer:
@@ -159,6 +161,10 @@ def build_default_container(settings: MyRAGSettings | None = None) -> AppContain
         gdrive_mirror=gdrive_mirror,
         chat_rag=chat_rag,
         sync_jobs=sync_jobs,
+        local_search_service=LocalVaultSearchService(
+            store=store,
+            tabular_store=tabular_store,
+        ),
     )
 
 

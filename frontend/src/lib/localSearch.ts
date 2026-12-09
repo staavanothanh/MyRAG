@@ -760,3 +760,119 @@ export function inferFormatFilterFromSavedTurn(
   }
   return "all";
 }
+
+function buildLocalSearchScopePrefix(input: {
+  query: string;
+  selectedFileIds: string[];
+  vaultStamp?: string;
+}): string {
+  const normQuery = input.query.trim();
+  const scopeIds = Array.from(new Set(input.selectedFileIds.filter(Boolean))).sort();
+  return JSON.stringify([input.vaultStamp ?? "", normQuery, scopeIds]);
+}
+
+export function buildLocalSearchCacheKey(input: {
+  query: string;
+  selectedFileIds: string[];
+  formatId: string;
+  vaultStamp?: string;
+}): string {
+  const prefix = buildLocalSearchScopePrefix(input);
+  return `${prefix}|${input.formatId || "all"}`;
+}
+
+export function putLocalSearchCacheEntry(
+  cache: Record<string, VaultSearchResponse>,
+  key: string,
+  value: VaultSearchResponse,
+  maxEntries = 24
+): Record<string, VaultSearchResponse> {
+  const next: Record<string, VaultSearchResponse> = {};
+  for (const [existingKey, existingValue] of Object.entries(cache)) {
+    if (existingKey !== key) {
+      next[existingKey] = existingValue;
+    }
+  }
+  next[key] = value;
+
+  const limit = Math.max(1, maxEntries);
+  const keys = Object.keys(next);
+  if (keys.length > limit) {
+    for (const staleKey of keys.slice(0, keys.length - limit)) {
+      delete next[staleKey];
+    }
+  }
+  return next;
+}
+
+export function removeLocalSearchCacheEntriesForScope(
+  cache: Record<string, VaultSearchResponse>,
+  input: {
+    query: string;
+    selectedFileIds: string[];
+    vaultStamp?: string;
+  }
+): Record<string, VaultSearchResponse> {
+  const scopePrefix = `${buildLocalSearchScopePrefix(input)}|`;
+  const next: Record<string, VaultSearchResponse> = {};
+  for (const [k, v] of Object.entries(cache)) {
+    if (!k.startsWith(scopePrefix)) {
+      next[k] = v;
+    }
+  }
+  return next;
+}
+
+export function deriveLocalFilteredSearchResult(input: {
+  baseResult: VaultSearchResponse;
+  targetFormatId: string;
+  vaultFiles: VaultFileItem[];
+  selectedFileIds: string[];
+  pageLimit?: number;
+}): VaultSearchResponse | null {
+  const { baseResult, targetFormatId, vaultFiles, selectedFileIds } = input;
+  if (!targetFormatId || targetFormatId === "all") {
+    return baseResult;
+  }
+
+  const options = buildAvailableFileFormatOptions(vaultFiles);
+  const targetOpt = options.find((o) => o.id === targetFormatId);
+  if (!targetOpt || targetOpt.id === "all") {
+    return null;
+  }
+
+  const selectedSet = new Set(selectedFileIds.filter(Boolean));
+  const scopedFormatOptions = options.filter((o) => {
+    if (o.id === "all") return false;
+    if (selectedSet.size === 0) return true;
+    return o.fileIds.some((id) => selectedSet.has(id));
+  });
+  const sameKindCount = scopedFormatOptions.filter(
+    (o) => o.sourceKind === targetOpt.sourceKind
+  ).length;
+  const matched = baseResult.results.filter((h) => hitMatchesFormatFilter(h, targetFormatId));
+  const expectedKindTotal =
+    targetOpt.sourceKind === "tabular" ? baseResult.counts.tabular : baseResult.counts.document;
+  const allResultsComplete = baseResult.results.length >= baseResult.counts.all;
+  const pageLimit = Math.max(1, input.pageLimit ?? 40);
+
+  const canReuseLocally =
+    allResultsComplete ||
+    (sameKindCount === 1 &&
+      (expectedKindTotal === 0 || matched.length >= Math.min(expectedKindTotal, pageLimit)));
+  if (!canReuseLocally) {
+    return null;
+  }
+
+  const totalForFormat = sameKindCount === 1 ? expectedKindTotal : matched.length;
+  return {
+    ...baseResult,
+    elapsed_ms: 0,
+    counts: {
+      all: totalForFormat,
+      tabular: targetOpt.sourceKind === "tabular" ? totalForFormat : 0,
+      document: targetOpt.sourceKind === "document" ? totalForFormat : 0,
+    },
+    results: matched.slice(0, pageLimit),
+  };
+}

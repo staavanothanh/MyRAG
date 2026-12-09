@@ -9,9 +9,10 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
+import threading
 import time
 import unicodedata
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -229,6 +230,14 @@ def _extract_snippet_and_terms(
     return snippet, matched_terms
 
 
+@dataclass(slots=True)
+class _CachedSearchBundle:
+    created_at: float
+    doc_hits: list[LocalSearchHit] | None
+    tab_hits: list[LocalSearchHit] | None
+    doc_truncated: bool = False
+
+
 class LocalVaultSearchService:
     """Parallel local-only search over SQLite FTS5 (`chunks`) and DuckDB (`TabularStore`)."""
 
@@ -239,11 +248,165 @@ class LocalVaultSearchService:
         tabular_store: TabularStore,
         per_sheet_cap: int = 15,
         max_doc_candidates: int = 120,
+        cache_ttl_seconds: float = 300.0,
+        cache_max_entries: int = 32,
     ) -> None:
         self.store = store
         self.tabular_store = tabular_store
         self.per_sheet_cap = max(1, per_sheet_cap)
         self.max_doc_candidates = max(20, max_doc_candidates)
+        self.cache_ttl_seconds = max(0.0, cache_ttl_seconds)
+        self.cache_max_entries = max(1, cache_max_entries)
+        self._cache: OrderedDict[tuple[Any, ...], _CachedSearchBundle] = OrderedDict()
+        self._cache_lock = threading.Lock()
+
+    def clear_cache(self) -> None:
+        """Clear all cached local search results."""
+        with self._cache_lock:
+            self._cache.clear()
+
+    def _get_vault_fingerprint_sync(self) -> tuple[Any, ...]:
+        conn = self.store._connect()
+        try:
+            vf_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    COALESCE(
+                        SUM(CASE WHEN lifecycle_status = 'active'
+                                  AND status = 'indexed' THEN 1 ELSE 0 END),
+                        0
+                    ),
+                    COALESCE(MAX(indexed_at), ''),
+                    COALESCE(SUM(size_bytes), 0),
+                    COALESCE(SUM(mtime_ns), 0),
+                    COALESCE(SUM(chunk_count), 0)
+                FROM vault_files
+                """
+            ).fetchone()
+            ts_row = conn.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(row_count), 0),
+                    COALESCE(MAX(id), '')
+                FROM tabular_sheets
+                """
+            ).fetchone()
+            return (
+                int(vf_row[0]) if vf_row else 0,
+                int(vf_row[1]) if vf_row else 0,
+                str(vf_row[2]) if vf_row else "",
+                int(vf_row[3]) if vf_row else 0,
+                int(vf_row[4]) if vf_row else 0,
+                int(vf_row[5]) if vf_row else 0,
+                int(ts_row[0]) if ts_row else 0,
+                int(ts_row[1]) if ts_row else 0,
+                str(ts_row[2]) if ts_row else "",
+            )
+        finally:
+            conn.close()
+
+    def _lookup_cached_hits(
+        self,
+        cache_key: tuple[Any, ...],
+        *,
+        need_doc: bool,
+        need_tab: bool,
+    ) -> tuple[list[LocalSearchHit] | None, list[LocalSearchHit] | None, bool]:
+        if self.cache_ttl_seconds <= 0.0:
+            return None, None, False
+
+        vault_sig, raw_query, cols_key, fids_key = cache_key
+        now = time.monotonic()
+        with self._cache_lock:
+            expired_keys = [
+                k
+                for k, entry in self._cache.items()
+                if now - entry.created_at > self.cache_ttl_seconds
+            ]
+            for k in expired_keys:
+                del self._cache[k]
+
+            cached_doc: list[LocalSearchHit] | None = None
+            cached_tab: list[LocalSearchHit] | None = None
+            doc_truncated = False
+
+            exact = self._cache.get(cache_key)
+            if exact is not None:
+                self._cache.move_to_end(cache_key)
+                if need_doc and exact.doc_hits is not None:
+                    cached_doc = list(exact.doc_hits)
+                    doc_truncated = exact.doc_truncated
+                if need_tab and exact.tab_hits is not None:
+                    cached_tab = list(exact.tab_hits)
+
+            missing_needed = (need_doc and cached_doc is None) or (need_tab and cached_tab is None)
+            if fids_key is not None and missing_needed:
+                fid_set = set(fids_key)
+                for key, entry in reversed(list(self._cache.items())):
+                    k_vault, k_query, k_cols, k_fids = key
+                    if k_vault != vault_sig or k_query != raw_query or k_cols != cols_key:
+                        continue
+                    if k_fids is not None and not fid_set.issubset(k_fids):
+                        continue
+                    if (
+                        need_doc
+                        and cached_doc is None
+                        and entry.doc_hits is not None
+                        and not entry.doc_truncated
+                    ):
+                        cached_doc = [h for h in entry.doc_hits if h.file_id in fid_set]
+                        doc_truncated = False
+                    if need_tab and cached_tab is None and entry.tab_hits is not None:
+                        cached_tab = [h for h in entry.tab_hits if h.file_id in fid_set]
+                    doc_ready = not need_doc or cached_doc is not None
+                    tab_ready = not need_tab or cached_tab is not None
+                    if doc_ready and tab_ready:
+                        break
+
+            return cached_doc, cached_tab, doc_truncated
+
+    def _store_cached_hits(
+        self,
+        cache_key: tuple[Any, ...],
+        *,
+        doc_hits: list[LocalSearchHit] | None,
+        tab_hits: list[LocalSearchHit] | None,
+        doc_truncated: bool,
+        overwrite: bool,
+    ) -> None:
+        if self.cache_ttl_seconds <= 0.0:
+            return
+
+        now = time.monotonic()
+        with self._cache_lock:
+            existing = None if overwrite else self._cache.get(cache_key)
+            if doc_hits is not None:
+                merged_doc: list[LocalSearchHit] | None = list(doc_hits)
+                merged_trunc = doc_truncated
+            elif existing and existing.doc_hits is not None:
+                merged_doc = list(existing.doc_hits)
+                merged_trunc = existing.doc_truncated
+            else:
+                merged_doc = None
+                merged_trunc = False
+
+            if tab_hits is not None:
+                merged_tab: list[LocalSearchHit] | None = list(tab_hits)
+            elif existing and existing.tab_hits is not None:
+                merged_tab = list(existing.tab_hits)
+            else:
+                merged_tab = None
+            self._cache[cache_key] = _CachedSearchBundle(
+                created_at=now,
+                doc_hits=merged_doc,
+                tab_hits=merged_tab,
+                doc_truncated=merged_trunc,
+            )
+            self._cache.move_to_end(cache_key)
+            while len(self._cache) > self.cache_max_entries:
+                self._cache.popitem(last=False)
 
     def _search_documents_sync(
         self,
@@ -251,9 +414,9 @@ class LocalVaultSearchService:
         *,
         collections: list[str] | None,
         file_ids: list[str] | None,
-    ) -> list[LocalSearchHit]:
+    ) -> tuple[list[LocalSearchHit], bool]:
         if file_ids is not None and not any(file_ids):
-            return []
+            return [], False
 
         scoped_cols = [c for c in (collections or []) if c]
         scoped_fids = [f for f in (file_ids or []) if f]
@@ -275,6 +438,7 @@ class LocalVaultSearchService:
         join_where = " AND ".join(filter_clauses)
 
         conn = self.store._connect()
+        truncated = False
         try:
             unicode_ranks: dict[int, float] = {}
             trigram_scores: dict[int, float] = {}
@@ -297,6 +461,8 @@ class LocalVaultSearchService:
                             """,
                             (unicode_q, *filter_params, self.max_doc_candidates),
                         ).fetchall()
+                        if len(rows) >= self.max_doc_candidates:
+                            truncated = True
                         for row in rows:
                             rid = int(row["rid"])
                             rank_mag = abs(float(row["r"]))
@@ -320,6 +486,8 @@ class LocalVaultSearchService:
                         """,
                         (term, *filter_params, self.max_doc_candidates),
                     ).fetchall()
+                    if len(rows) >= self.max_doc_candidates:
+                        truncated = True
                     is_code = any(ch.isdigit() for ch in term) or bool(_CODE_PUNCT_RE.search(term))
                     weight = 1.35 if is_code else 1.0
                     for row in rows:
@@ -349,6 +517,8 @@ class LocalVaultSearchService:
                     """,
                     (*filter_params, qa.raw_query, qa.raw_query, self.max_doc_candidates),
                 ).fetchall()
+                if len(rows) >= self.max_doc_candidates:
+                    truncated = True
                 for row in rows:
                     substring_hits.add(int(row["rid"]))
 
@@ -356,7 +526,7 @@ class LocalVaultSearchService:
                 dict.fromkeys([*trigram_scores.keys(), *unicode_ranks.keys(), *substring_hits])
             )
             if not candidate_ids:
-                return []
+                return [], truncated
 
             id_ph = ",".join("?" for _ in candidate_ids)
             chunk_rows = conn.execute(
@@ -462,7 +632,7 @@ class LocalVaultSearchService:
             )
 
         hits.sort(key=lambda h: (-h.score, h.file_id, h.chunk_id or 0))
-        return hits
+        return hits, truncated
 
     def _get_indexed_active_file_ids_sync(
         self,
@@ -845,36 +1015,96 @@ class LocalVaultSearchService:
         limit: int = 40,
         offset: int = 0,
         session_id: str | None = None,
+        bypass_cache: bool = False,
     ) -> VaultSearchResponse:
-        """Execute parallel 0% AI search across SQLite FTS5 and DuckDB TabularStore."""
+        """Execute 0% AI search across SQLite FTS5 and DuckDB TabularStore with cache reuse."""
         t0 = time.perf_counter()
         qa = _analyze_query(query)
 
-        doc_task = asyncio.to_thread(
-            self._search_documents_sync,
-            qa,
-            collections=collections,
-            file_ids=file_ids,
+        cols_key = tuple(sorted({c for c in (collections or []) if c}))
+        fids_key: tuple[str, ...] | None = (
+            None if file_ids is None else tuple(sorted({f for f in file_ids if f}))
         )
-        tab_task = self._search_tabular(
-            qa,
-            collections=collections,
-            file_ids=file_ids,
-        )
-        doc_hits, tab_hits = await asyncio.gather(doc_task, tab_task)
+        if fids_key is not None and len(fids_key) == 0:
+            elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return VaultSearchResponse(
+                query=qa.raw_query,
+                session_id=session_id,
+                matched_terms=qa.raw_terms[:8] or [qa.raw_query],
+                elapsed_ms=elapsed_ms,
+                engine="local_fts_duckdb",
+                counts=VaultSearchCounts(all=0, tabular=0, document=0),
+                results=[],
+            )
+
+        need_doc = source_kind in ("all", "document")
+        need_tab = source_kind in ("all", "tabular")
+        vault_sig = await asyncio.to_thread(self._get_vault_fingerprint_sync)
+        cache_key = (vault_sig, qa.raw_query, cols_key, fids_key)
+
+        if bypass_cache:
+            doc_hits: list[LocalSearchHit] | None = None
+            tab_hits: list[LocalSearchHit] | None = None
+            doc_truncated = False
+        else:
+            doc_hits, tab_hits, doc_truncated = self._lookup_cached_hits(
+                cache_key, need_doc=need_doc, need_tab=need_tab
+            )
+
+        run_doc = need_doc and doc_hits is None
+        run_tab = need_tab and tab_hits is None
+
+        if run_doc and run_tab:
+            doc_task = asyncio.to_thread(
+                self._search_documents_sync,
+                qa,
+                collections=collections,
+                file_ids=file_ids,
+            )
+            tab_task = self._search_tabular(
+                qa,
+                collections=collections,
+                file_ids=file_ids,
+            )
+            (doc_hits, doc_truncated), tab_hits = await asyncio.gather(doc_task, tab_task)
+        elif run_doc:
+            doc_hits, doc_truncated = await asyncio.to_thread(
+                self._search_documents_sync,
+                qa,
+                collections=collections,
+                file_ids=file_ids,
+            )
+        elif run_tab:
+            tab_hits = await self._search_tabular(
+                qa,
+                collections=collections,
+                file_ids=file_ids,
+            )
+
+        if run_doc or run_tab or bypass_cache:
+            self._store_cached_hits(
+                cache_key,
+                doc_hits=doc_hits if run_doc else None,
+                tab_hits=tab_hits if run_tab else None,
+                doc_truncated=doc_truncated,
+                overwrite=bypass_cache,
+            )
+
+        doc_list = doc_hits if doc_hits is not None else []
+        tab_list = tab_hits if tab_hits is not None else []
 
         counts = VaultSearchCounts(
-            all=len(doc_hits) + len(tab_hits),
-            tabular=len(tab_hits),
-            document=len(doc_hits),
+            all=len(doc_list) + len(tab_list),
+            tabular=len(tab_list),
+            document=len(doc_list),
         )
 
         if source_kind == "tabular":
-            ordered = tab_hits
+            ordered = tab_list
         elif source_kind == "document":
-            ordered = doc_hits
+            ordered = doc_list
         else:
-            ordered = self._diversify_by_file([*tab_hits, *doc_hits])
+            ordered = self._diversify_by_file([*tab_list, *doc_list])
 
         sliced = ordered[offset : offset + limit]
         aggregated_terms: list[str] = []

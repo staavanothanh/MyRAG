@@ -4,9 +4,11 @@ import {
   MAX_PINNED_EVIDENCE,
   addPinnedEvidence,
   buildAvailableFileFormatOptions,
+  buildLocalSearchCacheKey,
   buildPinnedStarterPrompts,
   citationToPinnedEvidence,
   createLocalSearchPreviewEvaluation,
+  deriveLocalFilteredSearchResult,
   extractPinnedBadgesFromMessage,
   extractSavedSearchTurns,
   filterAndCountSessions,
@@ -15,6 +17,8 @@ import {
   formatHitTypeBadge,
   getPinnedEvidenceKey,
   normalizeRecentSearches,
+  putLocalSearchCacheEntry,
+  removeLocalSearchCacheEntriesForScope,
   removePinnedEvidence,
   resolveSearchFormatQueryParams,
   searchHitToCitation,
@@ -345,4 +349,156 @@ test("buildAvailableFileFormatOptions builds dynamic format pills from active va
     makeTabularHit({ title: "BieuThue.xlsx", rel_path: "BieuThue.xlsx" })
   );
   assert.equal(hitBadge, "Excel");
+});
+
+test("deriveLocalFilteredSearchResult reuses complete or untruncated subset results locally", () => {
+  const sampleFiles = [
+    {
+      id: "f-doc",
+      rel_path: "phap-ly/ThongTu33.pdf",
+      title: "ThongTu33.pdf",
+      collection: "phap-ly",
+      file_ext: ".pdf",
+      file_size: 100,
+      track: "track_b",
+      status: "indexed",
+      chunk_count: 10,
+      lifecycle_status: "active",
+    },
+    {
+      id: "f-tab",
+      rel_path: "tariffs/BieuThue.xlsx",
+      title: "BieuThue.xlsx",
+      collection: "tariffs",
+      file_ext: ".xlsx",
+      file_size: 200,
+      track: "track_a",
+      status: "indexed",
+      chunk_count: 1,
+      lifecycle_status: "active",
+    },
+  ];
+
+  // Case 1: Complete base result (all 3 hits included) -> instant local filter for both formats
+  const completeBase = {
+    query: "8308",
+    session_id: "s1",
+    matched_terms: ["8308"],
+    elapsed_ms: 420,
+    engine: "local_fts_duckdb",
+    counts: { all: 3, tabular: 2, document: 1 },
+    results: [
+      makeDocHit({ hit_id: "d1" }),
+      makeTabularHit({ hit_id: "t1", title: "BieuThue.xlsx", rel_path: "tariffs/BieuThue.xlsx" }),
+      makeTabularHit({ hit_id: "t2", title: "BieuThue.xlsx", rel_path: "tariffs/BieuThue.xlsx", row_index: 43 }),
+    ],
+  };
+
+  const pdfDerived = deriveLocalFilteredSearchResult({
+    baseResult: completeBase,
+    targetFormatId: "pdf",
+    vaultFiles: sampleFiles,
+    selectedFileIds: [],
+  });
+  assert.ok(pdfDerived);
+  assert.equal(pdfDerived.elapsed_ms, 0);
+  assert.equal(pdfDerived.counts.all, 1);
+  assert.equal(pdfDerived.counts.document, 1);
+  assert.equal(pdfDerived.counts.tabular, 0);
+  assert.deepEqual(pdfDerived.results.map((r) => r.hit_id), ["d1"]);
+
+  // Case 2: Truncated 40/346 base result where only 10 of 325 Excel hits fit in top 40 -> returns null
+  const truncatedExcelHits = Array.from({ length: 10 }, (_, idx) =>
+    makeTabularHit({
+      hit_id: `t-${idx}`,
+      title: "BieuThue.xlsx",
+      rel_path: "tariffs/BieuThue.xlsx",
+      row_index: idx + 1,
+    })
+  );
+  const truncatedPdfHits = Array.from({ length: 21 }, (_, idx) =>
+    makeDocHit({ hit_id: `d-${idx}`, chunk_id: idx + 1 })
+  );
+  const truncatedBase = {
+    query: "dưa hấu",
+    session_id: "s1",
+    matched_terms: ["dưa hấu"],
+    elapsed_ms: 2100,
+    engine: "local_fts_duckdb",
+    counts: { all: 346, tabular: 325, document: 21 },
+    results: [...truncatedPdfHits, ...truncatedExcelHits].slice(0, 40),
+  };
+
+  // All 21 PDF hits are present in the top 40 -> PDF derives locally with 0 HTTP calls
+  const pdfFromTruncated = deriveLocalFilteredSearchResult({
+    baseResult: truncatedBase,
+    targetFormatId: "pdf",
+    vaultFiles: sampleFiles,
+    selectedFileIds: [],
+    pageLimit: 40,
+  });
+  assert.ok(pdfFromTruncated);
+  assert.equal(pdfFromTruncated.results.length, 21);
+
+  // Only 19 of 325 Excel hits fit in top 40 (< min(325, 40) = 40) -> returns null so backend cache serves all 40
+  const excelFromTruncated = deriveLocalFilteredSearchResult({
+    baseResult: truncatedBase,
+    targetFormatId: "excel",
+    vaultFiles: sampleFiles,
+    selectedFileIds: [],
+    pageLimit: 40,
+  });
+  assert.equal(excelFromTruncated, null);
+});
+
+test("search cache helpers normalize keys, cap entries, and invalidate by scope", () => {
+  const k1 = buildLocalSearchCacheKey({
+    query: "  dưa hấu  ",
+    selectedFileIds: ["b", "a", "a"],
+    formatId: "all",
+    vaultStamp: "v1",
+  });
+  const k2 = buildLocalSearchCacheKey({
+    query: "dưa hấu",
+    selectedFileIds: ["a", "b"],
+    formatId: "all",
+    vaultStamp: "v1",
+  });
+  assert.equal(k1, k2);
+
+  const kPdf = buildLocalSearchCacheKey({
+    query: "dưa hấu",
+    selectedFileIds: ["a", "b"],
+    formatId: "pdf",
+    vaultStamp: "v1",
+  });
+  const kOther = buildLocalSearchCacheKey({
+    query: "xoài",
+    selectedFileIds: ["a", "b"],
+    formatId: "all",
+    vaultStamp: "v1",
+  });
+
+  const dummyResp = {
+    query: "dưa hấu",
+    session_id: "s1",
+    matched_terms: [],
+    elapsed_ms: 10,
+    engine: "local_fts_duckdb",
+    counts: { all: 1, tabular: 0, document: 1 },
+    results: [],
+  };
+
+  let cache = {};
+  cache = putLocalSearchCacheEntry(cache, k1, dummyResp, 2);
+  cache = putLocalSearchCacheEntry(cache, kPdf, dummyResp, 2);
+  cache = putLocalSearchCacheEntry(cache, kOther, dummyResp, 2);
+  assert.deepEqual(Object.keys(cache), [kPdf, kOther]);
+
+  const cleaned = removeLocalSearchCacheEntriesForScope(cache, {
+    query: "dưa hấu",
+    selectedFileIds: ["a", "b"],
+    vaultStamp: "v1",
+  });
+  assert.deepEqual(Object.keys(cleaned), [kOther]);
 });

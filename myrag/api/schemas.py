@@ -244,6 +244,8 @@ class VaultSearchRequest(BaseModel):
     source_kind: Literal["all", "tabular", "document"] = "all"
     limit: int = Field(default=40, ge=1, le=100)
     offset: int = Field(default=0, ge=0, le=500)
+    save_to_history: bool = True
+    bypass_cache: bool = False
 
     @field_validator("query")
     @classmethod

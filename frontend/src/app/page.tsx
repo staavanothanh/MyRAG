@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { ChatWorkspace } from "@/components/ChatWorkspace";
@@ -43,13 +43,17 @@ import {
 } from "@/lib/chatInterrupted";
 import {
   addPinnedEvidence,
+  buildLocalSearchCacheKey,
   citationToPinnedEvidence,
   createLocalSearchPreviewEvaluation,
+  deriveLocalFilteredSearchResult,
   extractSavedSearchTurns,
   inferFormatFilterFromSavedTurn,
   normalizeRecentSearches,
   type PinnedEvidenceItem,
+  putLocalSearchCacheEntry,
   RECENT_SEARCHES_STORAGE_KEY,
+  removeLocalSearchCacheEntriesForScope,
   removePinnedEvidence,
   resolveSearchFormatQueryParams,
   resolveSessionMode,
@@ -149,6 +153,9 @@ export default function HomePage() {
     error: string | null;
   }>({ sessionId: null, query: "", result: null, error: null });
   const [selectedSearchTurnId, setSelectedSearchTurnId] = useState<string | null>(null);
+  const [searchResultCache, setSearchResultCache] = useState<
+    Record<string, VaultSearchResponse>
+  >({});
   const [isSearching, setIsSearching] = useState(false);
   const searchAbortRef = useRef<AbortController | null>(null);
 
@@ -210,6 +217,16 @@ export default function HomePage() {
     queryKey: ["vault-tree"],
     queryFn: myragApi.getVaultTree,
   });
+
+  const vaultCacheStamp = useMemo(() => {
+    if (!tree) return "none";
+    const fileParts = tree.collections
+      .flatMap((col) => col.files)
+      .map((f) => `${f.id}:${f.chunk_count}:${f.status}:${f.lifecycle_status ?? ""}`)
+      .sort()
+      .join(";");
+    return `${tree.total_files}|${fileParts}`;
+  }, [tree]);
 
   const { data: sessions = [] } = useQuery({
     queryKey: ["chat-sessions"],
@@ -786,15 +803,21 @@ export default function HomePage() {
         formatFilter?: string;
         selectedFileIdsOverride?: string[];
         forceNewSession?: boolean;
+        saveToHistory?: boolean;
+        bypassCache?: boolean;
       }
     ) => {
       const cleanQuery = rawQuery.trim();
       if (!cleanQuery) return;
 
+      const saveToHistory = options?.saveToHistory ?? true;
+      const bypassCache = options?.bypassCache ?? false;
       const formatToUse = options?.formatFilter ?? searchFormatFilter;
       setSearchFormatFilter(formatToUse);
       setSearchFormatOverride(null);
-      recordRecentSearch(cleanQuery);
+      if (saveToHistory) {
+        recordRecentSearch(cleanQuery);
+      }
 
       searchAbortRef.current?.abort();
       const controller = new AbortController();
@@ -811,6 +834,7 @@ export default function HomePage() {
           resolveSessionMode(currentActive) === "search"
             ? currentActive.id
             : null;
+        let createdNewSession = false;
 
         if (!sid) {
           const created = await myragApi.createSession([], {
@@ -818,6 +842,7 @@ export default function HomePage() {
             title: "Tra cứu mới",
           });
           sid = created.id;
+          createdNewSession = true;
           queryClient.setQueryData<ChatSession[]>(["chat-sessions"], (prev) => [
             created,
             ...(prev ?? []).filter((s) => s.id !== created.id),
@@ -826,13 +851,15 @@ export default function HomePage() {
 
         setIsDraftNewSession(false);
         setManualSessionId(sid);
-        setSelectedSearchTurnId(null);
-        setLiveSearchState({
+        if (saveToHistory) {
+          setSelectedSearchTurnId(null);
+        }
+        setLiveSearchState((prev) => ({
           sessionId: sid,
           query: cleanQuery,
-          result: null,
+          result: saveToHistory ? null : prev.sessionId === sid ? prev.result : null,
           error: null,
-        });
+        }));
 
         const baseSelectedFileIds =
           options?.selectedFileIdsOverride !== undefined
@@ -856,19 +883,30 @@ export default function HomePage() {
             source_kind: resolved.sourceKind,
             limit: 40,
             offset: 0,
+            save_to_history: saveToHistory,
+            bypass_cache: bypassCache,
           },
           { signal: controller.signal }
         );
 
         if (controller.signal.aborted) return;
+        const cacheKey = buildLocalSearchCacheKey({
+          query: cleanQuery,
+          selectedFileIds: baseSelectedFileIds,
+          formatId: resolved.formatId,
+          vaultStamp: vaultCacheStamp,
+        });
+        setSearchResultCache((prev) => putLocalSearchCacheEntry(prev, cacheKey, resp));
         setLiveSearchState({
           sessionId: sid,
           query: cleanQuery,
           result: resp,
           error: null,
         });
-        await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
-        await queryClient.invalidateQueries({ queryKey: ["chat-messages", sid] });
+        if (saveToHistory || createdNewSession) {
+          await queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+          await queryClient.invalidateQueries({ queryKey: ["chat-messages", sid] });
+        }
       } catch (err) {
         if (extractApiErrorInfo(err).isAborted) return;
         const msg =
@@ -879,7 +917,9 @@ export default function HomePage() {
           query: cleanQuery,
           error: msg,
         }));
-        void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+        if (saveToHistory) {
+          void queryClient.invalidateQueries({ queryKey: ["chat-sessions"] });
+        }
       } finally {
         if (searchAbortRef.current === controller) {
           searchAbortRef.current = null;
@@ -895,6 +935,7 @@ export default function HomePage() {
       selectedFileIds,
       sessions,
       tree,
+      vaultCacheStamp,
     ]
   );
 
@@ -1116,6 +1157,21 @@ export default function HomePage() {
     "";
   const activeSearchError =
     liveSearchState.sessionId === activeSessionId ? liveSearchState.error : null;
+  const activeAllCacheKey = activeSearchQuery
+    ? buildLocalSearchCacheKey({
+        query: activeSearchQuery,
+        selectedFileIds,
+        formatId: "all",
+        vaultStamp: vaultCacheStamp,
+      })
+    : null;
+  const baseAllCounts =
+    (activeAllCacheKey ? searchResultCache[activeAllCacheKey]?.counts : null) ??
+    (effectiveSearchFormatFilter === "all" && activeSearchResult
+      ? activeSearchResult.counts
+      : activeSavedTurn && activeSavedTurn.sourceKind === "all" && selectedFileIds.length === 0
+        ? activeSavedTurn.counts
+        : null);
 
   const showCentralOmnibox =
     isDraftNewSession ||
@@ -1367,11 +1423,13 @@ export default function HomePage() {
               void handleExecuteLocalSearch(activeSearchQuery, {
                 formatFilter: effectiveSearchFormatFilter,
                 selectedFileIdsOverride: [],
+                saveToHistory: false,
               });
             }
           }}
           activeQuery={activeSearchQuery}
           formatFilter={effectiveSearchFormatFilter}
+          baseAllCounts={baseAllCounts}
           onChangeFormatFilter={(nextFormat) => {
             setSearchFormatFilter(nextFormat);
             setSearchFormatOverride({
@@ -1379,9 +1437,76 @@ export default function HomePage() {
               turnId: activeTurnId,
               formatId: nextFormat,
             });
-            if (activeSearchQuery) {
-              void handleExecuteLocalSearch(activeSearchQuery, { formatFilter: nextFormat });
+            setInspectorState(null);
+            if (!activeSearchQuery) return;
+
+            const allKey = buildLocalSearchCacheKey({
+              query: activeSearchQuery,
+              selectedFileIds,
+              formatId: "all",
+              vaultStamp: vaultCacheStamp,
+            });
+            const targetKey = buildLocalSearchCacheKey({
+              query: activeSearchQuery,
+              selectedFileIds,
+              formatId: nextFormat,
+              vaultStamp: vaultCacheStamp,
+            });
+
+            const cachedTarget = searchResultCache[targetKey];
+            if (cachedTarget) {
+              searchAbortRef.current?.abort();
+              setLiveSearchState({
+                sessionId: activeSessionId,
+                query: activeSearchQuery,
+                result: cachedTarget,
+                error: null,
+              });
+              return;
             }
+
+            const baseAllResult =
+              searchResultCache[allKey] ??
+              (effectiveSearchFormatFilter === "all" && activeSearchResult
+                ? activeSearchResult
+                : null);
+
+            if (baseAllResult) {
+              const derived = deriveLocalFilteredSearchResult({
+                baseResult: baseAllResult,
+                targetFormatId: nextFormat,
+                vaultFiles,
+                selectedFileIds,
+                pageLimit: 40,
+              });
+              if (derived) {
+                searchAbortRef.current?.abort();
+                setSearchResultCache((prev) => {
+                  let updated = prev;
+                  if (!updated[allKey]) {
+                    updated = putLocalSearchCacheEntry(updated, allKey, baseAllResult);
+                  }
+                  return putLocalSearchCacheEntry(updated, targetKey, derived);
+                });
+                setLiveSearchState({
+                  sessionId: activeSessionId,
+                  query: activeSearchQuery,
+                  result: derived,
+                  error: null,
+                });
+                return;
+              }
+              if (!searchResultCache[allKey]) {
+                setSearchResultCache((prev) =>
+                  putLocalSearchCacheEntry(prev, allKey, baseAllResult)
+                );
+              }
+            }
+
+            void handleExecuteLocalSearch(activeSearchQuery, {
+              formatFilter: nextFormat,
+              saveToHistory: false,
+            });
           }}
           searchResult={activeSearchResult}
           savedTurns={savedSearchTurns}
@@ -1401,6 +1526,21 @@ export default function HomePage() {
           isSearching={isSearching}
           searchError={activeSearchError}
           onExecuteSearch={(q, fmt) => void handleExecuteLocalSearch(q, { formatFilter: fmt })}
+          onRefreshSearch={() => {
+            if (!activeSearchQuery) return;
+            setSearchResultCache((prev) =>
+              removeLocalSearchCacheEntriesForScope(prev, {
+                query: activeSearchQuery,
+                selectedFileIds,
+                vaultStamp: vaultCacheStamp,
+              })
+            );
+            void handleExecuteLocalSearch(activeSearchQuery, {
+              formatFilter: effectiveSearchFormatFilter,
+              saveToHistory: false,
+              bypassCache: true,
+            });
+          }}
           onResetFiltersAndSearch={() => {
             setSelectedFileIds([]);
             setSearchFormatFilter("all");
@@ -1408,6 +1548,7 @@ export default function HomePage() {
               void handleExecuteLocalSearch(activeSearchQuery, {
                 formatFilter: "all",
                 selectedFileIdsOverride: [],
+                saveToHistory: false,
               });
             }
           }}

@@ -22,6 +22,7 @@ from myrag.rag.memory_manager import MemoryManager
 from myrag.rag.tabular_query import TabularQueryEngine
 from myrag.rag.tree_navigator import TreeNavigator
 from myrag.rag.verifier import AnswerVerifier
+from myrag.search.local_search import LocalVaultSearchService
 from myrag.utils.chunking import ChunkSpec
 from tests.fakes import FakeEmbeddingAdapter, deterministic_vector
 
@@ -681,3 +682,145 @@ async def test_local_search_skips_missing_duckdb_table_without_500(tmp_path: Pat
         assert data["counts"]["tabular"] >= 1
         assert all(hit["file_id"] != fid_orphan for hit in data["results"])
         assert any(hit["file_id"] == seeded["fid_tab"] for hit in data["results"])
+
+
+async def test_local_search_filter_switch_reuses_cache_and_skips_unused_engine(
+    tmp_path: Path,
+) -> None:
+    """Switching filters reuses cache without duplicate turns and avoids running unused engines."""
+    container = _build_zero_ai_container(tmp_path)
+    seeded = await _seed_local_search_data(container.store, container.tabular_store)
+
+    service = LocalVaultSearchService(store=container.store, tabular_store=container.tabular_store)
+    container.local_search_service = service
+
+    calls = {"doc": 0, "tab": 0}
+    orig_doc = service._search_documents_sync
+    orig_tab = service._search_tabular
+
+    def tracked_doc(*args: Any, **kwargs: Any) -> Any:
+        calls["doc"] += 1
+        return orig_doc(*args, **kwargs)
+
+    async def tracked_tab(*args: Any, **kwargs: Any) -> Any:
+        calls["tab"] += 1
+        return await orig_tab(*args, **kwargs)
+
+    service._search_documents_sync = tracked_doc  # type: ignore[method-assign]
+    service._search_tabular = tracked_tab  # type: ignore[method-assign]
+
+    app = create_app(container)
+    with TestClient(app) as client:
+        sess = client.post("/api/chat/sessions", json={"mode": "search"}).json()
+        sid = sess["id"]
+
+        # 1. Initial "all" search writes 1 history turn and invokes each engine once
+        r_all = client.post(
+            "/api/vault/search",
+            json={
+                "query": "8308.90.10",
+                "session_id": sid,
+                "source_kind": "all",
+                "save_to_history": True,
+            },
+        )
+        assert r_all.status_code == 200
+        assert calls == {"doc": 1, "tab": 1}
+        assert len(client.get(f"/api/chat/sessions/{sid}/messages").json()) == 1
+
+        # 2. Switch to tabular & document with save_to_history=False -> 0 extra DB searches, 1 turn
+        r_tab = client.post(
+            "/api/vault/search",
+            json={
+                "query": "8308.90.10",
+                "session_id": sid,
+                "source_kind": "tabular",
+                "file_ids": [seeded["fid_tab"]],
+                "save_to_history": False,
+            },
+        )
+        assert r_tab.status_code == 200
+        assert r_tab.json()["counts"]["tabular"] == 29
+        assert all(h["kind"] == "tabular" for h in r_tab.json()["results"])
+        assert calls == {"doc": 1, "tab": 1}
+
+        r_doc = client.post(
+            "/api/vault/search",
+            json={
+                "query": "8308.90.10",
+                "session_id": sid,
+                "source_kind": "document",
+                "file_ids": [seeded["fid_pdf"]],
+                "save_to_history": False,
+            },
+        )
+        assert r_doc.status_code == 200
+        assert [h["file_id"] for h in r_doc.json()["results"]] == [seeded["fid_pdf"]]
+        assert calls == {"doc": 1, "tab": 1}
+        assert len(client.get(f"/api/chat/sessions/{sid}/messages").json()) == 1
+
+        # 3. bypass_cache=True re-runs only needed engine while keeping history clean
+        r_refresh = client.post(
+            "/api/vault/search",
+            json={
+                "query": "8308.90.10",
+                "session_id": sid,
+                "source_kind": "document",
+                "file_ids": [seeded["fid_pdf"]],
+                "save_to_history": False,
+                "bypass_cache": True,
+            },
+        )
+        assert r_refresh.status_code == 200
+        assert calls == {"doc": 2, "tab": 1}
+        assert len(client.get(f"/api/chat/sessions/{sid}/messages").json()) == 1
+
+        # 4. Vault change invalidates cache fingerprint automatically
+        fid_new = await container.store.upsert_vault_file_with_chunks(
+            rel_path="legal/supplement_8308.md",
+            collection="legal",
+            title="supplement_8308.md",
+            file_ext=".md",
+            sha256="sha-supp-8308",
+            size_bytes=200,
+            mtime_ns=77,
+            track="track_c",
+            status="indexed",
+            status_message="",
+            chunks=[
+                ChunkSpec(
+                    chunk_index=0,
+                    content="Bổ sung hướng dẫn phân loại mã 8308.90.10 cho phụ kiện mới.",
+                    token_count=12,
+                    page_start=None,
+                    page_end=None,
+                    section_path="Mục 1",
+                    line_start=1,
+                    line_end=1,
+                )
+            ],
+            embeddings=[deterministic_vector("8308.90.10 supplement")],
+        )
+        r_after_sync = client.post(
+            "/api/vault/search",
+            json={"query": "8308.90.10", "source_kind": "all"},
+        )
+        assert r_after_sync.status_code == 200
+        assert any(h["file_id"] == fid_new for h in r_after_sync.json()["results"])
+        assert calls == {"doc": 3, "tab": 2}
+
+        # 5. Fresh query scoped to single source_kind never invokes the opposite engine
+        service.clear_cache()
+        r_doc_only = client.post(
+            "/api/vault/search",
+            json={"query": "111-15-9", "source_kind": "document"},
+        )
+        assert r_doc_only.status_code == 200
+        assert calls == {"doc": 4, "tab": 2}
+
+        r_tab_only = client.post(
+            "/api/vault/search",
+            json={"query": "8308.90.10", "source_kind": "tabular"},
+        )
+        assert r_tab_only.status_code == 200
+        assert calls == {"doc": 4, "tab": 3}

@@ -326,6 +326,8 @@ export interface VaultSearchRequest {
   source_kind?: SearchSourceKind;
   limit?: number;
   offset?: number;
+  save_to_history?: boolean;
+  bypass_cache?: boolean;
 }
 
 export interface VaultSearchResponse {

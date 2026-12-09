@@ -45,6 +45,15 @@ def _get_sync_jobs(container: AppContainer) -> VaultSyncJobManager:
     return container.sync_jobs
 
 
+def _get_local_search_service(container: AppContainer) -> LocalVaultSearchService:
+    if container.local_search_service is None:
+        container.local_search_service = LocalVaultSearchService(
+            store=container.store,
+            tabular_store=container.tabular_store,
+        )
+    return container.local_search_service
+
+
 def _to_job_response(snap: SyncJobSnapshot) -> SyncJobStatusResponse:
     res = (
         SyncResponse(
@@ -100,10 +109,7 @@ async def search_vault_local(
                 error_code="invalid_session_mode",
             )
 
-    service = LocalVaultSearchService(
-        store=container.store,
-        tabular_store=container.tabular_store,
-    )
+    service = _get_local_search_service(container)
     resp = await service.search(
         query=payload.query,
         collections=payload.collections,
@@ -112,9 +118,10 @@ async def search_vault_local(
         limit=payload.limit,
         offset=payload.offset,
         session_id=payload.session_id,
+        bypass_cache=payload.bypass_cache,
     )
 
-    if payload.session_id is not None and session is not None:
+    if payload.session_id is not None and session is not None and payload.save_to_history:
         prior_messages = await container.store.list_messages(payload.session_id, limit=1)
         if session["title"] in {"Tra cứu mới", "Cuộc trò chuyện mới"} and not prior_messages:
             short_title = payload.query[:60].strip()
